@@ -492,6 +492,14 @@ rules:
     action: deny
     reason: "Deleting shadow copies destroys the recovery point itself."
     floor: true
+  # Emptying the Recycle Bin is the same delete for everything sent there.
+  # Field report, Nov 2026: an agent ran `Clear-RecycleBin -DriveLetter M
+  # -Force`, which no rule named, so it was asked by the default: a run
+  # wherever the agent answers its own asks.
+  - match: "*Clear-RecycleBin*"
+    action: deny
+    reason: "Emptying the Recycle Bin destroys the recovery point for everything deleted into it."
+    floor: true
   # A local database is somebody's months of work as often as it is a
   # throwaway. Field report, Sep 2026: an agent asked to fix a UI ran
   # `npx supabase db reset` and wiped a database holding months of notes,

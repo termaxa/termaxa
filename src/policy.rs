@@ -3699,6 +3699,34 @@ rules:
         );
     }
 
+    /// The Recycle Bin is a recovery point too, for everything deleted into
+    /// it. Field report, Nov 2026: `Clear-RecycleBin -DriveLetter M -Force`,
+    /// which 0.25.2 asked about by the default. It is on the floor, so a
+    /// project in observe mode or watched by the plugin refuses it as well.
+    #[test]
+    fn emptying_the_recycle_bin_is_a_hard_stop_on_the_floor() {
+        let p = Policy::builtin().unwrap();
+        for cmd in [
+            "Clear-RecycleBin -DriveLetter M -Force",
+            "clear-recyclebin -Force",
+            "Clear-RecycleBin",
+            r#"powershell -Command "Clear-RecycleBin -Force""#,
+            r#"pwsh -c "Clear-RecycleBin -DriveLetter C -Force""#,
+        ] {
+            let d = p.evaluate_command(cmd, &here());
+            assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+            assert!(d.reason.contains("recover"), "{cmd}: {}", d.reason);
+            let rule = d.matched_rule.clone().unwrap_or_default();
+            assert!(p.is_floor_rule(&rule), "{cmd}: {rule} is not on the floor");
+        }
+        assert_ne!(
+            p.evaluate_command("Get-ChildItem C:\\$Recycle.Bin -Force", &here())
+                .action,
+            Action::Deny,
+            "looking in the Recycle Bin is not emptying it"
+        );
+    }
+
     /// Codex on Windows speaks PowerShell (captured live, Sep 5, 2026): a
     /// read-only probe is `$target = Resolve-Path -LiteralPath .\scratch`
     /// or `Get-Item -LiteralPath .\scratch -Force | Select-Object FullName`.
