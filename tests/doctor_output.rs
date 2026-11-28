@@ -116,14 +116,15 @@ fn project(root: &Path, policy: &str) -> PathBuf {
 const DENIES: &str =
     "version: 1\ndefault: ask\nrules:\n  - match: \"rm -rf /*\"\n    action: deny\n";
 
-/// Register the real test binary as the hook, in each agent's own shape.
+/// Register the real test binary as the hook, in each agent's own shape:
+/// for Claude Code on both of its shell tools, as `init` writes it.
 fn wire_claude(proj: &Path) {
     let dir = proj.join(".claude");
     std::fs::create_dir_all(&dir).expect("agent dir must be creatable");
     std::fs::write(
         dir.join("settings.json"),
         serde_json::json!({
-            "hooks": { "PreToolUse": [ { "matcher": "Bash", "hooks": [
+            "hooks": { "PreToolUse": [ { "matcher": "Bash|PowerShell", "hooks": [
                 { "type": "command", "command": format!("{} hook", env!("CARGO_BIN_EXE_termaxa")) }
             ] } ] }
         })

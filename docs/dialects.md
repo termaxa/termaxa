@@ -23,7 +23,7 @@ bytes.
 
 | Harness | `init` flag | File written | Events | Honours |
 | --- | --- | --- | --- | --- |
-| Claude Code | `--claude-code` | `.claude/settings.json` | `PreToolUse` and `PostToolUse` on `Bash` and on `Write\|Edit\|MultiEdit\|NotebookEdit` | `allow`, `ask`, `deny`; no output means no opinion |
+| Claude Code | `--claude-code` | `.claude/settings.json` | `PreToolUse` and `PostToolUse` on `Bash\|PowerShell` and on `Write\|Edit\|MultiEdit\|NotebookEdit` | `allow`, `ask`, `deny`; no output means no opinion |
 | Codex CLI | `--codex` | `.codex/hooks.json` | `PreToolUse` and `PostToolUse` on `Bash\|apply_patch` | `deny` only: an explicit `allow` is rejected, an `ask` is a refusal, a failed hook falls open to Codex's own prompt. Headless (`codex exec`) a hook runs only once trusted, or with `--dangerously-bypass-hook-trust` |
 | Cursor | `--cursor` | `.cursor/hooks.json` | `beforeShellExecution` / `afterShellExecution` for the shell; `preToolUse` / `postToolUse` on `Write\|Delete` for the file tools (3.11) | `permission` in the JSON; exit 2 blocks; other non-zero exits fail open |
 | Copilot CLI | `--copilot` | `.github/hooks/hooks.json`; also reads `.claude/settings.json` as repo settings | `toolName` / `toolArgs` (arguments as a JSON string) | top-level `permissionDecision`; a non-zero exit is a hook error, so a deny exits 0 |
@@ -138,6 +138,39 @@ hook's reason, listed under `permission_denials` in the result, and the agent
 reports that it did not run. In both, the file is not created. So in bypass
 mode the gate's `ask` still stops for a human, or refuses unattended, and
 `deny` holds as everywhere.
+
+### Claude Code's PowerShell tool
+
+Claude Code has a second shell tool, `PowerShell`. On Windows it has been
+rolling out since 2.1.111, is the main shell where it is on (2.1.126), and is
+the only one on a machine without Git Bash (2.1.120); on Linux and macOS it is
+opt-in (`CLAUDE_CODE_USE_POWERSHELL_TOOL=1`, with `pwsh` on `PATH`). Its hook
+input is Bash's: `tool_name: "PowerShell"` and the command in
+`tool_input.command` (captured Nov 28, 2026, on 2.1.332 on Linux and 2.1.330
+on Windows), and the hook judges it as a shell call.
+
+Before this, `init` and the plugin registered the shell hook on `Bash` alone,
+so Claude Code never ran it for a PowerShell call: measured on 2.1.332 with
+the tool allowed in the project, `Remove-Item -Recurse -Force ./scratch` ran
+with no verdict and no record line. Registered on `Bash|PowerShell`, as
+Claude Code's tools reference tells a shell hook to match, it was refused
+there, and on Windows through the real model. A settings file keeps the
+matcher `init` wrote into it: running `termaxa init --claude-code` again
+widens a `Bash` registration in place (an entry the person shares with hooks
+of their own stays as it is, and `PowerShell` gets one of its own), `doctor`
+names a registration that leaves the tool out, and `termaxa replay
+--against-record` lists the PowerShell calls of a wired session that the gate
+never saw. The plugin's hook stands down for a project's own registration
+only for the tools its matcher covers, so a project wired on `Bash` alone has
+its PowerShell calls judged by the plugin's.
+
+On Linux and macOS a PowerShell command is read as bash reads it, as every
+command there is: a spelling only PowerShell reads, such as a backtick inside
+a name (``Re`move-Item``), matches no rule and falls to the policy's default
+(an `ask` in the starter). On Windows PowerShell's reading is one of the
+readings judged. GitHub Copilot CLI, which reads this file as repo settings,
+maps both of its shell tools to `Bash` under a Claude-format matcher, so the
+list still reaches them.
 
 ## Native writes
 

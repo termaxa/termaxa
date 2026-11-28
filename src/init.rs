@@ -1548,7 +1548,8 @@ fn record_fingerprint(state_dir: &Path, policy_path: &Path) -> Result<Option<Str
 }
 
 /// Registers the hooks in `.claude/settings.json`; `true` when the shell
-/// hook was not registered there before.
+/// hook was not registered there before, or now covers a shell tool it did
+/// not.
 fn install_claude_hook(dir: &Path) -> Result<bool> {
     let claude_dir = dir.join(".claude");
     fs::create_dir_all(&claude_dir)?;
@@ -1573,11 +1574,15 @@ fn install_claude_hook(dir: &Path) -> Result<bool> {
         .or_insert(json!([]));
     let arr = pre.as_array_mut().context("PreToolUse must be an array")?;
 
-    let added = ensure_hook(arr, BASH_MATCHER);
-    if added {
-        println!("\n✓ installed PreToolUse hook in .claude/settings.json");
-    } else {
-        println!("\n• Claude Code hook already installed in .claude/settings.json");
+    let shell = ensure_shell_hook(arr);
+    match shell {
+        ShellHook::Added => println!("\n✓ installed PreToolUse hook in .claude/settings.json"),
+        ShellHook::Widened => println!(
+            "\n✓ the PreToolUse hook in .claude/settings.json now covers Claude Code's PowerShell tool too"
+        ),
+        ShellHook::Present => {
+            println!("\n• Claude Code hook already installed in .claude/settings.json")
+        }
     }
     // Second matcher, on the tools that write files without going near a
     // shell. It reads the target path and nothing else: a write that lands in
@@ -1611,19 +1616,102 @@ fn install_claude_hook(dir: &Path) -> Result<bool> {
     let post_arr = post
         .as_array_mut()
         .context("PostToolUse must be an array")?;
-    if ensure_hook(post_arr, BASH_MATCHER) {
-        println!("✓ installed PostToolUse hook in .claude/settings.json");
+    match ensure_shell_hook(post_arr) {
+        ShellHook::Added => println!("✓ installed PostToolUse hook in .claude/settings.json"),
+        ShellHook::Widened => println!(
+            "✓ the PostToolUse hook in .claude/settings.json now covers Claude Code's PowerShell tool too"
+        ),
+        ShellHook::Present => {}
     }
     if ensure_hook(post_arr, WRITE_MATCHER) {
         println!("✓ installed PostToolUse write-tool hook in .claude/settings.json");
     }
 
     fs::write(&settings_path, serde_json::to_string_pretty(&settings)?)?;
-    Ok(added)
+    Ok(shell != ShellHook::Present)
 }
 
-/// Claude Code matches shell calls on the tool name `Bash`.
-const BASH_MATCHER: &str = "Bash";
+/// Claude Code's shell tools: `Bash`, and `PowerShell`, whose hook input is
+/// Bash's (`tool_input.command`; captured Nov 28, 2026 on Claude Code
+/// 2.1.332 on Linux and 2.1.330 on Windows). Its tools reference tells a
+/// hook that inspects shell commands to match both. On Windows the
+/// PowerShell tool has been rolling out since 2.1.111 and is the main shell
+/// where it is on (2.1.126), so a hook on `Bash` alone left every command
+/// it ran ungated.
+///
+/// GitHub Copilot CLI reads this file too ("repo settings"); its hooks
+/// reference maps both of its shell tools to `Bash` under a Claude-format
+/// matcher, so the list still reaches them.
+const BASH_MATCHER: &str = "Bash|PowerShell";
+
+/// The shell matcher `init` wrote before it named the PowerShell tool.
+const EARLIER_BASH_MATCHER: &str = "Bash";
+
+/// What `ensure_shell_hook` found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellHook {
+    /// No Termaxa hook covered a shell tool; one was added.
+    Added,
+    /// A Termaxa hook covered one shell tool; the other now is too.
+    Widened,
+    /// Both shell tools were covered already.
+    Present,
+}
+
+/// Make sure a Termaxa hook in `arr` covers both of Claude Code's shell
+/// tools, without a second hook on a tool one already covers: two entries
+/// naming `Bash` would have every Bash call judged, recorded and copied
+/// twice.
+///
+/// A registration an earlier `init` wrote, `Bash` alone and nothing but
+/// the Termaxa hook, is widened in place to `BASH_MATCHER`. One that shares
+/// its entry with hooks of the person's own keeps it as it is, and the tool
+/// it leaves out gets an entry of its own.
+fn ensure_shell_hook(arr: &mut Vec<Value>) -> ShellHook {
+    let ours = |e: &Value| e.get("hooks").is_some_and(crate::hook::names_termaxa_hook);
+    let covered = |arr: &[Value], tool: &str| {
+        arr.iter().any(|e| {
+            ours(e)
+                && crate::hook::claude_matcher_covers(
+                    e.get("matcher").and_then(|m| m.as_str()),
+                    tool,
+                ) == Some(true)
+        })
+    };
+    let (bash, powershell) = (covered(arr, "Bash"), covered(arr, "PowerShell"));
+    if bash && powershell {
+        return ShellHook::Present;
+    }
+    if !bash && !powershell {
+        arr.push(json!({
+            "matcher": BASH_MATCHER,
+            "hooks": [{ "type": "command", "command": "termaxa hook" }]
+        }));
+        return ShellHook::Added;
+    }
+    let only_ours = |e: &Value| {
+        e.get("hooks")
+            .and_then(|h| h.as_array())
+            .is_some_and(|hs| !hs.is_empty() && hs.iter().all(crate::hook::names_termaxa_hook))
+    };
+    if powershell {
+        // Covered by a hand-wired entry: Bash gets one of its own.
+        arr.push(json!({
+            "matcher": "Bash",
+            "hooks": [{ "type": "command", "command": "termaxa hook" }]
+        }));
+    } else if let Some(e) = arr.iter_mut().find(|e| {
+        e.get("matcher").and_then(|m| m.as_str()) == Some(EARLIER_BASH_MATCHER) && only_ours(e)
+    }) {
+        e["matcher"] = json!(BASH_MATCHER);
+    } else {
+        arr.push(json!({
+            "matcher": "PowerShell",
+            "hooks": [{ "type": "command", "command": "termaxa hook" }]
+        }));
+    }
+    ShellHook::Widened
+}
 
 /// Claude Code treats `matcher` as a regex over the tool name, so the write
 /// tools are one entry rather than four.
@@ -2419,6 +2507,78 @@ mod tests {
             pre_matchers(&proj.join(".claude").join("settings.json")),
             vec![BASH_MATCHER, WRITE_MATCHER]
         );
+    }
+
+    /// The upgrade for the PowerShell tool. A settings file as an earlier
+    /// `init` wrote it has the hook on `Bash` alone at both events, which
+    /// left Claude Code's PowerShell tool ungated. Running `init` again
+    /// widens those entries in place and adds no second one beside them, and
+    /// a run after that changes nothing.
+    #[test]
+    fn a_bash_hook_an_earlier_init_wrote_now_covers_the_powershell_tool() {
+        let tmp = TempTree::new("init-powershell-widen");
+        let proj = tmp.dir("proj");
+        let ours = json!([{ "type": "command", "command": "termaxa hook" }]);
+        let earlier = json!({ "hooks": {
+            "PreToolUse": [
+                { "matcher": "Bash", "hooks": ours.clone() },
+                { "matcher": WRITE_MATCHER, "hooks": ours.clone() },
+            ],
+            "PostToolUse": [
+                { "matcher": "Bash", "hooks": ours.clone() },
+                { "matcher": WRITE_MATCHER, "hooks": ours.clone() },
+            ],
+        }});
+        tmp.file("proj/.claude/settings.json", &earlier.to_string());
+        let settings = proj.join(".claude").join("settings.json");
+
+        assert!(
+            install_claude_hook(&proj).unwrap(),
+            "a widened hook asks for a restart"
+        );
+        let v: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+        for event in ["PreToolUse", "PostToolUse"] {
+            let matchers: Vec<&str> = v["hooks"][event]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["matcher"].as_str().unwrap())
+                .collect();
+            assert_eq!(matchers, [BASH_MATCHER, WRITE_MATCHER], "{event}");
+        }
+        assert!(
+            !install_claude_hook(&proj).unwrap(),
+            "nothing left to change"
+        );
+        assert_eq!(pre_matchers(&settings), vec![BASH_MATCHER, WRITE_MATCHER]);
+    }
+
+    /// A `Bash` entry the person shares with a hook of their own is left as
+    /// it is, and the PowerShell tool gets an entry of its own, so neither
+    /// their hook nor Termaxa's runs twice on a Bash call.
+    #[test]
+    fn a_shared_bash_entry_is_kept_and_the_powershell_tool_gets_its_own() {
+        let tmp = TempTree::new("init-powershell-shared");
+        let proj = tmp.dir("proj");
+        let shared = json!({ "matcher": "Bash", "hooks": [
+            { "type": "command", "command": "termaxa hook" },
+            { "type": "command", "command": "./scripts/lint-shell.sh" },
+        ]});
+        tmp.file(
+            "proj/.claude/settings.json",
+            &json!({ "hooks": { "PreToolUse": [shared.clone()] } }).to_string(),
+        );
+
+        install_claude_hook(&proj).unwrap();
+        let v: Value = serde_json::from_str(
+            &fs::read_to_string(proj.join(".claude").join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 3, "{pre:?}");
+        assert_eq!(pre[0], shared);
+        assert_eq!(pre[1]["matcher"], "PowerShell");
+        assert_eq!(pre[2]["matcher"], WRITE_MATCHER);
     }
 
     /// The snippet is what someone wires by hand when `init` cannot write the

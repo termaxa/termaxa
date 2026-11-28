@@ -38,9 +38,11 @@ On an earlier version with plugins:
 ## What it runs, sends and fetches
 
 - It registers one command, `termaxa hook --plugin`, for `SessionStart`,
-  and for `PreToolUse` and `PostToolUse` on `Bash`, `Write`, `Edit`,
-  `MultiEdit` and `NotebookEdit`. The plugin holds no program and no
-  script: this file, `.claude-plugin/plugin.json` and `hooks/hooks.json`.
+  and for `PreToolUse` and `PostToolUse` on `Bash`, `PowerShell`, `Write`,
+  `Edit`, `MultiEdit` and `NotebookEdit`. `PowerShell` is Claude Code's
+  other shell tool, the main one on Windows where it is on; until 0.1.2
+  the plugin left it out. The plugin holds no program and no script: this
+  file, `.claude-plugin/plugin.json` and `hooks/hooks.json`.
 - `termaxa` reads what Claude Code sends the hook (the command, or the path
   a tool writes), the project's policy if there is one, and the files a
   command would change. It writes its record and its copies under
