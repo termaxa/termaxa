@@ -2404,6 +2404,12 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
         }
     }
 
+    // Probe mode requires BOTH the env var and the sentinel session id — see
+    // the note at the audit-suppression site below for why. Computed here
+    // because the preview and the insurance amplifier need it.
+    let is_probe = std::env::var("TERMAXA_HOOK_PROBE").as_deref() == Ok("1")
+        && input.session.as_deref() == Some(PROBE_SESSION);
+
     // Pass the project root so the delete preview can answer "is this target
     // outside the project?" — the process cwd can't supply it, because the
     // agent may spawn us from anywhere (the Cursor cwd bug).
@@ -2414,7 +2420,18 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
     } else {
         absolute_targets(&command, &ctx)
     };
-    let (preview_summary, uninsurable) = {
+    let (preview_summary, uninsurable) = if is_probe {
+        // NOT for a probe. `doctor` reads the probe's decision and nothing
+        // else, and the preview of its `rm -rf /` walks the drive root to
+        // the scan budget: most of the probe's time. On GitHub's
+        // windows-2025-vs2026 image 20261123.321.1 the probe took 347 ms
+        // warm against 34 ms for `rm -rf /zz-none`, and 943 against 95 ms on
+        // the first walk of a cold disk, against the 2 seconds `doctor` gives
+        // it; on that image two `doctor_output` tests, probing at once, saw a
+        // live hook reported as not firing. What the probe tests is the path
+        // to the verdict, not the preview.
+        (None, false)
+    } else {
         // A denied command must not cause a subprocess. The preview is still
         // generated — statically — so the denial reason keeps its detail.
         let live = decision.action != crate::policy::Action::Deny;
@@ -2436,12 +2453,6 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
             }
         }
     };
-
-    // Probe mode requires BOTH the env var and the sentinel session id — see
-    // the note at the audit-suppression site below for why. Computed here
-    // because the insurance amplifier needs it.
-    let is_probe = std::env::var("TERMAXA_HOOK_PROBE").as_deref() == Ok("1")
-        && input.session.as_deref() == Some(PROBE_SESSION);
 
     // Roadmap 2.5: an ask on a command with no net becomes a deny. Applied
     // after context escalation, so a signal that raised allow->ask can then

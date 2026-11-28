@@ -570,6 +570,61 @@ fn insurance_is_taken_for_what_runs_and_for_nothing_else() {
 // A denied command must not cause a subprocess (v0.14.2), on the hook path.
 // ---------------------------------------------------------------------------
 
+/// `doctor`'s probe is answered without the delete preview. `doctor` reads
+/// the decision and nothing else, and the preview of the probe's `rm -rf /`
+/// walks the drive root to the scan budget: on a GitHub Windows runner the
+/// probe took 347 ms warm against 34 ms for a target that does not exist,
+/// and 943 against 95 ms on the first walk of a cold disk. The same call
+/// outside the probe keeps its preview, and the verdict is the same.
+#[test]
+fn a_probe_is_answered_without_the_delete_preview() {
+    let tmp = scratch("probe-preview");
+    let (home, proj) = (
+        tmp.join("home"),
+        project(
+            &tmp,
+            "version: 1\ndefault: ask\nrules:\n  - match: \"rm -rf*\"\n    action: deny\n",
+        ),
+    );
+    let doomed = proj.join("doomed");
+    std::fs::create_dir_all(&doomed).expect("dir must be creatable");
+    std::fs::write(doomed.join("a.txt"), "precious").expect("file must be writable");
+    let call = |session: &str| {
+        serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "cwd": proj.display().to_string(),
+            "session_id": session,
+            "tool_input": { "command": format!("rm -rf {}", doomed.display()) }
+        })
+    };
+
+    let real = hook(&home, &proj, &call("s-1"), &[]);
+    assert_eq!(real.code, 2, "{}", real.stdout);
+    assert!(
+        real.stdout.contains("1 files"),
+        "the call itself is previewed: {}",
+        real.stdout
+    );
+
+    let probe = hook(
+        &home,
+        &proj,
+        &call("termaxa-doctor-probe"),
+        &[("TERMAXA_HOOK_PROBE", "1")],
+    );
+    assert!(
+        probe.stdout.contains("\"deny\""),
+        "the probe still gets the policy's verdict: {}",
+        probe.stdout
+    );
+    assert!(
+        !probe.stdout.contains("1 files"),
+        "the probe walks nothing: {}",
+        probe.stdout
+    );
+}
+
 // A `#!/bin/sh` terraform on PATH, so unix only (#59).
 #[cfg(unix)]
 #[test]
