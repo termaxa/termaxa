@@ -150,6 +150,17 @@ pub fn run(dir: &Path) -> Result<i32> {
             "termaxa init --claude-code",
             &mut problems,
         );
+        if wired.0 != HookState::Absent && leaves_out_powershell(&claude_settings) {
+            println!(
+                "    {}",
+                red("✗ the hook's matcher leaves out PowerShell — Claude Code's PowerShell tool runs unjudged")
+            );
+            println!("    {}", cyan("termaxa init --claude-code"));
+            problems.push(
+                "Claude Code hook's matcher leaves out PowerShell — `termaxa init --claude-code`"
+                    .to_string(),
+            );
+        }
     }
 
     // Cursor
@@ -816,6 +827,36 @@ pub(crate) fn probe_allowed(cmd: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a Claude Code settings file registers `termaxa hook` under
+/// `PreToolUse` and no such registration's matcher lets Claude Code's
+/// `PowerShell` tool through, as `init` wrote it before it named that tool.
+/// A matcher `hook::claude_matcher_covers` cannot read is no evidence either
+/// way, and is not reported.
+fn leaves_out_powershell(settings: &Path) -> bool {
+    let Some(pre) = std::fs::read_to_string(settings)
+        .ok()
+        .and_then(|t| {
+            serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok()
+        })
+        .and_then(|v| v.get("hooks").and_then(|h| h.get("PreToolUse")).cloned())
+    else {
+        return false;
+    };
+    let ours: Vec<Option<bool>> = pre
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|g| g.get("hooks").is_some_and(crate::hook::names_termaxa_hook))
+        .map(|g| {
+            crate::hook::claude_matcher_covers(
+                g.get("matcher").and_then(|m| m.as_str()),
+                "PowerShell",
+            )
+        })
+        .collect();
+    !ours.is_empty() && ours.iter().all(|covers| *covers == Some(false))
+}
+
 /// Pull the registered hook command string out of an agent settings file.
 /// Walks the JSON rather than pattern-matching the text, because the shape
 /// differs per agent and a substring search is what we are replacing.
@@ -973,6 +1014,30 @@ mod tests {
     use crate::testutil::TempTree;
 
     const PROJECT: &PolicyNames = &PROJECT_POLICY;
+
+    /// `doctor` names a Claude Code hook whose matcher leaves out the
+    /// PowerShell tool, the registration `init` wrote before it named that
+    /// tool, and no other: one that covers it, one on every tool, one whose
+    /// regular expression it cannot read, and a file with no Termaxa hook.
+    #[test]
+    fn a_claude_code_hook_that_leaves_out_powershell_is_named() {
+        let tmp = TempTree::new("doc-powershell");
+        let wired = |matcher: &str, command: &str| {
+            format!(
+                r#"{{"hooks":{{"PreToolUse":[{{"matcher":"{matcher}","hooks":[{{"type":"command","command":"{command}"}}]}}]}}}}"#
+            )
+        };
+        for (at, matcher, command, named) in [
+            ("earlier", "Bash", "termaxa hook", true),
+            ("now", "Bash|PowerShell", "termaxa hook", false),
+            ("every", "*", "termaxa hook", false),
+            ("regex", "^Bash$", "termaxa hook", false),
+            ("other", "Bash", "./scripts/lint-shell.sh", false),
+        ] {
+            let f = tmp.file(&format!("{at}/settings.json"), &wired(matcher, command));
+            assert_eq!(leaves_out_powershell(&f), named, "{at}");
+        }
+    }
 
     /// The observed Windows failure, encoded: a registration that looks
     /// perfect and points at a command that cannot run. The old substring

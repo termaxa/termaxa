@@ -4,12 +4,12 @@
 //! Claude Code keeps a transcript per session under `~/.claude/projects/`,
 //! Codex under `~/.codex/sessions/`; both are JSONL and both carry each shell
 //! call as a `command` field somewhere in the line (Claude Code inside the
-//! tool call's `input`, Codex inside a function call's `arguments`, itself a
-//! JSON string, as `["bash","-lc","…"]`). Replaying them through the policy
-//! answers the question a person asks before installing a gate: how often
-//! would it have asked about my ordinary work? Every ask is a rule to add or
-//! a reason it should stay an ask (the Sep 20, 2026 replay found six of the
-//! former and fixed them).
+//! `input` of a `Bash` or `PowerShell` tool call, Codex inside a function
+//! call's `arguments`, itself a JSON string, as `["bash","-lc","…"]`).
+//! Replaying them through the policy answers the question a person asks
+//! before installing a gate: how often would it have asked about my
+//! ordinary work? Every ask is a rule to add or a reason it should stay an
+//! ask (the Sep 20, 2026 replay found six of the former and fixed them).
 //!
 //! No previews, no insurance, no audit lines: the verdict only, the way
 //! `check` would decide it, context and readable substitutions included.
@@ -438,7 +438,14 @@ pub fn calls_in_file(path: &Path) -> Vec<Call> {
         if let Some(blocks) = v.pointer("/message/content").and_then(|c| c.as_array()) {
             for b in blocks {
                 match b.get("type").and_then(|t| t.as_str()) {
-                    Some("tool_use") if b.get("name").and_then(|n| n.as_str()) == Some("Bash") => {
+                    // Claude Code's two shell tools, `Bash` and `PowerShell`, keep
+                    // their command in the same field.
+                    Some("tool_use")
+                        if matches!(
+                            b.get("name").and_then(|n| n.as_str()),
+                            Some("Bash" | "PowerShell")
+                        ) =>
+                    {
                         if let Some(cmd) = b.pointer("/input/command").and_then(|c| c.as_str()) {
                             if !cmd.trim().is_empty() {
                                 out.push(Call {
@@ -771,6 +778,55 @@ pub fn render_against(a: &Against, roots: &[PathBuf]) -> String {
 mod tests {
     use super::*;
     use crate::testutil::TempTree;
+
+    /// Claude Code's PowerShell tool keeps its command where Bash keeps its
+    /// own, and before `init` registered that tool the gate never saw one.
+    /// In a session the gate was wired for, such a call has no record line
+    /// and no witness, so `--against-record` lists it as never fired.
+    #[test]
+    fn a_powershell_call_the_gate_never_saw_is_listed_as_never_fired() {
+        let tmp = TempTree::new("against-powershell");
+        let home = tmp.dir("home");
+        let logs = home.join("projects").join("p-1").join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(
+            logs.join("audit.jsonl"),
+            concat!(
+                r#"{"ts_ms":1000000,"ts":"t","source":"hook","command":"git status","decision":"allow","matched_rule":null,"reason":"","signals":[],"escalated":false,"session":"S","cwd":"/p","call_id":"toolu_1"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let root = tmp.dir("transcripts");
+        let line = |tool: &str, id: &str, cmd: &str, ts: &str| {
+            format!(
+                r#"{{"type":"assistant","sessionId":"S","timestamp":"{ts}","message":{{"content":[{{"type":"tool_use","id":"{id}","name":"{tool}","input":{{"command":"{cmd}","description":"x"}}}}]}}}}"#
+            )
+        };
+        std::fs::write(
+            root.join("S.jsonl"),
+            [
+                line("Bash", "toolu_1", "git status", "1970-01-01T00:16:40Z"),
+                line(
+                    "PowerShell",
+                    "toolu_2",
+                    "Remove-Item -Recurse -Force ./scratch",
+                    "1970-01-01T00:16:41Z",
+                ),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let a = against_record_in(&home, &[root]);
+        assert_eq!((a.calls, a.judged), (2, 1));
+        assert_eq!(
+            a.never_fired
+                .iter()
+                .map(|c| c.command.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Remove-Item -Recurse -Force ./scratch"]
+        );
+    }
 
     /// The replay inversion (Tim Schipper, Sep 2026): a transcript call with
     /// no record line is a measured bypass, and the witness says which kind.

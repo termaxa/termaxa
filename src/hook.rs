@@ -26,7 +26,9 @@ pub const PROBE_SESSION: &str = "termaxa-doctor-probe";
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Dialect {
     /// Claude Code PreToolUse: {"tool_name":"Bash","tool_input":{"command":...}}
-    /// -> {"hookSpecificOutput":{"permissionDecision":...}}
+    /// -> {"hookSpecificOutput":{"permissionDecision":...}}. Its `PowerShell`
+    /// tool sends the same shape with `"tool_name":"PowerShell"` (captured
+    /// Nov 28, 2026 on 2.1.332 on Linux and 2.1.330 on Windows).
     ClaudeCode,
     /// GitHub Copilot CLI running the hooks it finds in `.claude/settings.json`
     /// ("repo settings"). It speaks Claude Code's shape - PreToolUse and
@@ -320,6 +322,9 @@ pub fn parse_input(raw: &str) -> Option<ParsedHook> {
 
     // ---- Claude Code & Codex: PreToolUse/PostToolUse + tool_input.command ----
     // (Cursor already handled above, so a bare tool_name:"Bash" here is Claude/Codex.)
+    // Claude Code's `PowerShell` tool arrives here too: a PreToolUse or
+    // PostToolUse with its command in `tool_input.command`, judged as a
+    // shell call like Bash's.
     if s("tool_name").as_deref() == Some("Bash") || is_pre || is_post {
         let command = v
             .get("tool_input")
@@ -1666,7 +1671,10 @@ fn payload_dir(json: &serde_json::Value) -> std::path::PathBuf {
 /// `CLAUDE_CONFIG_DIR` or `~/.claude`. A registration counts where it
 /// gates, under `PreToolUse`: that is what `init` writes and what a
 /// hand-wired gate needs, and a file that names the hook anywhere else does
-/// not make this one stand down.
+/// not make this one stand down. For a tool call it counts only where its
+/// matcher lets the call's tool through (`registration_covers`): a project
+/// an earlier `init` wired on `Bash` alone leaves Claude Code's `PowerShell`
+/// tool to this hook.
 ///
 /// The hook stands down only on the word of a file `protect::classify`
 /// names: a `settings*.json` in a `.claude` directory, or in the directory
@@ -1677,7 +1685,7 @@ fn payload_dir(json: &serde_json::Value) -> std::path::PathBuf {
 ///
 /// The files are read at each call, and a registration counts once it has
 /// settled (`REGISTRATION_SETTLES`).
-fn registers_own_hook(start_dir: &std::path::Path) -> bool {
+fn registers_own_hook(start_dir: &std::path::Path, tool: Option<&str>) -> bool {
     let mut dirs: Vec<std::path::PathBuf> = Vec::new();
     match std::env::var("CLAUDE_PROJECT_DIR") {
         Ok(p) if !p.trim().is_empty() && std::path::Path::new(&p).is_dir() => {
@@ -1716,9 +1724,51 @@ fn registers_own_hook(start_dir: &std::path::Path) -> bool {
                 serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok()
             })
             .and_then(|v| v.get("hooks").and_then(|h| h.get("PreToolUse")).cloned())
-            .is_some_and(|pre| names_termaxa_hook(&pre))
+            .is_some_and(|pre| registration_covers(&pre, tool))
             && settled(f)
     })
+}
+
+/// Whether a `PreToolUse` list holds a `termaxa hook` of the project's or
+/// the user's own whose matcher lets `tool` through: any such hook, for a
+/// call that names no tool (a session's start). A matcher this cannot read
+/// counts as not letting the tool through, so both hooks judge the call,
+/// which costs a second record line and leaves nothing ungated.
+fn registration_covers(pre: &serde_json::Value, tool: Option<&str>) -> bool {
+    pre.as_array().is_some_and(|groups| {
+        groups.iter().any(|group| {
+            group.get("hooks").is_some_and(names_termaxa_hook)
+                && tool.is_none_or(|tool| {
+                    claude_matcher_covers(group.get("matcher").and_then(|m| m.as_str()), tool)
+                        == Some(true)
+                })
+        })
+    })
+}
+
+/// Whether a Claude Code hook's matcher lets `tool` through, as Claude
+/// Code's hooks reference describes a matcher: none, an empty one or `*`
+/// lets every tool through; letters, digits and `_`, with `|` (or, from
+/// 2.1.191, `,`) between names, name tools exactly and case-sensitively;
+/// anything else is a regular expression tested anywhere in the name, which
+/// this does not evaluate: `None`.
+pub(crate) fn claude_matcher_covers(matcher: Option<&str>, tool: &str) -> Option<bool> {
+    let matcher = matcher.unwrap_or("").trim();
+    if matcher.is_empty() || matcher == "*" {
+        return Some(true);
+    }
+    if matcher
+        .chars()
+        .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '|' | ',' | ' ')))
+    {
+        return None;
+    }
+    Some(
+        matcher
+            .split(['|', ','])
+            .map(str::trim)
+            .any(|name| name == tool),
+    )
 }
 
 /// How long a registration has to have been in its file before a plugin's
@@ -1754,7 +1804,7 @@ fn settled(file: &std::path::Path) -> bool {
 /// launcher in front (`env X=1 termaxa hook`) all read as the hook, and a
 /// wrapper script that calls it from inside does not: both hooks run for
 /// that one, which costs a second record and takes nothing away.
-fn names_termaxa_hook(v: &serde_json::Value) -> bool {
+pub(crate) fn names_termaxa_hook(v: &serde_json::Value) -> bool {
     match v {
         serde_json::Value::Array(items) => items.iter().any(names_termaxa_hook),
         serde_json::Value::Object(map) => {
@@ -1814,7 +1864,8 @@ pub(crate) fn plugin_answer(raw_payload: &str) -> Option<Outcome> {
         exit_code: 0,
         audit_seq: None,
     };
-    if registers_own_hook(&dir) {
+    let tool = json.get("tool_name").and_then(|t| t.as_str());
+    if registers_own_hook(&dir, tool) {
         return Some(nothing);
     }
     let event = json
@@ -3911,6 +3962,53 @@ mod tests {
         assert!(said.contains("watching this project"), "{said}");
         assert_eq!(std::fs::read_to_string(&hooks).unwrap(), "{}\n");
         assert_eq!(std::fs::read_to_string(&registry).unwrap(), "{}\n");
+    }
+
+    /// A registration stands the plugin's hook down only for the tools its
+    /// matcher lets through. A project an earlier `init` wired on `Bash`
+    /// alone leaves Claude Code's `PowerShell` tool to the plugin's hook,
+    /// which judges that call and stands down for a Bash one; wired on
+    /// `Bash|PowerShell`, it stands down for both. A matcher this cannot
+    /// read leaves every call to both hooks.
+    #[test]
+    fn a_plugins_hook_stands_down_only_for_the_tools_a_registration_covers() {
+        let mut env = crate::testutil::TestEnv::new("hook-plugin-tools");
+        let _user = env.plugin_hook();
+        let call = |dir: &std::path::Path, tool: &str| {
+            json!({
+                "session_id": "a",
+                "cwd": dir.display().to_string(),
+                "hook_event_name": "PreToolUse",
+                "tool_name": tool,
+                "tool_input": { "command": "Remove-Item -Recurse -Force ./scratch" }
+            })
+            .to_string()
+        };
+        let stands_down =
+            |dir: &std::path::Path, tool: &str| plugin_answer(&call(dir, tool)).is_some();
+        for (name, matcher, bash, powershell) in [
+            ("earlier", "Bash", true, false),
+            ("now", "Bash|PowerShell", true, true),
+            ("commas", "Bash, PowerShell", true, true),
+            ("every-tool", "*", true, true),
+            ("regex", "^(Bash|PowerShell)$", false, false),
+        ] {
+            let proj = checkout(&env, name);
+            std::fs::create_dir_all(proj.join(".claude")).unwrap();
+            let settings = proj.join(".claude").join("settings.json");
+            let wired = json!({ "hooks": { "PreToolUse": [ {
+                "matcher": matcher,
+                "hooks": [ { "type": "command", "command": "termaxa hook" } ]
+            } ] } });
+            std::fs::write(&settings, wired.to_string()).unwrap();
+            settle(&settings);
+            assert_eq!(stands_down(&proj, "Bash"), bash, "{name}: Bash");
+            assert_eq!(
+                stands_down(&proj, "PowerShell"),
+                powershell,
+                "{name}: PowerShell"
+            );
+        }
     }
 
     /// A project that registers `termaxa hook` itself is left to that hook:
