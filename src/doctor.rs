@@ -561,7 +561,10 @@ fn report_agent(
             );
             println!(
                 "    {}",
-                dim("the registered command did not return a decision when invoked")
+                dim(&format!(
+                    "the registered command did not return a decision within {} s when invoked",
+                    PROBE_TIMEOUT.as_secs()
+                ))
             );
             println!("    {}", cyan(fix));
             problems.push(format!(
@@ -899,7 +902,14 @@ fn walk_for_command(v: &serde_json::Value, out: &mut Option<String>) {
     }
 }
 
-const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long the probe waits for the registered command to answer. The
+/// agents wait far longer for a hook (`init` gives Codex 15 seconds, Hermes
+/// gives 30), and a binary scanned on its first start can take a few: on
+/// GitHub's windows-2025-vs2026 image 20261123.321.1, under the 2 seconds
+/// this was until Nov 2026, a live hook was twice reported as not firing.
+/// The Hermes probe already waits this long for the same reason. A hook
+/// that hangs is still reported as not firing, after this long.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Run the registered command THROUGH THE SHELL — as the agents do — with
 /// the payload on stdin and a hard timeout.
@@ -1233,9 +1243,6 @@ mod tests {
         assert_eq!(hook_live(&settings, &dir), (HookState::Dead, None));
     }
 
-    /// The timeout the scope specified. A hanging hook is Dead within ~2s;
-    /// without this, `doctor` hung forever, once per detected agent —
-    /// demonstrated against the first draft with `timeout 8` exiting 124.
     /// A registered command that goes away without reading its stdin - as
     /// `sh -c "termaxa hook"` does on a PATH with no termaxa, exiting 127
     /// at once - must come back as a broken pipe, not as this process
@@ -1271,6 +1278,10 @@ mod tests {
         assert_eq!(after, libc::SIG_DFL, "the disposition is put back");
     }
 
+    /// The timeout the scope specified. A hanging hook is Dead once
+    /// `PROBE_TIMEOUT` has passed; without this, `doctor` hung forever, once
+    /// per detected agent — demonstrated against the first draft with
+    /// `timeout 8` exiting 124.
     #[test]
     #[cfg(unix)]
     fn a_hanging_hook_is_dead_within_the_timeout() {
@@ -1285,10 +1296,28 @@ mod tests {
 
         assert_eq!(state, (HookState::Dead, None));
         assert!(
-            took >= std::time::Duration::from_millis(1500)
-                && took < std::time::Duration::from_secs(6),
-            "the probe must give up at ~2s, not hang: took {took:?}"
+            took >= PROBE_TIMEOUT - std::time::Duration::from_millis(500)
+                && took < PROBE_TIMEOUT + std::time::Duration::from_secs(4),
+            "the probe must give up at {PROBE_TIMEOUT:?}, not hang: took {took:?}"
         );
+    }
+
+    /// A hook that answers only after a few seconds, as a binary scanned on
+    /// its first start can, is live: the agents wait that long for it, so
+    /// `doctor` does too. The 2-second probe reported it as not firing,
+    /// which is what two `doctor_output` tests met on one Windows runner
+    /// image.
+    #[test]
+    #[cfg(unix)]
+    fn a_hook_that_answers_after_three_seconds_is_live() {
+        let tmp = TempTree::new("doc-slow");
+        let dir = tmp.path().to_path_buf();
+        let script = fake_hook(
+            &dir.join("bin"),
+            "#!/bin/sh\ncat >/dev/null\nsleep 3\nprintf '{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\"}}'\n",
+        );
+        let settings = settings_for(&dir, &format!("'{}' hook", script.display()));
+        assert_eq!(hook_live(&settings, &dir), (HookState::Live, Some(true)));
     }
 
     #[test]
