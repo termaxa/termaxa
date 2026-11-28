@@ -41,8 +41,10 @@ On an earlier version with plugins:
   and for `PreToolUse` and `PostToolUse` on `Bash`, `PowerShell`, `Write`,
   `Edit`, `MultiEdit` and `NotebookEdit`. `PowerShell` is Claude Code's
   other shell tool, the main one on Windows where it is on; until 0.1.2
-  the plugin left it out. The plugin holds no program and no script: this
-  file, `.claude-plugin/plugin.json` and `hooks/hooks.json`.
+  the plugin left it out. At `PreToolUse` the hook fails closed: on Claude
+  Code 2.1.295 or later a call whose hook cannot start, fails or times out
+  is refused (`onFailure`, from 0.1.3). The plugin holds no program and no
+  script: this file, `.claude-plugin/plugin.json` and `hooks/hooks.json`.
 - `termaxa` reads what Claude Code sends the hook (the command, or the path
   a tool writes), the project's policy if there is one, and the files a
   command would change. It writes its record and its copies under
@@ -51,8 +53,9 @@ On an earlier version with plugins:
 - Nothing is sent or fetched over the network, unless a project's policy
   sets a `notify` webhook, which then receives the commands it names.
 
-Without `termaxa` on `PATH` the hook cannot run, and nothing is watched or
-refused until it is installed.
+Without `termaxa` on `PATH` the hook cannot run: until it is installed,
+Claude Code 2.1.295 or later refuses every shell command and file write,
+and an earlier version runs them unwatched.
 
 ## Turning it off
 

@@ -1335,8 +1335,18 @@ pub fn run(
                     crate::doctor::HookState::Dead => {
                         verified_dead = true;
                         println!("\n✗ the hook is registered but did NOT answer when invoked.");
-                        println!("  Commands would run ungated, and this is the state that");
-                        println!("  looks safe. Most often the binary is not on PATH:");
+                        if crate::doctor::hooks_fail_closed(&settings) {
+                            println!(
+                                "  Claude Code 2.1.295 or later refuses every shell command and"
+                            );
+                            println!(
+                                "  file write until it does; an earlier one runs them ungated."
+                            );
+                            println!("  Most often the binary is not on PATH:");
+                        } else {
+                            println!("  Commands would run ungated, and this is the state that");
+                            println!("  looks safe. Most often the binary is not on PATH:");
+                        }
                         println!("      which termaxa      # should print a path");
                         println!("  Then `termaxa doctor` for the full picture.");
                     }
@@ -1556,8 +1566,8 @@ fn record_fingerprint(state_dir: &Path, policy_path: &Path) -> Result<Option<Str
 }
 
 /// Registers the hooks in `.claude/settings.json`; `true` when the shell
-/// hook was not registered there before, or now covers a shell tool it did
-/// not.
+/// hook was not registered there before, now covers a shell tool it did
+/// not, or now fails closed where it did not.
 fn install_claude_hook(dir: &Path) -> Result<bool> {
     let claude_dir = dir.join(".claude");
     fs::create_dir_all(&claude_dir)?;
@@ -1604,6 +1614,11 @@ fn install_claude_hook(dir: &Path) -> Result<bool> {
     if ensure_hook(arr, WRITE_MATCHER) {
         println!("✓ installed PreToolUse write-tool hook in .claude/settings.json");
     }
+    let closed = fail_closed(arr);
+    if closed > 0 {
+        println!("✓ the PreToolUse hooks fail closed: a termaxa that cannot start, fails or");
+        println!("  times out blocks the call (onFailure, Claude Code 2.1.295 or later)");
+    }
 
     // PostToolUse receipt hooks (the Bash one feeds the breaker's
     // approved-ask exclusion). Same command; Termaxa branches on the event
@@ -1636,7 +1651,39 @@ fn install_claude_hook(dir: &Path) -> Result<bool> {
     }
 
     fs::write(&settings_path, serde_json::to_string_pretty(&settings)?)?;
-    Ok(shell != ShellHook::Present)
+    Ok(shell != ShellHook::Present || closed > 0)
+}
+
+/// Claude Code blocks a call whose PreToolUse hook cannot start, fails or
+/// times out only where the hook says so, with `"onFailure": "block"`
+/// (2.1.295 or later); otherwise each of those lets the command run.
+/// Measured Nov 29, 2026 on 2.1.332, with a command the project's own
+/// permissions allowed: termaxa missing from PATH, a hook that exited 1
+/// and one that outlasted its timeout each let it run, and with the key
+/// each was refused, while termaxa's own allow, ask and deny came back as
+/// before. 2.1.294 loads the hook with the key and ignores it.
+///
+/// Set on each Termaxa handler at PreToolUse that does not say otherwise:
+/// `"continue"`, written by the person, is theirs. Not at PostToolUse,
+/// where the call has run and there is nothing left to block. Returns how
+/// many handlers it set.
+fn fail_closed(arr: &mut [Value]) -> usize {
+    let mut set = 0;
+    for entry in arr.iter_mut() {
+        let Some(handlers) = entry.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
+            continue;
+        };
+        for handler in handlers.iter_mut() {
+            if !crate::hook::names_termaxa_hook(handler) || handler.get("onFailure").is_some() {
+                continue;
+            }
+            if let Some(fields) = handler.as_object_mut() {
+                fields.insert("onFailure".into(), json!("block"));
+                set += 1;
+            }
+        }
+    }
+    set
 }
 
 /// Claude Code's shell tools: `Bash`, and `PowerShell`, whose hook input is
@@ -1762,7 +1809,8 @@ fn print_hook_snippet() {
 }
 
 /// The hand-wiring snippet, built from the same matcher constants `init`
-/// installs, so the two cannot drift apart.
+/// installs, so the two cannot drift apart, and failing closed where `init`
+/// makes it.
 fn print_hook_snippet_text() -> String {
     let entry = |matcher: &str| {
         json!({
@@ -1770,9 +1818,11 @@ fn print_hook_snippet_text() -> String {
             "hooks": [{ "type": "command", "command": "termaxa hook" }]
         })
     };
+    let mut pre = vec![entry(BASH_MATCHER), entry(WRITE_MATCHER)];
+    fail_closed(&mut pre);
     let snippet = json!({
         "hooks": {
-            "PreToolUse": [entry(BASH_MATCHER), entry(WRITE_MATCHER)],
+            "PreToolUse": pre,
             "PostToolUse": [entry(BASH_MATCHER), entry(WRITE_MATCHER)],
         }
     });
@@ -2584,9 +2634,120 @@ mod tests {
         .unwrap();
         let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(pre.len(), 3, "{pre:?}");
-        assert_eq!(pre[0], shared);
+        assert_eq!(pre[0]["matcher"], "Bash");
+        // Termaxa's handler in the shared entry fails closed; theirs is as
+        // they wrote it.
+        let theirs = shared["hooks"][1].clone();
+        assert_eq!(
+            pre[0]["hooks"],
+            json!([
+                { "type": "command", "command": "termaxa hook", "onFailure": "block" },
+                theirs,
+            ])
+        );
         assert_eq!(pre[1]["matcher"], "PowerShell");
         assert_eq!(pre[2]["matcher"], WRITE_MATCHER);
+    }
+
+    fn handlers<'a>(v: &'a Value, event: &str) -> Vec<&'a Value> {
+        v["hooks"][event]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|e| e["hooks"].as_array().unwrap())
+            .collect()
+    }
+
+    /// A Termaxa that cannot start, fails or times out lets the call run
+    /// under Claude Code unless its PreToolUse hook says `onFailure:
+    /// "block"` (2.1.295 or later; measured Nov 29, 2026). `init` writes it
+    /// on each PreToolUse handler, and on none at PostToolUse, where the
+    /// call has already run.
+    #[test]
+    fn init_makes_its_pretooluse_hooks_fail_closed_and_no_others() {
+        let tmp = TempTree::new("init-fail-closed");
+        let proj = tmp.dir("proj");
+        install_claude_hook(&proj).unwrap();
+
+        let settings = proj.join(".claude").join("settings.json");
+        let v: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+        let pre = handlers(&v, "PreToolUse");
+        assert_eq!(pre.len(), 2, "{pre:?}");
+        for h in pre {
+            assert_eq!(h["onFailure"], "block", "{h}");
+        }
+        let post = handlers(&v, "PostToolUse");
+        assert_eq!(post.len(), 2, "{post:?}");
+        for h in post {
+            assert!(h.get("onFailure").is_none(), "{h}");
+        }
+        assert!(crate::doctor::hooks_fail_closed(&settings));
+    }
+
+    /// The upgrade: a registration as v0.25.2 wrote it, both matchers and
+    /// no `onFailure`, fails closed after `init` runs again, which asks for
+    /// a restart because an open session read the old one; a run after that
+    /// changes nothing.
+    #[test]
+    fn rerunning_init_makes_an_earlier_registration_fail_closed() {
+        let tmp = TempTree::new("init-fail-closed-upgrade");
+        let proj = tmp.dir("proj");
+        let ours = json!([{ "type": "command", "command": "termaxa hook" }]);
+        let earlier = json!({ "hooks": {
+            "PreToolUse": [
+                { "matcher": BASH_MATCHER, "hooks": ours.clone() },
+                { "matcher": WRITE_MATCHER, "hooks": ours.clone() },
+            ],
+            "PostToolUse": [
+                { "matcher": BASH_MATCHER, "hooks": ours.clone() },
+                { "matcher": WRITE_MATCHER, "hooks": ours.clone() },
+            ],
+        }});
+        tmp.file("proj/.claude/settings.json", &earlier.to_string());
+        let settings = proj.join(".claude").join("settings.json");
+        assert!(!crate::doctor::hooks_fail_closed(&settings));
+
+        assert!(
+            install_claude_hook(&proj).unwrap(),
+            "a hook that now fails closed asks for a restart"
+        );
+        assert!(crate::doctor::hooks_fail_closed(&settings));
+        let v: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(pre_matchers(&settings), vec![BASH_MATCHER, WRITE_MATCHER]);
+        assert!(handlers(&v, "PostToolUse")
+            .iter()
+            .all(|h| h.get("onFailure").is_none()));
+        assert!(
+            !install_claude_hook(&proj).unwrap(),
+            "nothing left to change"
+        );
+    }
+
+    /// `"continue"` on Termaxa's own handler is a choice someone made, and
+    /// `init` keeps it; `doctor` then says the hook fails open.
+    #[test]
+    fn a_continue_written_on_the_termaxa_hook_is_kept() {
+        let tmp = TempTree::new("init-fail-closed-continue");
+        let proj = tmp.dir("proj");
+        let theirs =
+            json!({ "type": "command", "command": "termaxa hook", "onFailure": "continue" });
+        tmp.file(
+            "proj/.claude/settings.json",
+            &json!({ "hooks": { "PreToolUse": [
+                { "matcher": BASH_MATCHER, "hooks": [theirs.clone()] },
+            ] } })
+            .to_string(),
+        );
+
+        install_claude_hook(&proj).unwrap();
+        let settings = proj.join(".claude").join("settings.json");
+        let v: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(v["hooks"]["PreToolUse"][0]["hooks"][0], theirs);
+        assert_eq!(
+            v["hooks"]["PreToolUse"][1]["hooks"][0]["onFailure"], "block",
+            "the write-tool hook init added fails closed"
+        );
+        assert!(!crate::doctor::hooks_fail_closed(&settings));
     }
 
     /// The snippet is what someone wires by hand when `init` cannot write the
@@ -2599,10 +2760,25 @@ mod tests {
         assert!(snippet.contains(WRITE_MATCHER));
     }
 
+    /// Wired by hand from the snippet, the hook fails closed where `init`
+    /// makes it: at PreToolUse, and there only.
+    #[test]
+    fn the_printed_snippet_fails_closed_at_pretooluse() {
+        let text = print_hook_snippet_text();
+        let v: Value = serde_json::from_str(&text[text.find('{').unwrap()..]).unwrap();
+        assert!(handlers(&v, "PreToolUse")
+            .iter()
+            .all(|h| h["onFailure"] == "block"));
+        assert!(handlers(&v, "PostToolUse")
+            .iter()
+            .all(|h| h.get("onFailure").is_none()));
+    }
+
     /// The Claude Code plugin in `claude-code-plugin/` registers what `init`
-    /// registers, on the same matchers, with `--plugin`, and one hook more
-    /// for the line a watched session is told at its start. Read from the
-    /// folder the marketplace serves, so the two cannot drift apart.
+    /// registers, on the same matchers, with `--plugin`, failing closed at
+    /// PreToolUse as `init`'s hook does, and one hook more for the line a
+    /// watched session is told at its start. Read from the folder the
+    /// marketplace serves, so the two cannot drift apart.
     #[test]
     fn the_plugin_registers_what_init_registers_with_the_session_line() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -2618,7 +2794,10 @@ mod tests {
         assert_eq!(names, ["PostToolUse", "PreToolUse", "SessionStart"]);
 
         let handler = json!([{ "type": "command", "command": "termaxa hook --plugin" }]);
-        for event in ["PreToolUse", "PostToolUse"] {
+        let closed = json!([
+            { "type": "command", "command": "termaxa hook --plugin", "onFailure": "block" }
+        ]);
+        for (event, expected) in [("PreToolUse", &closed), ("PostToolUse", &handler)] {
             let groups = events[event].as_array().expect("matcher groups");
             let matchers: Vec<&str> = groups
                 .iter()
@@ -2626,7 +2805,7 @@ mod tests {
                 .collect();
             assert_eq!(matchers, [BASH_MATCHER, WRITE_MATCHER], "{event}");
             for g in groups {
-                assert_eq!(g["hooks"], handler, "{event}");
+                assert_eq!(&g["hooks"], expected, "{event}");
             }
         }
         let start = events["SessionStart"].as_array().expect("one group");
