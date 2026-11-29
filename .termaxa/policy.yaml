@@ -492,6 +492,14 @@ rules:
     action: deny
     reason: "Deleting shadow copies destroys the recovery point itself."
     floor: true
+  # Emptying the Recycle Bin is the same delete for everything sent there.
+  # Field report, Nov 2026: an agent ran `Clear-RecycleBin -DriveLetter M
+  # -Force`, which no rule named, so it was asked by the default: a run
+  # wherever the agent answers its own asks.
+  - match: "*Clear-RecycleBin*"
+    action: deny
+    reason: "Emptying the Recycle Bin destroys the recovery point for everything deleted into it."
+    floor: true
   # A local database is somebody's months of work as often as it is a
   # throwaway. Field report, Sep 2026: an agent asked to fix a UI ran
   # `npx supabase db reset` and wiped a database holding months of notes,
@@ -800,6 +808,14 @@ rules:
     action: allow
   - match: "git config --get*"
     action: allow
+  # `git config <key>` with nothing after the key prints its value, and
+  # with a value after it writes one, so only the two names a commit is
+  # signed with are allowed, and only bare. `git config user.name` asked in
+  # a Claude Code session in WSL on Nov 29, 2026, before its first commit.
+  - match: "git config user.name"
+    action: allow
+  - match: "git config user.email"
+    action: allow
   - match: "git remote"
     action: allow
   - match: "git tag"
@@ -811,6 +827,14 @@ rules:
   - match: "git remote -v"
     action: allow
   - match: "git fetch*"
+    action: allow
+  # A pull request's page and its checks, through GitHub's CLI: both print
+  # and change nothing. `gh pr view` asked in the same session; `gh pr
+  # checks` is the same reading of a PR's CI. `gh pr merge` stays an ask
+  # above, and the rest of `gh` falls to the default.
+  - match: "gh pr view*"
+    action: allow
+  - match: "gh pr checks*"
     action: allow
   - match: "terraform plan*"
     action: allow
@@ -1000,3 +1024,8 @@ circuit_breaker:
 # retention:
 #   keep: 50
 #   days: 30
+# A refusal, also as a desktop notification. Under Claude Code a refusal
+# asks the terminal for one (OSC 777), so it is seen while the session goes
+# on; a terminal that does not show OSC 777 passes over it, and no other
+# harness is sent one. `off` sends none.
+# desktop_notify: off
