@@ -2,6 +2,33 @@
 
 All notable changes to Termaxa. Format loosely follows [Keep a Changelog](https://keepachangelog.com/); this project is pre-1.0, so minor versions may include breaking changes to the policy schema or CLI.
 
+## v0.26.1 — on Linux a path under `/mnt/c` is the directory it names, and a commit whose message comes from a heredoc is not an ask
+
+**In plain words:** termaxa read a path written `/mnt/c/...` as Windows' drive C:, the drive WSL mounts there, on every platform. On Linux, WSL included, that drive exists nowhere, so nothing under such a path could be read off the disk. A write through a shell pattern there met no path rule: `echo x > /mnt/c/Users/me/proj/.cl*/settings.json` was allowed by `echo *`, where the same line under a Linux path is refused for writing to the hook configuration. A delete or an overwrite there was previewed as a path that does not exist, and nothing was copied first. Under WSL that is any Windows-side file a command names by its WSL path. On Linux such a path is now read where it is, and on Windows as before. Apart from that, from the same day's use of Claude Code in WSL: a commit whose message comes from a quoted heredoc or a file is no longer an ask, the starter allows reading a commit's names and a pull request's page and checks, and `doctor` and `init` name an agent found only on a Windows drive as the Windows side's.
+
+Security release for [GHSA-j2rw-gvx5-477q](https://github.com/termaxa/termaxa/security/advisories/GHSA-j2rw-gvx5-477q) (High), found on Nov 29, 2026 in the maintainers' own use, when an `rm` of a file Claude Code had just written under `/mnt/c` was previewed as not existing, and measured on the Linux release binaries from v0.9.0 to v0.26.0. Four PRs: #221 is the fix; #220, #222 and #223 are the changes above.
+
+### Security
+
+- On Linux, WSL included, a path written `/mnt/<letter>/...` is resolved where it is; only on Windows is it read as the drive WSL mounts there. A pattern under such a path is opened for the path rules, a `cd` there takes the relative paths after it there, and a delete or an overwrite there is previewed and copied first. With the starter, `echo x > .../.cl*/settings.json`, `.../.ter[m]axa/policy.yaml` and `.../.en[v]` under `/mnt/c` are refused, as under a Linux path, and so is `rm .../.claude/*.json` there (#221).
+
+### Changed
+
+- A quoted heredoc fed to `git commit` that reads its message from standard input (`-F -`, `--file=-`, or `/dev/stdin` for `-`) is read as the message: its lines are matched against deny rules only, as an interpreter's program is. The context check reads `-f` as written, so a capital `-F`, a file to `git commit` and fixed strings to `grep`, no longer escalates an allow to an ask. A commit whose message comes from a heredoc or a file is allowed by `git commit*`; one whose message says `rm -rf` is still refused by the starter's `*rm -rf*`, which matches the text anywhere (#222).
+- The starter allows `git config user.name` and `git config user.email` with nothing after them, `gh pr view` and `gh pr checks`. With a value after the key `git config` writes, and asks as before; `gh pr merge` stays an ask. This repo's own policy is the starter again, with #215's floor rule on `Clear-RecycleBin` (#223).
+- Under WSL, `doctor` and `init` name an agent found only on a Windows drive as the Windows side's, and `doctor` no longer counts it as something to fix (#220).
+
+### Measured and documented
+
+- The range, on the Linux release binaries, each with the starter its own `init` writes, against the same files under `/mnt/c` and under a Linux path. From v0.14.0, whose delete preview and copy aside share one path resolution, an `rm` under `/mnt/c` was previewed as not existing and took no copy; v0.9.0 and v0.13.0 took one. From v0.15.0 an overwrite through a redirection there took no copy, and from v0.21.4 a delete after a `cd` there. From v0.21.10 `rm .../.claude/*.json` there was an ask, and from v0.22.0 the three pattern writes, written there or after a `cd` there, were allowed. A command run in a project under `/mnt/c` that names its files relative to the project was judged as on any other path. With the fix each line is refused under `/mnt/c` as under the Linux path, and the copies are taken.
+- The asks of the session that found it, Claude Code in WSL on 0.26.0. Now allowed: a commit through `git commit -F - <<'EOF'`, `git config user.name` and `gh pr view`. Left as they were, each for a reason: `git checkout -b` and `git switch -c`, where a rule cannot keep out `-f` and `--discard-changes`; `awk`, which can write files and run commands; a `python3 -` heredoc and the repo's own `./target/release/termaxa`, which run code the agent can change; and an `rm`, which asks by design and is now previewed right. A commit message that says `rm -rf` is still refused: an exception for reads makes it an ask, not an allow, and makes `echo 'rm -rf ~' | sh` an ask where it is a deny.
+- The READMEs counted 249 rules in the starter, 58 of them floor, the numbers before #215; there are 254 now, 59 of them floor.
+- 829 tests on Linux (12 new), 754 on Windows (748 at v0.26.0).
+
+### Upgrade note
+
+Nothing to run again for the fix: it is in the binary. A policy an earlier `init` wrote keeps its own rules, so the four new allows are in examples/policy.yaml to copy; a project the plugin watches gets them with the binary.
+
 ## v0.26.0 — Claude Code's PowerShell tool reaches the gate, and a hook that cannot run blocks the call
 
 **In plain words:** Claude Code has two shell tools, Bash and PowerShell, and on Windows PowerShell is often the one it uses. `termaxa init --claude-code` and the Claude Code plugin hooked only Bash, so a command run through the PowerShell tool was never shown to the gate: no verdict, no copy aside, no line in the record, whatever the policy said, while `termaxa doctor` called the hook live. They now hook both, and running `init` again fixes a project an earlier version wired. Under Claude Code the hook also fails closed now: a termaxa that is missing, crashes or hangs blocks the call on Claude Code 2.1.295 or later, where it let the command run. And three smaller changes: the starter refuses `Clear-RecycleBin` on the floor, a refusal under Claude Code is also a desktop notification, and `doctor`'s liveness probe no longer previews a delete of the drive root.

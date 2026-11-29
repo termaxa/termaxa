@@ -350,7 +350,7 @@ circuit_breaker:
   threshold: 2
 ```
 
-`init` が書き出すスターターには 249 個のルールがあります。内訳は許可 162、確認 14、拒否 73 で、うち 58 が floor です。ネイティブのファイルツール（Claude Code の `Write`、Cursor の `Delete`、Codex の `apply_patch`、Hermes の `write_file` と `patch`）は、同じパスのルールで、対象によって判定されます。門番自身のファイルは、読めるけれども、エージェントが気づかれずに書き換えることはできないルールで守られています。`doctor` がフィンガープリントを報告します。`unrecognised: deny` と `backup_failure: deny` は、無人で動かすときの二つのスイッチです。
+`init` が書き出すスターターには 254 個のルールがあります。内訳は許可 166、確認 14、拒否 74 で、うち 59 が floor です。ネイティブのファイルツール（Claude Code の `Write`、Cursor の `Delete`、Codex の `apply_patch`、Hermes の `write_file` と `patch`）は、同じパスのルールで、対象によって判定されます。門番自身のファイルは、読めるけれども、エージェントが気づかれずに書き換えることはできないルールで守られています。`doctor` がフィンガープリントを報告します。`unrecognised: deny` と `backup_failure: deny` は、無人で動かすときの二つのスイッチです。
 
 ## アーキテクチャ
 
@@ -427,7 +427,7 @@ Termaxa は 1.0 より前の版です。実際に動き、テストされてい�
 
 ## コントリビュート
 
-Rust 2021、本番コードは約 30,400 行、テストは約 32,700 行、Linux 上のテストは 817 件、CI は Linux、macOS、Windows で動きます。`cargo fmt`、`cargo clippy -- -D warnings`、`cargo test` が関門で、門番のルールは門番自身にも適用されます。ここでは意見より計測が勝ちます。判定を変える変更には、それを示すフィクスチャを付けてください。
+Rust 2021、本番コードは約 30,800 行、テストは約 33,100 行、Linux 上のテストは 829 件、CI は Linux、macOS、Windows で動きます。`cargo fmt`、`cargo clippy -- -D warnings`、`cargo test` が関門で、門番のルールは門番自身にも適用されます。ここでは意見より計測が勝ちます。判定を変える変更には、それを示すフィクスチャを付けてください。
 
 ## セキュリティ
 
