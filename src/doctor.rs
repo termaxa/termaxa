@@ -138,15 +138,22 @@ pub fn run(dir: &Path) -> Result<i32> {
     let copilot_hooks = dir.join(".github").join("hooks").join("hooks.json");
 
     let mut any_agent = false;
+    // Under WSL, a program only on a Windows drive is the Windows side's.
+    let host = crate::init::Host::read();
+    let locate = |bin: &str| crate::init::locate_here(bin, &host);
+    use crate::init::Found;
 
     // Claude Code
-    let claude_present = dir.join(".claude").exists() || crate::init::which("claude");
-    if claude_present {
+    let claude_in_project = dir.join(".claude").exists();
+    let claude_found = locate("claude");
+    if claude_in_project || claude_found != Found::Absent {
         any_agent = true;
         let wired = hook_live(&claude_settings, dir);
         let closed = hooks_fail_closed(&claude_settings);
-        report_agent(
+        report_found(
             "Claude Code",
+            claude_in_project,
+            &claude_found,
             wired,
             "termaxa init --claude-code",
             if closed {
@@ -181,17 +188,31 @@ pub fn run(dir: &Path) -> Result<i32> {
     }
 
     // Cursor
-    let cursor_present = dir.join(".cursor").exists() || crate::init::which("cursor");
-    if cursor_present {
+    let cursor_in_project = dir.join(".cursor").exists();
+    let cursor_found = locate("cursor");
+    if cursor_in_project || cursor_found != Found::Absent {
         any_agent = true;
         let wired = hook_live(&cursor_hooks, dir);
-        report_agent(
+        let shown = report_found(
             "Cursor",
+            cursor_in_project,
+            &cursor_found,
             wired,
             "termaxa init --cursor",
             UNGATED,
             &mut problems,
         );
+        if shown == Shown::WindowsSide {
+            // Whether a Windows Cursor opened on a WSL folder runs this
+            // project's .cursor/hooks.json, and where, has not been measured.
+            // Doctor says only what it knows: where Cursor was found, and
+            // what wires this project.
+            println!(
+                "    {}",
+                dim("if Cursor is run on this project, this wires it:")
+            );
+            println!("    {}", cyan("termaxa init --cursor"));
+        }
         if wired.0 != HookState::Absent {
             println!(
                 "    {}",
@@ -209,7 +230,8 @@ pub fn run(dir: &Path) -> Result<i32> {
     }
 
     // Codex / Copilot: only mention when detected, and label them honestly.
-    if crate::init::which("codex") {
+    let codex_found = locate("codex");
+    if codex_found != Found::Absent {
         any_agent = true;
         let mut wired = hook_live(&codex_hooks, dir);
         if wired.0 == HookState::Absent {
@@ -217,33 +239,42 @@ pub fn run(dir: &Path) -> Result<i32> {
                 wired = hook_live(g, dir);
             }
         }
-        report_agent(
+        let shown = report_found(
             "Codex CLI",
+            false,
+            &codex_found,
             wired,
             "termaxa init --codex",
             UNGATED,
             &mut problems,
         );
-        println!(
-            "    {}",
-            dim("live-tested Sep 2026 (v0.18); an ask is a refusal under Codex")
-        );
+        if shown == Shown::Here {
+            println!(
+                "    {}",
+                dim("live-tested Sep 2026 (v0.18); an ask is a refusal under Codex")
+            );
+        }
     }
-    if crate::init::which("copilot") || crate::init::which("gh") {
+    let copilot_found = locate("copilot");
+    if copilot_found != Found::Absent || crate::init::which("gh") {
         let wired = hook_live(&copilot_hooks, dir);
-        if wired.0 != HookState::Absent || crate::init::which("copilot") {
+        if wired.0 != HookState::Absent || copilot_found != Found::Absent {
             any_agent = true;
-            report_agent(
+            let shown = report_found(
                 "Copilot CLI",
+                false,
+                &copilot_found,
                 wired,
                 "termaxa init --copilot",
                 UNGATED,
                 &mut problems,
             );
-            println!(
-                "    {}",
-                dim("dialect read from a live capture (Sep 2026); deny not yet seen in its UI (issue #10)")
-            );
+            if shown == Shown::Here {
+                println!(
+                    "    {}",
+                    dim("dialect read from a live capture (Sep 2026); deny not yet seen in its UI (issue #10)")
+                );
+            }
         }
     }
 
@@ -616,6 +647,53 @@ fn report_agent(
             println!("    {}", cyan(fix));
             problems.push(format!("wire {} — `{}`", name, fix));
         }
+    }
+}
+
+/// How `doctor` reported an agent it looked for.
+#[derive(Debug, PartialEq, Eq)]
+enum Shown {
+    /// As an agent of this environment, by `report_agent`.
+    Here,
+    /// As a Windows program on WSL's PATH, which is not a problem here.
+    WindowsSide,
+    /// Not at all.
+    No,
+}
+
+/// One agent, found by its project directory (`in_project`), its hook
+/// (`wired`), or its program on PATH (`found`). A hook configured, the
+/// project's evidence, or the program in this environment report it as
+/// `report_agent` does. A program only on a Windows drive under WSL is a
+/// Windows install, whose hooks this environment does not hold, so it is
+/// named and not counted as something to fix.
+fn report_found(
+    name: &str,
+    in_project: bool,
+    found: &crate::init::Found,
+    wired: (HookState, Option<bool>),
+    fix: &str,
+    dead: &str,
+    problems: &mut Vec<String>,
+) -> Shown {
+    use crate::init::Found;
+    use crate::ui::dim;
+    if in_project || wired.0 != HookState::Absent || *found == Found::Here {
+        report_agent(name, wired, fix, dead, problems);
+        return Shown::Here;
+    }
+    match found {
+        Found::WindowsSide(at) => {
+            println!(
+                "{} {:<13}{}",
+                dim("·"),
+                name,
+                dim("on the Windows side, through WSL's PATH — not installed here")
+            );
+            println!("    {}", dim(&at.display().to_string()));
+            Shown::WindowsSide
+        }
+        _ => Shown::No,
     }
 }
 
@@ -1479,5 +1557,210 @@ mod tests {
             "the problem must name what happened: {}",
             problems[0]
         );
+    }
+
+    /// `/proc/mounts` as Ubuntu-24.04 under WSL 2 wrote it on Nov 29, 2026,
+    /// with the C: drive's mount point moved to `c_drive`: its `drivers`
+    /// line, which is 9p and not a drive, and the C: and D: drvfs lines.
+    fn wsl_mounts(c_drive: &Path) -> String {
+        format!(
+            "drivers /usr/lib/wsl/drivers 9p ro,nosuid,nodev,noatime,aname=drivers;fmask=222;dmask=222,cache=0x5,access=client,msize=65536,trans=fd,rfd=8,wfd=8 0 0\n\
+             C:\\134 {} 9p rw,noatime,aname=drvfs;path=C:\\;uid=1000;gid=1000;symlinkroot=/mnt/,cache=0x5,access=client,msize=65536,trans=fd,rfd=6,wfd=6 0 0\n\
+             D:\\134 /mnt/d 9p rw,noatime,aname=drvfs;path=D:\\;uid=1000;gid=1000;symlinkroot=/mnt/,cache=0x5,access=client,msize=65536,trans=fd,rfd=6,wfd=6 0 0\n",
+            c_drive.display()
+        )
+    }
+
+    /// A program file `name` in `dir`, executable.
+    #[cfg(unix)]
+    fn program(dir: &Path, name: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::create_dir_all(dir).expect("bin dir must be creatable");
+        let path = dir.join(name);
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n").expect("program must be writable");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("program must be executable");
+        path
+    }
+
+    /// The Codex `doctor` found on Nov 29, 2026, under `c_drive` where the
+    /// receipt has `/mnt/c/Users/User/AppData/Roaming/npm/codex`.
+    #[cfg(unix)]
+    fn windows_npm_codex(c_drive: &Path) -> std::path::PathBuf {
+        program(&c_drive.join("Users/User/AppData/Roaming/npm"), "codex")
+    }
+
+    #[cfg(unix)]
+    fn path_of(programs: &[&Path]) -> std::ffi::OsString {
+        std::env::join_paths(
+            programs
+                .iter()
+                .map(|p| p.parent().expect("a program's dir")),
+        )
+        .expect("test PATH must join")
+    }
+
+    #[cfg(unix)]
+    fn codex_report(
+        found: &crate::init::Found,
+        wired: (HookState, Option<bool>),
+    ) -> (Shown, Vec<String>) {
+        let mut problems = Vec::new();
+        let shown = report_found(
+            "Codex CLI",
+            false,
+            found,
+            wired,
+            "termaxa init --codex",
+            UNGATED,
+            &mut problems,
+        );
+        (shown, problems)
+    }
+
+    /// `/proc/mounts` on plain Linux with a disk mounted at `c_drive`: an
+    /// ext4 `/mnt/c` is a path like any other.
+    fn linux_mounts(c_drive: &Path) -> String {
+        format!(
+            "/dev/sda2 / ext4 rw,relatime 0 0\n\
+             proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n\
+             /dev/sdb1 {} ext4 rw,relatime 0 0\n",
+            c_drive.display()
+        )
+    }
+
+    /// The drives are the drvfs mounts, a space in a mount point is read
+    /// from its `\040`, WSL's `drivers` 9p mount is not one, and plain
+    /// Linux, `/mnt/c` included, has none.
+    #[test]
+    fn the_windows_drives_are_the_drvfs_mounts() {
+        use crate::init::Host;
+        let mounts = format!(
+            "{}E:\\134 /mnt/my\\040drive drvfs rw,noatime 0 0\n",
+            wsl_mounts(Path::new("/mnt/c"))
+        );
+        let drives: Vec<std::path::PathBuf> =
+            ["/mnt/c", "/mnt/d", "/mnt/my drive"].map(Into::into).into();
+        assert_eq!(Host::from_mounts(&mounts).windows_drives(), drives);
+        let linux = linux_mounts(Path::new("/mnt/c"));
+        assert!(Host::from_mounts(&linux).windows_drives().is_empty());
+    }
+
+    /// On plain Linux a program under `/mnt/c` is a program here, and an
+    /// unwired one is a problem.
+    #[cfg(unix)]
+    #[test]
+    fn on_plain_linux_a_program_under_mnt_c_is_an_agent_here() {
+        use crate::init::{locate, Found, Host};
+        let tmp = TempTree::new("doc-wsl-linux");
+        let c = tmp.dir("mnt/c");
+        let codex = windows_npm_codex(&c);
+        let host = Host::from_mounts(&linux_mounts(&c));
+        let found = locate("codex", Some(&path_of(&[&codex])), &host);
+        assert_eq!(found, Found::Here);
+        let (shown, problems) = codex_report(&found, (HookState::Absent, None));
+        assert_eq!(shown, Shown::Here);
+        assert_eq!(problems, vec!["wire Codex CLI — `termaxa init --codex`"]);
+    }
+
+    /// Under WSL a program found only on a Windows drive is the Windows
+    /// side's: named with where it was found, and not a problem here. The
+    /// receipt: on Nov 29, 2026 `doctor` exited 1 over Cursor, Codex and
+    /// Copilot from `/mnt/c/Users/User/AppData`.
+    #[cfg(unix)]
+    #[test]
+    fn under_wsl_a_program_only_on_a_windows_drive_is_not_a_problem_here() {
+        use crate::init::{locate, Found, Host};
+        let tmp = TempTree::new("doc-wsl-windows");
+        let c = tmp.dir("mnt/c");
+        let codex = windows_npm_codex(&c);
+        let elsewhere = program(&tmp.dir("usr/bin"), "git");
+        let host = Host::from_mounts(&wsl_mounts(&c));
+        let found = locate("codex", Some(&path_of(&[&elsewhere, &codex])), &host);
+        assert_eq!(found, Found::WindowsSide(codex));
+        let (shown, problems) = codex_report(&found, (HookState::Absent, None));
+        assert_eq!(shown, Shown::WindowsSide);
+        assert!(problems.is_empty(), "nothing to fix here: {problems:?}");
+    }
+
+    /// Under WSL with interop turned off (`[interop] enabled=false`), the
+    /// drives are still mounted and PATH may still name them, but the
+    /// Windows programs behind those launchers cannot start from WSL at all.
+    /// The decision is the mounts', so they stay the Windows side's: the
+    /// host is read from `/proc/mounts` alone, and the same lines with no
+    /// interop handler registered give the same answer.
+    #[cfg(unix)]
+    #[test]
+    fn under_wsl_with_interop_off_a_windows_program_is_still_not_installed_here() {
+        use crate::init::{locate, Found, Host};
+        let tmp = TempTree::new("doc-wsl-no-interop");
+        let c = tmp.dir("mnt/c");
+        let codex = windows_npm_codex(&c);
+        let host = Host::from_mounts(&wsl_mounts(&c));
+        let found = locate("codex", Some(&path_of(&[&codex])), &host);
+        assert_eq!(found, Found::WindowsSide(codex));
+        let (shown, problems) = codex_report(&found, (HookState::Absent, None));
+        assert_eq!(shown, Shown::WindowsSide);
+        assert!(problems.is_empty(), "nothing to fix here: {problems:?}");
+    }
+
+    /// Under WSL a program on both sides is installed here, even with the
+    /// Windows one first on PATH, and an unwired one is a problem.
+    #[cfg(unix)]
+    #[test]
+    fn under_wsl_a_program_on_both_sides_is_an_agent_here() {
+        use crate::init::{locate, Found, Host};
+        let tmp = TempTree::new("doc-wsl-both");
+        let c = tmp.dir("mnt/c");
+        let windows = windows_npm_codex(&c);
+        let linux = program(&tmp.dir("home/u/.local/bin"), "codex");
+        let host = Host::from_mounts(&wsl_mounts(&c));
+        let found = locate("codex", Some(&path_of(&[&windows, &linux])), &host);
+        assert_eq!(found, Found::Here);
+        let (shown, problems) = codex_report(&found, (HookState::Absent, None));
+        assert_eq!(shown, Shown::Here);
+        assert_eq!(problems, vec!["wire Codex CLI — `termaxa init --codex`"]);
+    }
+
+    /// Under WSL, an agent whose hook is configured, or whose directory is
+    /// in the project, is reported as before though its program is only on
+    /// a Windows drive: a dead hook and an unwired `.cursor/` are still
+    /// problems here.
+    #[cfg(unix)]
+    #[test]
+    fn under_wsl_a_configured_hook_is_reported_as_before() {
+        use crate::init::{locate, Host};
+        let tmp = TempTree::new("doc-wsl-wired");
+        let c = tmp.dir("mnt/c");
+        let codex = windows_npm_codex(&c);
+        let host = Host::from_mounts(&wsl_mounts(&c));
+        let found = locate("codex", Some(&path_of(&[&codex])), &host);
+
+        let (shown, problems) = codex_report(&found, (HookState::Live, Some(true)));
+        assert_eq!(shown, Shown::Here);
+        assert!(
+            problems.is_empty(),
+            "a live hook is nothing to fix: {problems:?}"
+        );
+
+        let (shown, problems) = codex_report(&found, (HookState::Dead, None));
+        assert_eq!(shown, Shown::Here);
+        assert_eq!(
+            problems,
+            vec!["Codex CLI hook is registered but does not run — re-run `termaxa init --codex`"]
+        );
+
+        let mut problems = Vec::new();
+        let shown = report_found(
+            "Cursor",
+            true,
+            &found,
+            (HookState::Absent, None),
+            "termaxa init --cursor",
+            UNGATED,
+            &mut problems,
+        );
+        assert_eq!(shown, Shown::Here);
+        assert_eq!(problems, vec!["wire Cursor — `termaxa init --cursor`"]);
     }
 }
