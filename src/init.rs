@@ -814,6 +814,14 @@ rules:
     action: allow
   - match: "git config --get*"
     action: allow
+  # `git config <key>` with nothing after the key prints its value, and
+  # with a value after it writes one, so only the two names a commit is
+  # signed with are allowed, and only bare. `git config user.name` asked in
+  # a Claude Code session in WSL on Nov 29, 2026, before its first commit.
+  - match: "git config user.name"
+    action: allow
+  - match: "git config user.email"
+    action: allow
   - match: "git remote"
     action: allow
   - match: "git tag"
@@ -825,6 +833,14 @@ rules:
   - match: "git remote -v"
     action: allow
   - match: "git fetch*"
+    action: allow
+  # A pull request's page and its checks, through GitHub's CLI: both print
+  # and change nothing. `gh pr view` asked in the same session; `gh pr
+  # checks` is the same reading of a PR's CI. `gh pr merge` stays an ask
+  # above, and the rest of `gh` falls to the default.
+  - match: "gh pr view*"
+    action: allow
+  - match: "gh pr checks*"
     action: allow
   - match: "terraform plan*"
     action: allow
@@ -2530,6 +2546,40 @@ mod tests {
                 .action,
             crate::policy::Action::Allow
         );
+    }
+
+    /// The two names a commit is signed with, read bare, and a pull
+    /// request's page and checks, read through `gh`, are allowed (asked in a
+    /// Claude Code session in WSL on Nov 29, 2026). A value after the key
+    /// writes it, and neither that, another key, `gh pr merge` nor the rest
+    /// of `gh` is allowed by these rules.
+    #[test]
+    fn the_starter_allows_reading_a_commits_names_and_a_prs_page_and_checks() {
+        use crate::policy::Action;
+        let p: crate::policy::Policy = serde_yaml::from_str(STARTER_POLICY).unwrap();
+        for cmd in [
+            "git config user.name",
+            "git config user.email",
+            "gh pr view 220",
+            "gh pr view 220 --json state,mergeCommit",
+            "gh pr checks 220",
+            "gh pr checks 220 --watch",
+        ] {
+            let d = p.evaluate_command(cmd, &here());
+            assert_eq!(d.action, Action::Allow, "{cmd}: {}", d.reason);
+        }
+        for cmd in [
+            "git config user.name \"Someone Else\"",
+            "git config user.email someone@example.com",
+            "git config core.hooksPath /tmp/hooks",
+            "git config --global user.name",
+            "gh pr merge 220 --squash",
+            "gh api -X POST repos/o/r/issues",
+            "gh pr create --fill",
+        ] {
+            let d = p.evaluate_command(cmd, &here());
+            assert_ne!(d.action, Action::Allow, "{cmd}: {}", d.reason);
+        }
     }
 
     /// v0.21.3: the gate's own files and the hook configs are path rules on

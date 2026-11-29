@@ -808,6 +808,14 @@ rules:
     action: allow
   - match: "git config --get*"
     action: allow
+  # `git config <key>` with nothing after the key prints its value, and
+  # with a value after it writes one, so only the two names a commit is
+  # signed with are allowed, and only bare. `git config user.name` asked in
+  # a Claude Code session in WSL on Nov 29, 2026, before its first commit.
+  - match: "git config user.name"
+    action: allow
+  - match: "git config user.email"
+    action: allow
   - match: "git remote"
     action: allow
   - match: "git tag"
@@ -819,6 +827,14 @@ rules:
   - match: "git remote -v"
     action: allow
   - match: "git fetch*"
+    action: allow
+  # A pull request's page and its checks, through GitHub's CLI: both print
+  # and change nothing. `gh pr view` asked in the same session; `gh pr
+  # checks` is the same reading of a PR's CI. `gh pr merge` stays an ask
+  # above, and the rest of `gh` falls to the default.
+  - match: "gh pr view*"
+    action: allow
+  - match: "gh pr checks*"
     action: allow
   - match: "terraform plan*"
     action: allow
