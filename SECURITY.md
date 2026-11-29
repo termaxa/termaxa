@@ -12,7 +12,7 @@ This is the common, real, daily failure mode. It is the one Termaxa addresses we
 
 **It is not a sandbox, and not a defense against a malicious or adversarial agent.**
 
-Termaxa works by *cooperative interception*: it sees commands that flow through the agent's hooks (Claude Code `PreToolUse`/`PostToolUse` on `Bash` and the write tools; Codex `PreToolUse`/`PostToolUse` on `Bash|apply_patch`, deny only; Cursor `beforeShellExecution`/`afterShellExecution` and, on 3.11+, `preToolUse`/`postToolUse` on `Write|Delete`; Copilot CLI's `.github/hooks`), through the shims `termaxa wrap` puts in front of a harness, or that you run via `termaxa run --`. That covers the normal path an agent takes. It does **not** cover:
+Termaxa works by *cooperative interception*: it sees commands that flow through the agent's hooks (Claude Code `PreToolUse`/`PostToolUse` on `Bash|PowerShell` and the write tools, on `Bash` alone until v0.26.0, so a command run through Claude Code's PowerShell tool reached no hook ([GHSA-2xr2-fc34-j5c5](https://github.com/termaxa/termaxa/security/advisories/GHSA-2xr2-fc34-j5c5)); Codex `PreToolUse`/`PostToolUse` on `Bash|apply_patch`, deny only; Cursor `beforeShellExecution`/`afterShellExecution` and, on 3.11+, `preToolUse`/`postToolUse` on `Write|Delete`; Copilot CLI's `.github/hooks`), through the shims `termaxa wrap` puts in front of a harness, or that you run via `termaxa run --`. That covers the normal path an agent takes. It does **not** cover:
 
 - An agent (or process) that calls the real binary directly (`/usr/bin/git`), bypassing the hook.
 - Commands run through a language runtime, a subshell Termaxa didn't parse, or an execution path outside the harness.
@@ -140,7 +140,7 @@ Some of these are **architectural boundaries** — they follow from Termaxa bein
 
 ## Design choices that support safety
 
-- **Fail closed on policy** (unmatched → `ask`), fail open on plumbing (broken hook input → step aside).
+- **Fail closed on policy** (unmatched → `ask`), fail open on plumbing (broken hook input → step aside). Since v0.26.0 a hook that cannot start, fails or times out blocks the call under Claude Code 2.1.295 or later, as `init` and the plugin wire it (`onFailure: "block"`); its silence is still no opinion there. Codex and Cursor still let the call run: Cursor's `failClosed` would take the hook's silence on an ordinary write, and in observe mode, for a failure.
 - **One-way escalation:** context signals and the circuit breaker can only raise a verdict (allow→ask, ask→deny), never lower one. Heuristics can't weaken an explicit rule. This holds even against a permissive policy file: a destructive command cannot reach silent `allow`.
 - **Backups precede execution** on both `run` and `hook`, and never fire on `deny` (nothing runs).
 - **One parser per grammar.** The policy engine and the intent classifier share `shell::split_segments`; the classifier, the delete extractor and the backup engine share `delete::resolve_head`; segments carry the redirect targets found in the same walk that split them. Two engines reading the same command differently has produced several separate bugs, and the fix each time was to delete the duplicate rather than align it — most recently in v0.16, where comparing two scanners before removing one surfaced a policy bypass that had been live since v0.7.0.
