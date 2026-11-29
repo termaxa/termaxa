@@ -54,9 +54,18 @@ pub fn gather_with(command: &str, readable: &dyn Fn(&str) -> bool) -> Vec<Signal
         }
     }
 
-    // Force / destructive flags.
+    // Force / destructive flags. `-f` as written: to the commands the
+    // starter allows, `-F` is a file, fixed strings or a feature list
+    // (`git commit -F msg.txt`, `grep -F`, `tail -F`, `cargo build -F`),
+    // and read case-blind it made every commit whose message came from a
+    // file or a heredoc an ask (Nov 29, 2026, a Claude Code session in WSL).
     for flag in ["--force", "-f ", "--hard", "--no-verify", "-rf"] {
-        if cmd_lc.contains(flag) {
+        let text = if flag == "-f " {
+            command
+        } else {
+            cmd_lc.as_str()
+        };
+        if text.contains(flag) {
             signals.push(Signal {
                 label: format!("{DESTRUCTIVE_FLAG}: {}", flag.trim()),
                 escalate: true,
@@ -548,6 +557,36 @@ mod tests {
             plain.iter().any(|s| s.label.contains("--force")),
             "{plain:?}"
         );
+    }
+
+    /// `-f` is read as written: to the commands an allow covers, `-F` names
+    /// a file, fixed strings or a feature list, and read case-blind it made
+    /// every `git commit -F` an ask. A lowercase `-f`, and the other flags
+    /// in any case, are read as before.
+    #[test]
+    fn a_capital_f_is_not_a_force() {
+        let flagged = |cmd: &str| {
+            gather(cmd)
+                .iter()
+                .any(|s| s.label.starts_with(DESTRUCTIVE_FLAG) && s.escalate)
+        };
+        for c in [
+            "git commit -F msg.txt",
+            "git commit -F - <<'EOF'\nA subject\nEOF",
+            "grep -F 'a.b' notes.md",
+            "tail -F app.log",
+        ] {
+            assert!(!flagged(c), "{c}");
+        }
+        for c in [
+            "git checkout -f main",
+            "docker rm -f web",
+            "rm -Rf scratch",
+            "git push --FORCE origin main",
+            "git reset --HARD",
+        ] {
+            assert!(flagged(c), "{c}");
+        }
     }
 
     /// THE PRECEDENCE, pinned in every direction so it cannot be misread.

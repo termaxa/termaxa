@@ -316,16 +316,17 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
                         }
                     } else {
                         for (h, (from, to)) in heredocs.iter().zip(bodies) {
-                            // A literal body that is a file's contents or an
-                            // interpreter's program is data even when the
-                            // rest of the line keeps it read: its lines are
-                            // matched against deny rules and nothing else
-                            // (`body_line`). A body a shell runs, or one the
-                            // shell expands, is commands, as before.
+                            // A literal body that is a file's contents, an
+                            // interpreter's program or a commit message is
+                            // data even when the rest of the line keeps it
+                            // read: its lines are matched against deny rules
+                            // and nothing else (`body_line`). A body a shell
+                            // runs, or one the shell expands, is commands, as
+                            // before.
                             let data_lines = h.literal
-                                && segments
-                                    .get(h.owner)
-                                    .is_some_and(|o| literal_data(o) || interpreter_data(o));
+                                && segments.get(h.owner).is_some_and(|o| {
+                                    literal_data(o) || interpreter_data(o) || message_data(o)
+                                });
                             read_lines(&mut segments, &chars[from..to], data_lines);
                         }
                     }
@@ -626,6 +627,48 @@ fn interpreter_data(seg: &Segment) -> bool {
                 | "sqlite3"
         )
     )
+}
+
+/// Whether a literal heredoc fed to this segment is a commit message:
+/// `git commit` reading its message from standard input (`-F -`, `-F-`,
+/// `--file -`, `--file=-`, or `/dev/stdin` in place of `-`), with git named
+/// plainly as the segment's first word and its global options stepped over.
+/// git keeps the message and runs nothing in it. The same exclusions as
+/// `interpreter_data`: no pipe, no substitution, no duplicated descriptor.
+/// Such a body's lines are matched against deny rules only (`body_line`),
+/// so a hard stop spelled in a message still shows. Until Nov 2026 each
+/// line was a command, and a commit written this way asked on its first
+/// line of prose: measured Nov 29, 2026, when a Claude Code session in WSL
+/// committed with `git commit -F - <<'EOF'`.
+fn message_data(seg: &Segment) -> bool {
+    if matches!(seg.joiner, Joiner::Pipe | Joiner::Background) {
+        return false;
+    }
+    if ["$(", "`", "<(", ">(", ">&", "$'"]
+        .iter()
+        .any(|p| seg.text.contains(p))
+    {
+        return false;
+    }
+    let words = crate::delete::tokenize_public(seg.command());
+    let words = crate::delete::git_without_global_options(&words).unwrap_or(words);
+    if words.first().map(String::as_str) != Some("git")
+        || words.get(1).map(String::as_str) != Some("commit")
+    {
+        return false;
+    }
+    let stdin = |w: &str| w == "-" || w == "/dev/stdin";
+    words
+        .iter()
+        .enumerate()
+        .skip(2)
+        .any(|(k, w)| match w.as_str() {
+            "-F" | "--file" => words.get(k + 1).is_some_and(|n| stdin(n)),
+            _ => w
+                .strip_prefix("--file=")
+                .or_else(|| w.strip_prefix("-F"))
+                .is_some_and(stdin),
+        })
 }
 
 /// Whether a literal heredoc fed to this segment is a file's contents.
@@ -3256,19 +3299,20 @@ pub struct Segment {
     /// piped as a whole: `quiet`).
     pub literal_body: bool,
     /// True when this segment is a line of a literal heredoc's body that the
-    /// shell never runs: a file's contents (`literal_data`) or an
-    /// interpreter's program (`interpreter_data`), kept read because the
-    /// rest of the line could run the file (`quiet`), or because the
-    /// interpreter reads it. Such a line is matched against deny rules and
-    /// nothing else: a hard stop spelled in it still denies, a line that
-    /// matches no rule is data and never the policy default, and no target
-    /// in it is resolved, previewed or insured. Until Nov 2026 every such
-    /// line was a command: on the SynCircles record (Oct 26 to Nov 5, 2026,
-    /// 123 verdicts) 36 of the 38 heredoc writes were on a line that also
-    /// built, tested or committed, so each asked on its first body line
-    /// without a rule (`import x from "y"`), and a JavaScript line with a
-    /// template literal in a `python3 -` body was refused as an unresolved
-    /// path (`${new URL(…)}`).
+    /// shell never runs: a file's contents (`literal_data`), an
+    /// interpreter's program (`interpreter_data`) or a commit message
+    /// (`message_data`), kept read because the rest of the line could run
+    /// the file (`quiet`), or because the interpreter or git reads it. Such
+    /// a line is matched against deny rules and nothing else: a hard stop
+    /// spelled in it still denies, a line that matches no rule is data and
+    /// never the policy default, and no target in it is resolved, previewed
+    /// or insured. Until Nov 2026 every such line was a command: on the
+    /// SynCircles record (Oct 26 to Nov 5, 2026, 123 verdicts) 36 of the 38
+    /// heredoc writes were on a line that also built, tested or committed,
+    /// so each asked on its first body line without a rule
+    /// (`import x from "y"`), and a JavaScript line with a template literal
+    /// in a `python3 -` body was refused as an unresolved path
+    /// (`${new URL(…)}`).
     pub body_line: bool,
     /// True when this segment was read out of another segment's words: the
     /// first command of a command substitution (`$( … )`, backticks) or of
@@ -5501,6 +5545,57 @@ mod tests {
             let segs = split_segments_deep(cmd);
             assert!(segs.iter().all(|s| !s.body_line), "{cmd}: {segs:?}");
             assert!(segs.iter().any(|s| &**s == "ls"), "{cmd}: {segs:?}");
+        }
+    }
+
+    /// A commit message written through a literal heredoc is data: git keeps
+    /// it and runs nothing in it, so each line is a segment marked
+    /// `body_line`, matched against deny rules only. The message is read
+    /// from standard input by any spelling of `-F -`, past git's global
+    /// options. An unquoted body, a body on a segment piped on, a commit
+    /// that takes its message elsewhere, and a git named by a path keep the
+    /// lines read as commands.
+    #[test]
+    fn a_commit_message_written_through_a_literal_heredoc_is_data() {
+        let flagged = |cmd: &str| -> Vec<(String, bool)> {
+            split_segments_deep(cmd)
+                .iter()
+                .map(|s| (s.to_string(), s.body_line))
+                .collect()
+        };
+        assert_eq!(
+            flagged("git commit -F - <<'EOF'\nRead a message as one\n\nIt runs nothing.\nEOF"),
+            [
+                ("git commit -F - <<'EOF'".to_string(), false),
+                ("Read a message as one".to_string(), true),
+                ("It runs nothing.".to_string(), true),
+            ]
+        );
+        for cmd in [
+            "git commit -F- <<'EOF'\nls\nEOF",
+            "git commit --file - <<'EOF'\nls\nEOF",
+            "git commit --file=- <<'EOF'\nls\nEOF",
+            "git commit -q -F /dev/stdin <<'EOF'\nls\nEOF",
+            "git -C ../wt commit -a -F - <<'EOF'\nls\nEOF",
+            "git add src && git commit -F - <<'EOF'\nls\nEOF",
+        ] {
+            let segs = flagged(cmd);
+            assert!(
+                segs.iter().any(|(t, data)| t == "ls" && *data),
+                "{cmd}: {segs:?}"
+            );
+        }
+        for cmd in [
+            "git commit -F - <<EOF\nls\nEOF",
+            "git commit -F - <<'EOF' | sh\nls\nEOF",
+            "git commit -m x <<'EOF'\nls\nEOF",
+            "git commit -F msg.txt <<'EOF'\nls\nEOF",
+            "git tag -F - v1 <<'EOF'\nls\nEOF",
+            "./git commit -F - <<'EOF'\nls\nEOF",
+        ] {
+            let segs = flagged(cmd);
+            assert!(segs.iter().all(|(_, data)| !data), "{cmd}: {segs:?}");
+            assert!(segs.iter().any(|(t, _)| t == "ls"), "{cmd}: {segs:?}");
         }
     }
 

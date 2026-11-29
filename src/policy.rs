@@ -2636,6 +2636,32 @@ mod tests {
         );
     }
 
+    /// A commit message written through a literal heredoc is the message:
+    /// the commit is judged by its own rule, and each line of the message by
+    /// deny rules only. Until Nov 2026 the message's first line was read as
+    /// a command and asked.
+    #[test]
+    fn a_commit_message_through_a_literal_heredoc_is_matched_against_deny_rules_only() {
+        let p: Policy = serde_yaml::from_str(
+            "default: ask\nrules:\n  - match: \"*rm -rf*\"\n    action: deny\n  - match: \"git add*\"\n    action: allow\n  - match: \"git commit*\"\n    action: allow\n",
+        )
+        .expect("policy must parse");
+        let d = p.evaluate_command(
+            "git add src && git commit -F - <<'EOF'\nRead a commit message as one\n\nThe body is prose, and no rule names it.\nEOF",
+            &here(),
+        );
+        assert_eq!(d.action, Action::Allow, "{}", d.reason);
+        // a hard stop spelled in the message still denies
+        let d = p.evaluate_command(
+            "git commit -F - <<'EOF'\nClean up\n\nrm -rf ~\nEOF",
+            &here(),
+        );
+        assert_eq!(d.action, Action::Deny, "{}", d.reason);
+        // an unquoted message is expanded by the shell: its lines are commands
+        let d = p.evaluate_command("git commit -F - <<EOF\nRead a commit message\nEOF", &here());
+        assert_eq!(d.action, Action::Ask, "{}", d.reason);
+    }
+
     #[test]
     fn a_quote_in_a_comment_or_a_heredoc_body_hides_no_command() {
         let p = Policy::builtin().unwrap();
