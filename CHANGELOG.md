@@ -2,6 +2,45 @@
 
 All notable changes to Termaxa. Format loosely follows [Keep a Changelog](https://keepachangelog.com/); this project is pre-1.0, so minor versions may include breaking changes to the policy schema or CLI.
 
+## v0.26.0 — Claude Code's PowerShell tool reaches the gate, and a hook that cannot run blocks the call
+
+**In plain words:** Claude Code has two shell tools, Bash and PowerShell, and on Windows PowerShell is often the one it uses. `termaxa init --claude-code` and the Claude Code plugin hooked only Bash, so a command run through the PowerShell tool was never shown to the gate: no verdict, no copy aside, no line in the record, whatever the policy said, while `termaxa doctor` called the hook live. They now hook both, and running `init` again fixes a project an earlier version wired. Under Claude Code the hook also fails closed now: a termaxa that is missing, crashes or hangs blocks the call on Claude Code 2.1.295 or later, where it let the command run. And three smaller changes: the starter refuses `Clear-RecycleBin` on the floor, a refusal under Claude Code is also a desktop notification, and `doctor`'s liveness probe no longer previews a delete of the drive root.
+
+Security release for [GHSA-2xr2-fc34-j5c5](https://github.com/termaxa/termaxa/security/advisories/GHSA-2xr2-fc34-j5c5) (High), found on Nov 24, 2026 in the incident scout's report on a command that ran through the PowerShell tool (anthropics/claude-code#111755), and measured on Windows and Linux. Seven PRs: #210 to #213, #215, #216 and #217.
+
+### Security
+
+- Claude Code's PowerShell tool reaches the gate. `init --claude-code` registers the shell hook on `Bash|PowerShell` at PreToolUse and PostToolUse, where it registered `Bash` alone; Claude Code matches a plain name exactly, so it never ran the hook for a PowerShell call. Run again on a project an earlier `init` wired, it widens the `Bash` entry in place; an entry shared with a hook of the person's own is kept, and `PowerShell` gets an entry of its own (#213).
+- `doctor` names a Claude Code registration that leaves PowerShell out, and exits 1 until `init` runs again (#213).
+- The plugin, from 0.1.2, registers on `Bash|PowerShell`, and its hook stands down for a project's own registration only for the tools that registration's matcher covers, so in a project wired on `Bash` alone it judges the PowerShell calls (#213).
+
+### Added
+
+- Under Claude Code a refusal is also a desktop notification, an OSC 777 sequence through the hook's `terminalSequence`: `refused: <reason> (<call>)`, each part one line cut at 120 characters, a control character shown as `?` and a `;` as `,`, so a terminal that splits the sequence on `;` shows all of it. It comes on the shell path, for a native write a path rule refuses and for a write to the gate's own files; not for an ask, not for `doctor`'s probe, and under no other harness. `desktop_notify: off` in the policy turns it off (#210, #212).
+- `replay --against-record` reads a transcript's PowerShell calls too, and lists the ones the gate never saw as never fired (#213).
+
+### Changed
+
+- `init --claude-code` and the plugin make their PreToolUse hooks fail closed with `"onFailure": "block"`: on Claude Code 2.1.295 or later a call whose hook cannot start, fails or times out is refused, where it ran. PostToolUse stays as it was, a `"continue"` written on Termaxa's own handler is kept, and a rerun of `init` adds the key to an earlier registration and asks for a restart. The plugin is 0.1.3 (#217).
+- `doctor` notes a Claude Code registration that does not fail closed, as a note, not a problem. Where the registration fails closed, a registered hook that does not answer is reported as refusing every call on Claude Code 2.1.295 or later, not as leaving commands ungated, and `init`'s check after wiring says the same (#217).
+- The starter refuses `Clear-RecycleBin` on the floor, as it refuses deleting shadow copies: emptying the Recycle Bin destroys the recovery point for everything deleted into it. It was asked by the default, which runs wherever an agent answers its own asks, and ran with no answer in observe mode and in a project the plugin watches (#215).
+- The hook answers `doctor`'s probe without the delete preview, whose walk of the drive root for `rm -rf /` was most of the probe's time; `doctor` keeps its 2 seconds (#216).
+
+### Measured and documented
+
+- The PowerShell tool. On one Windows machine with Claude Code 2.1.330 and 0.25.2, five of seven Claude Code sessions had used it. On Linux with Claude Code 2.1.332 and the tool on, `Remove-Item -Recurse -Force ./scratch`, which the starter refuses, ran through it with no verdict and no record line, in a project 0.25.2's `init` wired and under the plugin's 0.1.1 hooks alike; on a build of #213 it was refused and recorded in both. `init --claude-code` on the v0.9.0 and v0.25.2 release binaries registers `Bash` alone, and no release from v0.6.1 to v0.25.2 has a hook matcher that names PowerShell.
+- `onFailure` on Claude Code 2.1.332. With the registration as 0.25.2 writes it, termaxa missing from PATH, a hook that exited 1 and one that outlasted a 3 second timeout each let the command run; the timeout put nothing on the screen. With the key each was refused, and termaxa's deny, allow and ask came through as before, as did its silence on a write no rule names, on an allow by the policy's default and in observe mode. 2.1.295 refuses the same way; 2.1.294 loads the hook with the key and ignores it. The plugin behaves the same, and `claude plugin validate --strict` passes 0.1.3.
+- Cursor's `failClosed`, on Cursor 3.23.12 on Windows: it blocks a shell command and an edit whose hook cannot start, and termaxa's allow and deny come through with it on. But Cursor counts no output as a failure, and termaxa answers nothing on a write no rule names, in observe mode and on a payload it cannot read, so `init` does not set it: a missing termaxa still lets Cursor run the command.
+- `doctor`'s probe on GitHub's windows-2025-vs2026 image 20261123.321.1, where two `doctor_output` tests had once reported a live hook as not firing: `rm -rf /` took 347 ms median warm and 943 ms on a binary's first start, `rm -rf /zz-none` 34 ms and 95 ms. #217's Windows job ran on that image and passed (#216).
+- A test drives `backups --prune` through the binary. With `keep` taken out of the retention rule all 801 tests had passed; the new one fails (#211).
+- The READMEs counted 45 floor rules in the starter, the number since v0.23.0; v0.24.0 brought it to 58, and this release to 59.
+- Not changed: Codex lets a call run when its hook fails or times out, and documents no setting for it. GitHub Copilot CLI reads `.claude/settings.json` as well, and whether it accepts the new key there is not measured; `init --copilot` writes a file of its own.
+- 817 tests on Linux (20 new), 748 on Windows (729 at v0.25.2).
+
+### Upgrade note
+
+Run `termaxa init --claude-code` again in each project it wired. It widens the shell matcher to `Bash|PowerShell`, makes the PreToolUse hooks fail closed, keeps the rest, and asks you to restart an open Claude Code session; `termaxa doctor` names a project that still leaves PowerShell out. The plugin updates to 0.1.3 from the marketplace. Install `termaxa` before it: on Claude Code 2.1.295 or later a missing termaxa now refuses every shell command and file write. A policy an earlier `init` wrote keeps its own rules, so the `Clear-RecycleBin` rule is in examples/policy.yaml to copy; a project the plugin watches gets it with the binary. Until the upgrade, change `Bash` to `Bash|PowerShell` in `.claude/settings.json` by hand, at PreToolUse and PostToolUse. `desktop_notify: off` turns the refusal notification off.
+
 ## v0.25.2 — one word no longer spends the walk of the words after it, and a line's words are opened within four seconds
 
 **In plain words:** to judge a command, the gate opens its patterns into the names they match, reading the disk on a budget. The budget was one for a whole segment of the line, and a pattern still unread when it ran out was judged as written. One large pattern could use it up, and a guarded name spelled through a pattern after it, `.clau[d]e/settings.json`, `.ter[m]axa/policy.yaml` or `.en[v]`, stayed as written: a name no path rule has. With the starter, `cat payload /*/*/*/*/none > .clau[d]e/settings.json` was allowed by `cat *` from v0.22.0, the first release that opened words, to v0.25.1, and bash overwrites the hook config with the payload. Each word now reads on a budget of its own, and a word the walk cannot finish is refused. The time a check takes also grew with the line, and a check that outlasts its harness's timeout lets the command run in Codex and Claude Code as `termaxa init` wires them; the opening of a whole line now ends within four seconds. And the preview and the copy aside now read what a pattern opens into where no rule refused it: `echo x > out/*.txt`, which zsh writes to every match, and `rm -rf build/*` are copied first, where nothing was copied.

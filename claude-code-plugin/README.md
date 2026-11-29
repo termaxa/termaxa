@@ -19,10 +19,11 @@ aside, so each command is judged once.
 
 ## Install
 
-First install the `termaxa` binary, version 0.23.0 or later, with
-Homebrew, cargo, winget or Scoop, or from a release: see
-[Quick start](https://github.com/termaxa/termaxa#quick-start). Then, in
-Claude Code 2.1.275 or later:
+First install the `termaxa` binary, version 0.23.0 or later (0.26.0 or
+later for its hook to judge a PowerShell call in a project wired on
+`Bash` alone), with Homebrew, cargo, winget or Scoop, or from a release:
+see [Quick start](https://github.com/termaxa/termaxa#quick-start). Then,
+in Claude Code 2.1.275 or later:
 
 ```
 /plugin install termaxa --marketplace termaxa/termaxa
