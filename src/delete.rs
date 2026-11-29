@@ -1933,11 +1933,9 @@ pub fn expand_glob(pattern: &Path) -> Option<Vec<PathBuf>> {
 pub fn resolve_path_in(raw: &str, cwd: &Path) -> PathBuf {
     let s = raw.trim().trim_matches('"').trim_matches('\'');
 
-    // WSL: /mnt/c/... -> C:\...
-    if let Some(rest) = s.strip_prefix("/mnt/") {
-        if let Some((drive, tail)) = split_drive(rest) {
-            return PathBuf::from(format!("{}:\\{}", drive.to_ascii_uppercase(), tail));
-        }
+    // WSL's spelling of a drive, on Windows only.
+    if let Some(drive) = wsl_drive(s, cfg!(windows)) {
+        return drive;
     }
     // Git Bash / MSYS: /c/... -> C:\...
     //
@@ -2004,6 +2002,27 @@ fn normalise(p: PathBuf) -> PathBuf {
         }
     }
     out
+}
+
+/// `/mnt/c/...`, WSL's spelling of a Windows drive, as the drive it names:
+/// `C:\...`. Only `on_windows`, where it has been read so since v0.14.0. On
+/// Linux, WSL included, `/mnt/c` is a directory like any other and stays as
+/// written: rewritten into `C:\...` it existed nowhere, so a delete under it
+/// was previewed as "does not exist", a delete or an overwrite there took no
+/// copy, and a pattern under it opened into nothing for the path rules.
+/// Measured Nov 29, 2026, on Ubuntu-24.04 in WSL: an `rm` of a file Claude
+/// Code had just written to `/mnt/c/.../target/patches` was previewed as not
+/// existing.
+fn wsl_drive(s: &str, on_windows: bool) -> Option<PathBuf> {
+    if !on_windows {
+        return None;
+    }
+    let (drive, tail) = split_drive(s.strip_prefix("/mnt/")?)?;
+    Some(PathBuf::from(format!(
+        "{}:\\{}",
+        drive.to_ascii_uppercase(),
+        tail
+    )))
 }
 
 /// "c/Users/x" -> ("c", "Users/x"); returns None when there's no leading
@@ -3688,6 +3707,38 @@ mod tests {
         // `/usr/local/lib` must not resolve to `C:/usr/local/lib`.
         assert_eq!(split_drive("usr/local/lib"), None);
         assert_eq!(split_drive("1/x"), None);
+    }
+
+    /// `/mnt/c/...` names the C: drive on Windows and only there. On Linux,
+    /// WSL included, it is a directory, and a path under it is resolved like
+    /// any other: rewritten into `C:\...`, a file under it was previewed as
+    /// not existing, a delete or an overwrite took no copy, and a pattern
+    /// under it opened into nothing for the path rules.
+    #[test]
+    fn a_wsl_drive_path_names_the_drive_only_on_windows() {
+        let at = "/mnt/c/Users/User/code/p/.claude/settings.json";
+        assert_eq!(
+            wsl_drive(at, true),
+            Some(PathBuf::from(r"C:\Users/User/code/p/.claude/settings.json"))
+        );
+        assert_eq!(wsl_drive(at, false), None);
+        assert_eq!(wsl_drive("/mnt/data/x", true), None, "not a drive letter");
+        assert_eq!(wsl_drive("/mnt", true), None);
+
+        let got = resolve_path_in(at, Path::new("/elsewhere"));
+        if cfg!(windows) {
+            assert_eq!(
+                got,
+                PathBuf::from(r"C:\Users/User/code/p/.claude/settings.json")
+            );
+        } else {
+            assert_eq!(got, PathBuf::from(at));
+            assert_eq!(
+                resolve_path_in("/mnt/c/Users/../Users/x", Path::new("/elsewhere")),
+                PathBuf::from("/mnt/c/Users/x"),
+                "a path under /mnt/c is normalised like any other"
+            );
+        }
     }
 
     #[test]
