@@ -144,12 +144,29 @@ pub fn run(dir: &Path) -> Result<i32> {
     if claude_present {
         any_agent = true;
         let wired = hook_live(&claude_settings, dir);
+        let closed = hooks_fail_closed(&claude_settings);
         report_agent(
             "Claude Code",
             wired,
             "termaxa init --claude-code",
+            if closed {
+                "Claude Code 2.1.295 or later refuses every call; an earlier one runs them ungated"
+            } else {
+                UNGATED
+            },
             &mut problems,
         );
+        if wired.0 != HookState::Absent && !closed {
+            println!(
+                "    {}",
+                amber("! a termaxa that cannot start, fails or times out lets the call run")
+            );
+            println!(
+                "    {}",
+                dim("`init` makes the hook fail closed (onFailure, Claude Code 2.1.295 or later)")
+            );
+            println!("    {}", cyan("termaxa init --claude-code"));
+        }
         if wired.0 != HookState::Absent && leaves_out_powershell(&claude_settings) {
             println!(
                 "    {}",
@@ -168,7 +185,13 @@ pub fn run(dir: &Path) -> Result<i32> {
     if cursor_present {
         any_agent = true;
         let wired = hook_live(&cursor_hooks, dir);
-        report_agent("Cursor", wired, "termaxa init --cursor", &mut problems);
+        report_agent(
+            "Cursor",
+            wired,
+            "termaxa init --cursor",
+            UNGATED,
+            &mut problems,
+        );
         if wired.0 != HookState::Absent {
             println!(
                 "    {}",
@@ -194,7 +217,13 @@ pub fn run(dir: &Path) -> Result<i32> {
                 wired = hook_live(g, dir);
             }
         }
-        report_agent("Codex CLI", wired, "termaxa init --codex", &mut problems);
+        report_agent(
+            "Codex CLI",
+            wired,
+            "termaxa init --codex",
+            UNGATED,
+            &mut problems,
+        );
         println!(
             "    {}",
             dim("live-tested Sep 2026 (v0.18); an ask is a refusal under Codex")
@@ -208,6 +237,7 @@ pub fn run(dir: &Path) -> Result<i32> {
                 "Copilot CLI",
                 wired,
                 "termaxa init --copilot",
+                UNGATED,
                 &mut problems,
             );
             println!(
@@ -520,10 +550,17 @@ fn report_fingerprint(
     }
 }
 
+/// What a registered hook that does not answer leaves, where the harness
+/// lets the call run when its hook fails.
+const UNGATED: &str = "commands are ungated";
+
+/// `dead` is what a registered hook that does not answer leaves: the call
+/// runs ungated, or, where the harness blocks on a failed hook, is refused.
 fn report_agent(
     name: &str,
     (state, denies): (HookState, Option<bool>),
     fix: &str,
+    dead: &str,
     problems: &mut Vec<String>,
 ) {
     use crate::ui::{amber, cyan, dim, green, red};
@@ -557,7 +594,7 @@ fn report_agent(
                 "{} {:<13}{}",
                 red("✗"),
                 name,
-                dim("hook registered but NOT firing — commands are ungated")
+                dim(&format!("hook registered but NOT firing — {dead}"))
             );
             println!(
                 "    {}",
@@ -610,7 +647,7 @@ fn report_hermes(dir: &Path, problems: &mut Vec<String>) -> bool {
             format!("{NAME}: config.yaml cannot be read"),
             problems,
         ),
-        (None, None) => report_agent(NAME, (HookState::Absent, None), FIX, problems),
+        (None, None) => report_agent(NAME, (HookState::Absent, None), FIX, UNGATED, problems),
         (None, Some(entry)) if !entry.command.contains("--hermes") => broken(
             "hook registered without --hermes — termaxa refuses every Hermes call",
             format!("{NAME} hook runs `termaxa hook` without --hermes — `{FIX}`"),
@@ -636,7 +673,7 @@ fn report_hermes(dir: &Path, problems: &mut Vec<String>) -> bool {
                 Some(verdict) => (HookState::Live, Some(verdict == "deny")),
                 None => (HookState::Dead, None),
             };
-            report_agent(NAME, state, FIX, problems);
+            report_agent(NAME, state, FIX, UNGATED, problems);
             if !entry.fail_closed {
                 println!(
                     "    {}",
@@ -857,6 +894,33 @@ fn leaves_out_powershell(settings: &Path) -> bool {
     !ours.is_empty() && ours.iter().all(|covers| *covers == Some(false))
 }
 
+/// Whether a Claude Code settings file registers a Termaxa hook at
+/// PreToolUse and every one there fails closed, `"onFailure": "block"`, as
+/// `init` writes it (`init::fail_closed`). Read like `leaves_out_powershell`.
+pub(crate) fn hooks_fail_closed(settings: &Path) -> bool {
+    let Some(pre) = std::fs::read_to_string(settings)
+        .ok()
+        .and_then(|t| {
+            serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok()
+        })
+        .and_then(|v| v.get("hooks").and_then(|h| h.get("PreToolUse")).cloned())
+    else {
+        return false;
+    };
+    let ours: Vec<&serde_json::Value> = pre
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|g| g.get("hooks").and_then(|h| h.as_array()))
+        .flatten()
+        .filter(|h| crate::hook::names_termaxa_hook(h))
+        .collect();
+    !ours.is_empty()
+        && ours
+            .iter()
+            .all(|h| h.get("onFailure").and_then(|v| v.as_str()) == Some("block"))
+}
+
 /// Pull the registered hook command string out of an agent settings file.
 /// Walks the JSON rather than pattern-matching the text, because the shape
 /// differs per agent and a substring search is what we are replacing.
@@ -1036,6 +1100,70 @@ mod tests {
         ] {
             let f = tmp.file(&format!("{at}/settings.json"), &wired(matcher, command));
             assert_eq!(leaves_out_powershell(&f), named, "{at}");
+        }
+    }
+
+    /// A Claude Code registration fails closed when each Termaxa handler at
+    /// PreToolUse says `"onFailure": "block"`: not with one of them left
+    /// out, not with `"continue"`, not with the key at PostToolUse only, and
+    /// not in a file whose only hook is a plugin's or someone's own script.
+    #[test]
+    fn a_claude_code_hook_fails_closed_only_when_each_termaxa_handler_says_block() {
+        let tmp = TempTree::new("doc-fail-closed");
+        let handler = |command: &str, on_failure: Option<&str>| {
+            let mut h = serde_json::json!({ "type": "command", "command": command });
+            if let Some(v) = on_failure {
+                h["onFailure"] = serde_json::json!(v);
+            }
+            h
+        };
+        let pre = |handlers: Vec<serde_json::Value>| {
+            serde_json::json!({ "hooks": { "PreToolUse": [
+                { "matcher": "Bash|PowerShell", "hooks": handlers },
+            ] } })
+        };
+        let ours = |v| handler("termaxa hook", v);
+        for (at, settings, closed) in [
+            ("both", pre(vec![ours(Some("block"))]), true),
+            ("unset", pre(vec![ours(None)]), false),
+            ("continue", pre(vec![ours(Some("continue"))]), false),
+            (
+                "one-left-out",
+                serde_json::json!({ "hooks": { "PreToolUse": [
+                    { "matcher": "Bash|PowerShell", "hooks": [ours(Some("block"))] },
+                    { "matcher": "Write|Edit|MultiEdit|NotebookEdit", "hooks": [ours(None)] },
+                ] } }),
+                false,
+            ),
+            (
+                "theirs-beside",
+                pre(vec![
+                    ours(Some("block")),
+                    handler("./scripts/lint.sh", None),
+                ]),
+                true,
+            ),
+            (
+                "post-only",
+                serde_json::json!({ "hooks": {
+                    "PreToolUse": [{ "matcher": "Bash", "hooks": [ours(None)] }],
+                    "PostToolUse": [{ "matcher": "Bash", "hooks": [ours(Some("block"))] }],
+                } }),
+                false,
+            ),
+            (
+                "plugin",
+                pre(vec![handler("termaxa hook --plugin", Some("block"))]),
+                false,
+            ),
+            (
+                "none",
+                pre(vec![handler("./scripts/lint.sh", Some("block"))]),
+                false,
+            ),
+        ] {
+            let f = tmp.file(&format!("{at}/settings.json"), &settings.to_string());
+            assert_eq!(hooks_fail_closed(&f), closed, "{at}");
         }
     }
 

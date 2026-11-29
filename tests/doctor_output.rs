@@ -117,16 +117,27 @@ const DENIES: &str =
     "version: 1\ndefault: ask\nrules:\n  - match: \"rm -rf /*\"\n    action: deny\n";
 
 /// Register the real test binary as the hook, in each agent's own shape:
-/// for Claude Code on both of its shell tools, as `init` writes it.
+/// for Claude Code on both of its shell tools, failing closed, as `init`
+/// writes it.
 fn wire_claude(proj: &Path) {
+    wire_claude_with(
+        proj,
+        &format!("{} hook", env!("CARGO_BIN_EXE_termaxa")),
+        Some("block"),
+    );
+}
+
+fn wire_claude_with(proj: &Path, command: &str, on_failure: Option<&str>) {
     let dir = proj.join(".claude");
     std::fs::create_dir_all(&dir).expect("agent dir must be creatable");
+    let mut handler = serde_json::json!({ "type": "command", "command": command });
+    if let Some(v) = on_failure {
+        handler["onFailure"] = serde_json::json!(v);
+    }
     std::fs::write(
         dir.join("settings.json"),
         serde_json::json!({
-            "hooks": { "PreToolUse": [ { "matcher": "Bash|PowerShell", "hooks": [
-                { "type": "command", "command": format!("{} hook", env!("CARGO_BIN_EXE_termaxa")) }
-            ] } ] }
+            "hooks": { "PreToolUse": [ { "matcher": "Bash|PowerShell", "hooks": [handler] } ] }
         })
         .to_string(),
     )
@@ -229,9 +240,69 @@ fn a_wired_hook_reports_as_live_and_leaves_nothing_to_fix() {
         "the registered command answered when doctor invoked it: {:?}",
         out.stdout
     );
-    // The policy denies `rm -rf /`, so the permissiveness note stays quiet.
+    // The policy denies `rm -rf /`, so the permissiveness note stays quiet,
+    // and the hook fails closed, so that note does too.
     assert!(!out.stdout.contains("does not deny"), "{:?}", out.stdout);
+    assert!(
+        !out.stdout.contains("lets the call run"),
+        "{:?}",
+        out.stdout
+    );
     assert_eq!(out.code, 0, "nothing to fix: {:?}", out.stdout);
+}
+
+#[test]
+fn a_live_hook_that_fails_open_is_said_to() {
+    // A registration from before `init` wrote `onFailure`: it answers, and a
+    // termaxa that could not would let the call run under Claude Code. Said,
+    // and not counted against the run, since nothing is wrong today.
+    let tmp = scratch("fails-open");
+    let bin = controlled_path(&tmp);
+    let proj = project(&tmp, DENIES);
+    wire_claude_with(
+        &proj,
+        &format!("{} hook", env!("CARGO_BIN_EXE_termaxa")),
+        None,
+    );
+
+    let out = doctor(&tmp.join("home"), &proj, &bin);
+    assert!(
+        out.stdout.contains("hook configured and live"),
+        "{:?}",
+        out.stdout
+    );
+    assert!(
+        out.stdout
+            .contains("a termaxa that cannot start, fails or times out lets the call run"),
+        "{:?}",
+        out.stdout
+    );
+}
+
+#[test]
+fn a_dead_hook_that_fails_closed_is_said_to_refuse_rather_than_run() {
+    // Registered, failing closed, and pointing at a termaxa that is not
+    // there: Claude Code refuses every call (2.1.295 or later), so "commands
+    // are ungated" would be the wrong thing to say.
+    let tmp = scratch("dead-closed");
+    let bin = controlled_path(&tmp);
+    let proj = project(&tmp, DENIES);
+    let gone = tmp.join("gone").join("termaxa");
+    wire_claude_with(&proj, &format!("{} hook", gone.display()), Some("block"));
+
+    let out = doctor(&tmp.join("home"), &proj, &bin);
+    assert!(
+        out.stdout
+            .contains("NOT firing — Claude Code 2.1.295 or later refuses every call"),
+        "{:?}",
+        out.stdout
+    );
+    assert!(
+        !out.stdout.contains("commands are ungated"),
+        "{:?}",
+        out.stdout
+    );
+    assert_eq!(out.code, 1, "a hook that does not run is something to fix");
 }
 
 #[test]
