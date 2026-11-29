@@ -1115,15 +1115,24 @@ pub fn run(
     }
 
     // --- detect agent harnesses ---
-    let detected = detect_harnesses(dir);
+    let found = detect_harnesses(dir);
     println!("\nAgent harnesses detected:");
-    if detected.is_empty() {
+    if found.is_empty() {
         println!("  (none found — hook mode still works once you add one)");
     } else {
-        for h in &detected {
-            println!("  ✓ {}", h.label);
+        for h in &found {
+            match &h.windows_side {
+                None => println!("  ✓ {}", h.label),
+                Some(at) => println!(
+                    "  · {} on the Windows side, through WSL's PATH — not installed here ({})",
+                    h.label,
+                    at.display()
+                ),
+            }
         }
     }
+    // Only what is installed here is wired or chosen between.
+    let detected: Vec<&Harness> = found.iter().filter(|h| h.windows_side.is_none()).collect();
 
     // --- detect tools worth governing ---
     println!("\nTools detected on PATH:");
@@ -1842,6 +1851,150 @@ pub(crate) fn which(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Where a program on PATH was found, from where this process stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Found {
+    /// In this environment.
+    Here,
+    /// Only on a Windows drive, through the Windows PATH that WSL appends:
+    /// a Windows program, whose hooks and settings are the Windows side's.
+    WindowsSide(std::path::PathBuf),
+    /// Not on PATH.
+    Absent,
+}
+
+/// What the system says about where this process runs: under WSL, the
+/// mount points of the Windows drives; anywhere else, none.
+///
+/// Measured Nov 29, 2026 on Ubuntu-24.04 in WSL: `doctor` counted Cursor,
+/// Codex and Copilot as installed and unwired, because `which` found them
+/// at `/mnt/c/Users/.../AppData/...`, on the Windows PATH WSL appends.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Host {
+    windows_drives: Vec<std::path::PathBuf>,
+}
+
+impl Host {
+    /// This machine, by its drvfs mounts in `/proc/mounts`.
+    pub(crate) fn read() -> Host {
+        if cfg!(windows) {
+            return Host::default();
+        }
+        let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+        Host::from_mounts(&mounts)
+    }
+
+    /// The host the text of `/proc/mounts` describes. A drive is a mount
+    /// whose type is `drvfs` (WSL 1) or a 9p mount whose options say
+    /// `aname=drvfs` (WSL 2); WSL's other 9p mounts (`aname=drivers`) are
+    /// not drives. drvfs exists only under WSL, so no drvfs mount is plain
+    /// Linux. Interop is not consulted: with it turned off the Windows
+    /// programs behind those launchers cannot start from WSL at all, which
+    /// makes them no more installed here.
+    pub(crate) fn from_mounts(mounts: &str) -> Host {
+        let windows_drives = mounts
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let (_, point, kind, options) = (
+                    fields.next()?,
+                    fields.next()?,
+                    fields.next()?,
+                    fields.next()?,
+                );
+                let drvfs = kind == "drvfs"
+                    || (kind == "9p" && options.split([',', ';']).any(|o| o == "aname=drvfs"));
+                drvfs.then(|| std::path::PathBuf::from(unescape_mount_field(point)))
+            })
+            .collect();
+        Host { windows_drives }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn windows_drives(&self) -> &[std::path::PathBuf] {
+        &self.windows_drives
+    }
+
+    fn on_windows_drive(&self, path: &Path) -> bool {
+        self.windows_drives.iter().any(|d| path.starts_with(d))
+    }
+}
+
+/// `/proc/mounts` writes a space in a mount point as `\040`, and a tab,
+/// newline and backslash the same way.
+fn unescape_mount_field(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 4 <= bytes.len() {
+            let digits = std::str::from_utf8(&bytes[i + 1..i + 4]).unwrap_or("");
+            if let Ok(n) = u8::from_str_radix(digits, 8) {
+                out.push(n);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Where `bin` is on `path` (the value of `PATH`), as seen from `host`.
+///
+/// Outside WSL any hit is `Here`, `/mnt/c` included: there a path is only a
+/// path. Under WSL, `WindowsSide` when every hit is on a Windows drive, and
+/// `Here` when one is not. On Windows this is `which`.
+pub(crate) fn locate(bin: &str, path: Option<&std::ffi::OsStr>, host: &Host) -> Found {
+    if cfg!(windows) {
+        return if which(bin) {
+            Found::Here
+        } else {
+            Found::Absent
+        };
+    }
+    let hits: Vec<std::path::PathBuf> = path
+        .map(|p| std::env::split_paths(p).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|dir| {
+            // An empty entry is the current directory, as it is to the shell.
+            if dir.as_os_str().is_empty() {
+                std::path::PathBuf::from(".").join(bin)
+            } else {
+                dir.join(bin)
+            }
+        })
+        .filter(|candidate| is_executable(candidate))
+        .collect();
+    match hits.iter().find(|h| !host.on_windows_drive(h)) {
+        Some(_) => Found::Here,
+        None => match hits.into_iter().next() {
+            Some(first) => Found::WindowsSide(first),
+            None => Found::Absent,
+        },
+    }
+}
+
+/// `locate` on this process's PATH and this machine.
+pub(crate) fn locate_here(bin: &str, host: &Host) -> Found {
+    locate(bin, std::env::var_os("PATH").as_deref(), host)
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
+}
+
 /// The directory the project sits in, which the agent must traverse to reach
 /// it. Named rather than assumed: the first proving run's setup said
 /// `chmod 0755 ~`, which makes the operator's entire home listable to the
@@ -1996,6 +2149,10 @@ pub struct Harness {
     /// The flag that wires it, for the message when several are present and
     /// the tool must not choose.
     pub flag: &'static str,
+    /// Under WSL, where its program was found when that is only on a Windows
+    /// drive and nothing in the project names it: listed as the Windows
+    /// side's, and never wired or chosen between.
+    pub windows_side: Option<std::path::PathBuf>,
 }
 
 /// Which harnesses are present in this project or on this PATH.
@@ -2004,37 +2161,45 @@ pub struct Harness {
 /// because a repo carrying a harness's config is a stronger signal about what
 /// the user works with than a binary that happens to be installed.
 pub fn detect_harnesses(dir: &Path) -> Vec<Harness> {
+    detect_harnesses_on(dir, std::env::var_os("PATH").as_deref(), &Host::read())
+}
+
+/// `detect_harnesses` with the PATH and the host given.
+pub(crate) fn detect_harnesses_on(
+    dir: &Path,
+    path: Option<&std::ffi::OsStr>,
+    host: &Host,
+) -> Vec<Harness> {
     let mut out = Vec::new();
-    if dir.join(".claude").exists() || which("claude") {
+    let mut add = |label, flag, in_project: bool, bin: Option<&str>| {
+        let found = bin.map_or(Found::Absent, |b| locate(b, path, host));
+        let windows_side = match found {
+            _ if in_project => None,
+            Found::Here => None,
+            Found::WindowsSide(at) => Some(at),
+            Found::Absent => return,
+        };
         out.push(Harness {
-            label: "Claude Code",
-            flag: "--claude-code",
+            label,
+            flag,
+            windows_side,
         });
-    }
-    if dir.join(".cursor").exists() {
-        out.push(Harness {
-            label: "Cursor",
-            flag: "--cursor",
-        });
-    }
-    if which("codex") {
-        out.push(Harness {
-            label: "Codex CLI",
-            flag: "--codex",
-        });
-    }
-    if dir.join(".github").join("hooks").exists() || which("copilot") {
-        out.push(Harness {
-            label: "GitHub Copilot CLI",
-            flag: "--copilot",
-        });
-    }
-    if which("openhands") {
-        out.push(Harness {
-            label: "OpenHands",
-            flag: "--openhands",
-        });
-    }
+    };
+    add(
+        "Claude Code",
+        "--claude-code",
+        dir.join(".claude").exists(),
+        Some("claude"),
+    );
+    add("Cursor", "--cursor", dir.join(".cursor").exists(), None);
+    add("Codex CLI", "--codex", false, Some("codex"));
+    add(
+        "GitHub Copilot CLI",
+        "--copilot",
+        dir.join(".github").join("hooks").exists(),
+        Some("copilot"),
+    );
+    add("OpenHands", "--openhands", false, Some("openhands"));
     out
 }
 
@@ -2187,6 +2352,56 @@ mod tests {
             assert!(h.flag.starts_with("--"), "{} has no flag", h.label);
             assert!(!h.label.is_empty());
         }
+    }
+
+    /// Under WSL, `init` lists a harness whose program is only on a Windows
+    /// drive as the Windows side's, with where it was found; one installed
+    /// here, or named by the project, is listed as before. On plain Linux
+    /// the same `/mnt/c` program is installed here. The receipt: Nov 29,
+    /// 2026, Codex at `/mnt/c/Users/User/AppData/Roaming/npm/codex`.
+    #[cfg(unix)]
+    #[test]
+    fn under_wsl_init_lists_a_windows_only_harness_as_the_windows_sides() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let t = TempTree::new("autodetect-wsl");
+        let c = t.dir("mnt/c");
+        let npm = t.dir("mnt/c/Users/User/AppData/Roaming/npm");
+        let local = t.dir("home/u/.local/bin");
+        for (dir, bin) in [(&npm, "codex"), (&npm, "copilot"), (&local, "claude")] {
+            let p = dir.join(bin);
+            std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let project = t.dir("project");
+        std::fs::create_dir_all(project.join(".github").join("hooks")).unwrap();
+        let path = std::env::join_paths([&local, &npm]).unwrap();
+        let drvfs = format!(
+            "C:\\134 {} 9p rw,noatime,aname=drvfs;path=C:\\;uid=1000;gid=1000;symlinkroot=/mnt/,cache=0x5,access=client,msize=65536,trans=fd,rfd=6,wfd=6 0 0\n",
+            c.display()
+        );
+        let listed = |host: &Host| {
+            detect_harnesses_on(&project, Some(&path), host)
+                .into_iter()
+                .map(|h| (h.flag, h.windows_side))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            listed(&Host::from_mounts(&drvfs)),
+            vec![
+                ("--claude-code", None),
+                ("--codex", Some(npm.join("codex"))),
+                ("--copilot", None),
+            ]
+        );
+        assert_eq!(
+            listed(&Host::from_mounts("/dev/sda2 / ext4 rw 0 0\n")),
+            vec![
+                ("--claude-code", None),
+                ("--codex", None),
+                ("--copilot", None)
+            ]
+        );
     }
 
     /// A project with nothing in it detects nothing, rather than guessing from
