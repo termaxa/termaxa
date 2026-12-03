@@ -227,6 +227,7 @@ The affected range and publication date are on each advisory's page.
 | [GHSA-9q5v-84p5-m3p2](https://github.com/termaxa/termaxa/security/advisories/GHSA-9q5v-84p5-m3p2) | High | One word's patterns could spend the walk's budget for the words after it, leaving a guarded name unread, and a long line could outlast a hook's timeout | v0.22.0, 2026-11-17 | v0.25.2, 2026-11-26 | 2026-11-26 | 9 |
 | [GHSA-2xr2-fc34-j5c5](https://github.com/termaxa/termaxa/security/advisories/GHSA-2xr2-fc34-j5c5) | High | Claude Code's PowerShell tool ran shell commands the gate never saw, because `init` and the plugin registered the shell hook on `Bash` alone | v0.6.1, 2026-07-02 | v0.26.0, 2026-11-29 | 2026-11-29 | 150 |
 | [GHSA-j2rw-gvx5-477q](https://github.com/termaxa/termaxa/security/advisories/GHSA-j2rw-gvx5-477q) | High | On Linux, WSL included, a path written under `/mnt/<letter>` was read as a Windows drive, so a pattern there met no path rule and a delete or an overwrite there took no copy | v0.14.0, 2026-08-06 | v0.26.1, 2026-11-29 | 2026-11-29 | 115 |
+| [GHSA-hhrf-3pmf-j52r](https://github.com/termaxa/termaxa/security/advisories/GHSA-hhrf-3pmf-j52r) | High | A write into `~/.ssh`, an SSH private key or `/etc` spelled with a variable, with no space after `>` or through `tee` did not match the floor rules, and an explicit allow let it through | v0.15.0, 2026-08-13 | v0.26.2, 2026-12-03 | 2026-12-03 | 112 |
 
 "Days exposed" is the window a user of the first affected release was
 exposed without knowing it: from that release to the public advisory. It
