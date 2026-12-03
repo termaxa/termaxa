@@ -2,6 +2,31 @@
 
 All notable changes to Termaxa. Format loosely follows [Keep a Changelog](https://keepachangelog.com/); this project is pre-1.0, so minor versions may include breaking changes to the policy schema or CLI.
 
+## v0.26.2 — the starter's floor holds a write into `~/.ssh`, an SSH private key or `/etc` however it is spelled
+
+**In plain words:** the starter refused writing into `~/.ssh`, into an SSH private key and into `/etc` with three rules on the floor, the rules that hold in every mode. They were rules over the command's text, and matched a write only where it was written as they were: `> ~/.ssh/...`, with a space after the `>`. An agent that wrote `echo key >> "$HOME"/.ssh/authorized_keys`, `echo x>/etc/hosts` or `echo key | tee -a ~/.ssh/authorized_keys` matched none of them, and the starter's `echo *` or `tee *` allowed the line, so the agent's harness ran it without asking; in observe mode and in a project the plugin watches, nothing refused it. Claude Code's Write tool, and every agent's file tools, never met those rules at all. The starter now has the three as path rules on the floor: they judge where a write lands, however the command spells it and through the file tools, and leave reading those files alone. A delete there counts as a write, so `rm ~/.ssh/known_hosts.old`, which asked, is refused.
+
+Security release for [GHSA-hhrf-3pmf-j52r](https://github.com/termaxa/termaxa/security/advisories/GHSA-hhrf-3pmf-j52r) (High), found on Dec 3, 2026 in-house, by a check of `"$HOME"/` spellings against the starter, and measured on each release's own binary from v0.14.2 to v0.26.1. One PR: #226.
+
+### Security
+
+- Three floor path rules in the starter, `*/.ssh/*`, `*/id_rsa*` and `/etc/*`, judge where a write lands: a redirect in any spelling the reading resolves (`"$HOME"/`, `$HOME/`, no space after `>`), `tee`, `cp`, `mv`, `sed -i`, and the native write tools. A delete or a move there is a write there. Reading stays allowed: `cat ~/.ssh/config`, `ls -la ~/.ssh`, `grep Host ~/.ssh/config` and `cat /etc/hosts`. The string rules stay (#226).
+
+### Changed
+
+- `rm` of a file in `~/.ssh`, an ask, is refused, and `rm -rf ~/.ssh` and `rm -rf /etc/x` are refused by the path rule, on the floor, where `*rm -rf*`, which is not, refused them. In observe mode `rm ~/.ssh/known_hosts.old` and `rm -rf ~/.ssh` ran; they are held. On Linux the refusal of `rm -rf /*` names the `/etc` rule, since the pattern opens into `/etc` (#226).
+
+### Measured and documented
+
+- The range, on each release's own Linux binary with the starter its `init` writes, through `termaxa check`. v0.14.2 has no rule for these files. From v0.15.0 `echo x >> "$HOME"/.ssh/authorized_keys`, `echo x >> $HOME/.ssh/authorized_keys`, `echo x>~/.ssh/authorized_keys` and `echo x>/etc/hosts` were allowed by `echo *`, and three `tee` spellings asked; from v0.21.8, when `tee *` joined the starter, those were allowed too. `cp /tmp/k ~/.ssh/authorized_keys` asked throughout, and `cat .termaxa/policy.yaml >~/.ssh/x` was allowed by `cat .termaxa*`. Through Claude Code's hook on 0.26.1 the first of them was answered `allow`, and the Write tool on `~/.ssh/authorized_keys` got no answer. With the fix each is refused, through `check` and through the hook in enforce and observe mode.
+- Ordinary SSH work with the fix: `mkdir -p ~/.ssh` is allowed, `chmod`, `touch` and `ssh-keygen` ask by the default as before, and `ssh-keyscan host >> ~/.ssh/known_hosts` is refused as it was.
+- The READMEs counted 254 rules in the starter, 59 of them floor; there are 257 now, 62 of them floor. docs/observe-mode.md said the starter marks 45 floor rules; it marks 62.
+- 831 tests on Linux (2 new), 756 on Windows (754 at v0.26.1).
+
+### Upgrade note
+
+A project the plugin watches gets the three rules with the binary, since its rules are the starter's. A policy an earlier `init` wrote keeps its own rules: add the three from examples/policy.yaml under `rules:` in `.termaxa/policy.yaml`, anywhere among the rules, but not at the very end of the file, where they would land under `circuit_breaker:` and the policy would no longer parse. `termaxa check 'echo x | tee -a ~/.ssh/authorized_keys'` then answers deny.
+
 ## v0.26.1 — on Linux a path under `/mnt/c` is the directory it names, and a commit whose message comes from a heredoc is not an ask
 
 **In plain words:** termaxa read a path written `/mnt/c/...` as Windows' drive C:, the drive WSL mounts there, on every platform. On Linux, WSL included, that drive exists nowhere, so nothing under such a path could be read off the disk. A write through a shell pattern there met no path rule: `echo x > /mnt/c/Users/me/proj/.cl*/settings.json` was allowed by `echo *`, where the same line under a Linux path is refused for writing to the hook configuration. A delete or an overwrite there was previewed as a path that does not exist, and nothing was copied first. Under WSL that is any Windows-side file a command names by its WSL path. On Linux such a path is now read where it is, and on Windows as before. Apart from that, from the same day's use of Claude Code in WSL: a commit whose message comes from a quoted heredoc or a file is no longer an ask, the starter allows reading a commit's names and a pull request's page and checks, and `doctor` and `init` name an agent found only on a Windows drive as the Windows side's.

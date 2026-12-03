@@ -49,7 +49,7 @@ verdicts send no notifications.
 
 Three things are enforced in both modes:
 
-1. Every rule marked `floor: true`. The starter marks 45 of its denies, in
+1. Every rule marked `floor: true`. The starter marks 62 of its denies, in
    three groups: the gate's own configuration and state (hook configs,
    Claude Code's plugins since v0.23.0, `.termaxa/` policy, record,
    backups, shims, `core.hooksPath`; since
@@ -58,7 +58,9 @@ Three things are enforced in both modes:
    them, `cat .claude/settings.json` or `git diff .termaxa/policy.yaml`,
    is ordinary work); the machine and its recovery points (`rm -rf /`,
    `--no-preserve-root`, `/etc`, SSH keys, shadow copies, WMI/CIM
-   deletion); and commands whose own reason says there is no recovery path
+   deletion; since v0.26.2 `/etc`, `~/.ssh` and SSH private keys are
+   path rules as well, so a write or a delete there is held however it
+   is spelled); and commands whose own reason says there is no recovery path
    (`mkfs`, `dd` to a device, `drop database`, `kubectl delete`, `docker
    system prune`, `terraform` and `tofu destroy`, `find -delete`,
    migration and schema resets).
