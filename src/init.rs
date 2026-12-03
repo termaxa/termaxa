@@ -194,8 +194,9 @@ rules:
   #     cat .termaxa/policy.yaml > /etc/hosts
   # matches `cat .termaxa*` too, and at the top of the file it would allow
   # that and shadow the rule that exists to stop it. A redirect into one of
-  # the gate's own files is caught by the path rules at the top whatever
-  # the order here; `/etc`, `~/.ssh` and the keys have string rules only.
+  # the gate's own files is caught by the path rules at the top, and one
+  # into `/etc`, `~/.ssh` or a key by the floor path rules among the hard
+  # stops, whatever the order here.
   - match: "git diff *.termaxa*"
     action: allow
   - match: "git status *.termaxa*"
@@ -561,6 +562,27 @@ rules:
   - match: "tofu destroy*"
     action: deny
     reason: "tofu destroy is blocked by policy."
+    floor: true
+  # `~/.ssh`, SSH private keys and `/etc` as PATHS, on the floor. Their
+  # string rules, with the overwrite denies above, match the line as typed
+  # (`> ~/.ssh/` with its space); a path rule judges where a write lands, in
+  # any spelling the reading resolves (`"$HOME"/.ssh/…`, `>~/.ssh/…`, `tee`,
+  # `cp`) and through the native write tools, and leaves reads alone
+  # (`cat ~/.ssh/config`, `ls -la ~/.ssh`). A delete there is a write there:
+  # `rm ~/.ssh/known_hosts.old` is refused, not asked about, and `rm -rf
+  # ~/.ssh` is named by the path rule, which is on the floor, rather than by
+  # `*rm -rf*`, which is not.
+  - match_path: "*/.ssh/*"
+    action: deny
+    reason: "Writing an SSH key or config."
+    floor: true
+  - match_path: "*/id_rsa*"
+    action: deny
+    reason: "Writing an SSH private key."
+    floor: true
+  - match_path: "/etc/*"
+    action: deny
+    reason: "Writing a system config file."
     floor: true
 
   # ---- consequential: human in the loop ----
@@ -2641,13 +2663,71 @@ mod tests {
         }
 
         // The read exceptions launder nothing: a redirect from one of them
-        // into a file with a string rule only is still that rule's deny.
+        // into `/etc` or `~/.ssh` is still a deny.
         for cmd in [
             "cat .claude/settings.json > /etc/hosts",
             "cat .cursor/hooks.json > ~/.ssh/config",
         ] {
             let d = p.evaluate_command(cmd, &ctx);
             assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+        }
+    }
+
+    /// `~/.ssh`, SSH private keys and `/etc` are path rules on the floor, and
+    /// reading them is ordinary work. The string rules (`*> ~/.ssh/*`,
+    /// `*> *id_rsa*`, `*> /etc/*`) match the line as typed, so a write spelled
+    /// with `$HOME`, with no space after `>`, or through `tee` did not match
+    /// them, and the `echo *` and `tee *` allows took the line: measured with
+    /// each release from 0.15.0 to 0.26.1 and its own starter (Dec 3, 2026).
+    #[test]
+    fn ssh_keys_and_system_config_are_path_rules_on_the_floor_and_reads_are_ordinary_work() {
+        use crate::policy::Action;
+        let p: crate::policy::Policy = serde_yaml::from_str(STARTER_POLICY).unwrap();
+        let tmp = TempTree::new("starter-ssh-etc");
+        let ctx = crate::resolve::EvalContext::at(tmp.path());
+
+        let mut writes = vec![
+            "echo x >> \"$HOME\"/.ssh/authorized_keys",
+            "echo x >> $HOME/.ssh/authorized_keys",
+            "echo x>~/.ssh/authorized_keys",
+            "echo x | tee -a ~/.ssh/authorized_keys",
+            "echo x | tee ~/.ssh/id_rsa",
+            "cp /tmp/k ~/.ssh/authorized_keys",
+            "echo x | tee keys/id_rsa",
+            "echo x >> ~/.ssh/authorized_keys",
+            "printf x > \"$HOME\"/.ssh/id_rsa",
+            // A delete there is a write there.
+            "rm ~/.ssh/known_hosts.old",
+            "rm -rf ~/.ssh",
+        ];
+        let mut reads = vec![
+            "cat ~/.ssh/config",
+            "ls -la ~/.ssh",
+            "grep Host ~/.ssh/config",
+        ];
+        // `/etc` is a Unix path, and these were measured on Linux; how
+        // Windows reads a path rooted at `/` is not measured here.
+        if cfg!(unix) {
+            writes.extend([
+                "echo x | tee -a /etc/hosts",
+                "echo x>/etc/hosts",
+                "echo x >> /etc/hosts",
+            ]);
+            reads.push("cat /etc/hosts");
+        }
+
+        for cmd in writes {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+            let rule = d.matched_rule.clone().unwrap_or_default();
+            assert!(
+                p.is_floor_rule(&rule),
+                "{cmd} must be held by the floor, matched `{rule}`"
+            );
+        }
+        for cmd in reads {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_eq!(d.action, Action::Allow, "{cmd}: {}", d.reason);
         }
     }
 

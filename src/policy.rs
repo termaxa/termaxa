@@ -3438,6 +3438,14 @@ rules:
     fn every_spelling_of_a_recursive_forced_rm_reaches_the_rf_rule() {
         let starter = Policy::builtin().unwrap();
         let ctx = here();
+        // `/*` opens into the root's entries. On Linux `/etc` is among them,
+        // and its path rule, on the floor, outranks `*rm -rf*`, which is not;
+        // on Windows the line reaches no floor rule (Dec 2026). The fold must
+        // reach what the `-rf` spelling reaches, whichever rule that is.
+        let rf_star = starter
+            .evaluate_command("rm -rf /*", &ctx)
+            .matched_rule
+            .unwrap_or_default();
         for (c, rule) in [
             ("rm -r -f /", "rm -rf /"),
             ("rm -f -r /", "rm -rf /"),
@@ -3445,7 +3453,7 @@ rules:
             ("rm --force --recursive /", "rm -rf /"),
             ("rm -R -f /", "rm -rf /"),
             ("rm -r -f / *", "rm -rf / *"),
-            ("rm -r -f /*", "*rm -rf*"),
+            ("rm -r -f /*", rf_star.as_str()),
             ("rm -r -f scratch", "*rm -rf*"),
             ("rm scratch -r -f", "*rm -rf*"),
             ("rm -rfv scratch", "*rm -rf*"),
