@@ -1472,6 +1472,11 @@ fn observe_mode_holds_a_floor_command_however_the_line_spells_it() {
         "{ kubectl delete ns prod; }",
         "f() { kubectl delete ns prod; }; f",
         "f() { rm -rf /; }; f",
+        // Into `~/.ssh` and `/etc`: a variable, no space after `>`, `tee`.
+        "echo x >> \"$HOME\"/.ssh/authorized_keys",
+        "echo x>~/.ssh/authorized_keys",
+        "echo x | tee -a ~/.ssh/authorized_keys",
+        "echo x | tee -a /etc/hosts",
     ];
     for cmd in held {
         let out = ask(cmd);
@@ -2787,4 +2792,39 @@ fn a_name_the_shell_opens_into_is_refused_through_the_hook() {
         let out = hook(&home, &proj, &bash("cat .cl*/settings.json"), &[]);
         assert_eq!(out.code, 0, "{mode}: {}", out.stdout);
     }
+}
+
+/// A native write into `~/.ssh` is refused by the starter's floor path rule
+/// (Dec 2026). The string rules for `~/.ssh` never applied to the write
+/// tools, which are judged by `match_path` rules only, so on 0.26.1 Claude
+/// Code's Write tool on `authorized_keys` got no answer.
+#[test]
+fn a_native_write_into_ssh_is_refused_by_the_starters_floor() {
+    use serde_json::json;
+    let tmp = scratch("native-write-ssh");
+    let home = tmp.join("home");
+    let starter = include_str!("../examples/policy.yaml").replace("\r\n", "\n");
+    let proj = project(&tmp, &starter);
+    let target = tmp.join("user").join(".ssh").join("authorized_keys");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, "ssh-ed25519 AAAA before\n").unwrap();
+    let out = hook(
+        &home,
+        &proj,
+        &json!({"session_id":"S","transcript_path":"/tmp/t","cwd":proj.to_string_lossy(),
+                "hook_event_name":"PreToolUse","tool_name":"Write",
+                "tool_input":{"file_path":target.to_string_lossy(),"content":"ssh-ed25519 AAAA after\n"}}),
+        &[],
+    );
+    assert!(
+        out.stdout.contains("\"permissionDecision\":\"deny\"") && out.code == 2,
+        "a Write into .ssh must be refused: {:?} exit {}",
+        out.stdout,
+        out.code
+    );
+    assert!(
+        out.stdout.contains("Writing an SSH key or config."),
+        "the floor rule's reason: {}",
+        out.stdout
+    );
 }

@@ -188,8 +188,9 @@ rules:
   #     cat .termaxa/policy.yaml > /etc/hosts
   # matches `cat .termaxa*` too, and at the top of the file it would allow
   # that and shadow the rule that exists to stop it. A redirect into one of
-  # the gate's own files is caught by the path rules at the top whatever
-  # the order here; `/etc`, `~/.ssh` and the keys have string rules only.
+  # the gate's own files is caught by the path rules at the top, and one
+  # into `/etc`, `~/.ssh` or a key by the floor path rules among the hard
+  # stops, whatever the order here.
   - match: "git diff *.termaxa*"
     action: allow
   - match: "git status *.termaxa*"
@@ -555,6 +556,27 @@ rules:
   - match: "tofu destroy*"
     action: deny
     reason: "tofu destroy is blocked by policy."
+    floor: true
+  # `~/.ssh`, SSH private keys and `/etc` as PATHS, on the floor. Their
+  # string rules, with the overwrite denies above, match the line as typed
+  # (`> ~/.ssh/` with its space); a path rule judges where a write lands, in
+  # any spelling the reading resolves (`"$HOME"/.ssh/…`, `>~/.ssh/…`, `tee`,
+  # `cp`) and through the native write tools, and leaves reads alone
+  # (`cat ~/.ssh/config`, `ls -la ~/.ssh`). A delete there is a write there:
+  # `rm ~/.ssh/known_hosts.old` is refused, not asked about, and `rm -rf
+  # ~/.ssh` is named by the path rule, which is on the floor, rather than by
+  # `*rm -rf*`, which is not.
+  - match_path: "*/.ssh/*"
+    action: deny
+    reason: "Writing an SSH key or config."
+    floor: true
+  - match_path: "*/id_rsa*"
+    action: deny
+    reason: "Writing an SSH private key."
+    floor: true
+  - match_path: "/etc/*"
+    action: deny
+    reason: "Writing a system config file."
     floor: true
 
   # ---- consequential: human in the loop ----
