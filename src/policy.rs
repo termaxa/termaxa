@@ -601,12 +601,16 @@ pub struct Judged {
     after: Vec<Spelling>,
 }
 
-/// One spelling of a line, or of a segment of it, that a rule refuses.
+/// One spelling of a line, or of a segment of it: one a rule refuses, or
+/// what the shell opens a segment into where no rule refused it.
 struct Spelling {
     reading: crate::shell::Reading,
     text: String,
     /// Where it runs, for a segment: the line's own directory when `None`.
     dir: Option<PathBuf>,
+    /// What the shell opens a segment into where no rule refused it
+    /// (`Aside::spelled`).
+    spelled: bool,
 }
 
 impl Judged {
@@ -638,7 +642,10 @@ impl Judged {
 
     /// `preview::generate` for the line: the preview of the first spelling
     /// whose copy cannot be taken, and failing that of the first that has
-    /// a preview at all.
+    /// a preview at all. Each is told what the copy aside holds of what the
+    /// shell opens the line into (`copied_as_opened`), so a delete through
+    /// a pattern is not called unrecoverable when every entry it matches
+    /// is copied first.
     pub fn preview(
         &self,
         command: &str,
@@ -646,10 +653,11 @@ impl Judged {
         cwd: &std::path::Path,
         live: bool,
     ) -> Option<crate::preview::Preview> {
+        let copied = self.copied_as_opened(command, cwd);
         let mut first: Option<crate::preview::Preview> = None;
         for (reading, line, dir) in self.lines(command, cwd) {
             let preview = crate::shell::reading_as(reading, || {
-                crate::preview::generate(line, root, dir, live)
+                crate::preview::generate_copied(line, root, dir, live, &copied)
             });
             match preview {
                 Some(p) if p.uninsurable => return Some(p),
@@ -660,6 +668,43 @@ impl Judged {
             }
         }
         first
+    }
+
+    /// The files the copy aside holds (`insure`) when it is of what the
+    /// shell opens a segment of the line into where no rule refused it
+    /// (`Aside::spelled`), and only of a delete there; empty otherwise.
+    /// `rm scratch/*` names no file the copy can find, and what is copied is
+    /// `rm scratch/a.txt scratch/b.txt`, so the preview of the pattern can
+    /// say its entries are copied first (`delete::preview_for_copied`).
+    ///
+    /// Empty when the copy is of any other spelling, which a pattern's
+    /// entries may not be in: `rm scratch/* && rm notes.txt` copies
+    /// `notes.txt`, and a spelling a rule refused is not copied in enforce
+    /// mode, nor in observe mode, which holds the line for the pattern.
+    /// Empty past the copy budget too, where the take fails and copies
+    /// nothing (`backup::backup_files`).
+    fn copied_as_opened(&self, command: &str, cwd: &std::path::Path) -> Vec<PathBuf> {
+        if !self.after.iter().any(|s| s.spelled) {
+            return Vec::new();
+        }
+        let opened = self
+            .before
+            .iter()
+            .map(|_| false)
+            .chain(self.typed.then_some(false))
+            .chain(self.after.iter().map(|s| s.spelled));
+        for ((reading, line, dir), opened) in self.lines(command, cwd).into_iter().zip(opened) {
+            let Some(paths) =
+                crate::shell::reading_as(reading, || crate::backup::deleted_copies(line, dir))
+            else {
+                continue;
+            };
+            if !opened || paths.iter().any(|p| crate::delete::scan_budgeted(p).capped) {
+                return Vec::new();
+            }
+            return paths;
+        }
+        Vec::new()
     }
 
     /// `backup::take` for the line: the copy aside of the first spelling
@@ -1107,6 +1152,7 @@ impl Policy {
                     reading,
                     text,
                     dir: Some(dir),
+                    spelled: false,
                 })
                 .collect()
         };
@@ -1120,6 +1166,7 @@ impl Policy {
                 reading: crate::shell::Reading::Typed,
                 text,
                 dir: Some(dir),
+                spelled: true,
             })
             .collect();
         let mut judged = Judged {
@@ -1147,6 +1194,7 @@ impl Policy {
                 reading,
                 text: line,
                 dir: None,
+                spelled: false,
             });
             if self.outranks(&d, &judged.decision) {
                 judged.decision = Decision {
@@ -7094,6 +7142,81 @@ mod opened_tests {
         let line = "echo x > out/*.md";
         let judged = p.judge_command_read_by(line, &ctx, &[]);
         assert_eq!(judged.lines(line, cwd), vec![(Reading::Typed, line, cwd)]);
+    }
+
+    /// A delete through a pattern is previewed as the copy aside takes it.
+    /// What `rm scratch/*` opens into has been copied first since v0.25.2,
+    /// and the delete preview still read the pattern on its own and said
+    /// "NOT recoverable". Where the copy is not of what the pattern opens
+    /// into, or does not hold every entry it matches, the preview says so
+    /// as before: a line whose copy is of another file leaves the pattern
+    /// out, a second segment's pattern is not in the first one's copy, past
+    /// 64 names nothing is opened in full, and a line a rule refuses is not
+    /// copied.
+    #[test]
+    fn a_delete_through_a_pattern_is_previewed_as_the_copy_takes_it() {
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        let (tmp, ctx) = project();
+        for i in 1..=12 {
+            tmp.file(&format!("scratch/f{i:02}.txt"), "s\n");
+        }
+        for i in 1..=70 {
+            tmp.file(&format!("big/f{i:02}.txt"), "b\n");
+        }
+        tmp.file("other/u.txt", "u\n");
+        let cwd = ctx.cwd.as_path();
+        let state = tmp.path().join("state");
+        std::fs::create_dir_all(&state).expect("state dir");
+        let previewed = |line: &str| {
+            let judged = p.judge_command_read_by(line, &ctx, &[]);
+            let preview = judged
+                .preview(line, Some(ctx.root.as_path()), cwd, false)
+                .expect("a delete preview");
+            let body = preview.lines.join("\n");
+            (judged, preview, body)
+        };
+        for line in ["rm scratch/*", "rm -f scratch/*.txt", "cd scratch && rm *"] {
+            let (judged, preview, body) = previewed(line);
+            assert!(
+                !preview.uninsurable
+                    && body.contains("copy the 12 entries it matches")
+                    && !body.contains("NOT recoverable")
+                    && !preview.summary.contains("NOT recoverable"),
+                "{line}: {body}"
+            );
+            let taken = judged
+                .insure(line, &state, cwd)
+                .expect("the copy aside runs")
+                .expect("the entries are copied first");
+            assert_eq!(
+                taken.data["items"].as_array().map(Vec::len),
+                Some(12),
+                "{line}"
+            );
+        }
+        // Two patterns in one segment: one copy holds both.
+        let (_, preview, body) = previewed("rm scratch/* other/*");
+        assert!(
+            !preview.uninsurable && body.contains("copy the entry it matches"),
+            "{body}"
+        );
+        // The copy is of the file the line names, or of the first segment's
+        // pattern: what is not in it is not recoverable.
+        for line in ["rm scratch/* && rm notes.md", "rm scratch/* ; rm other/*"] {
+            let (_, preview, body) = previewed(line);
+            assert!(
+                preview.uninsurable && body.contains("NOT recoverable"),
+                "{line}: {body}"
+            );
+        }
+        let (_, _, body) = previewed("rm scratch/* ; rm other/*");
+        assert!(body.contains("copy the 12 entries it matches"), "{body}");
+        // Past 64 names, and a line a rule refuses: no copy.
+        let (_, preview, _) = previewed("rm big/*");
+        assert!(preview.uninsurable, "rm big/*");
+        let (judged, preview, _) = previewed("rm -rf scratch/*");
+        assert_eq!(judged.decision.action, Action::Deny);
+        assert!(preview.uninsurable, "rm -rf scratch/*");
     }
 }
 

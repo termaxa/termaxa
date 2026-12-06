@@ -1126,8 +1126,8 @@ fn observe_mode_holds_a_deny_the_preview_marks_uninsurable() {
         json!({"session_id":"U","transcript_path":"/tmp/t","cwd":proj.to_string_lossy(),
                "hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":cmd}})
     };
-    // A glob: expanded by the shell, nothing for the copy aside to plan
-    // from, so uninsurable, so held: answered as a deny, exit 2.
+    // A glob refused as the shell opens it too: no copy is taken of what it
+    // opens into, so uninsurable, so held: answered as a deny, exit 2.
     let out = hook(&home, &proj, &mk("rm -rf ./sc/*"), &[]);
     assert_eq!(
         out.code, 2,
@@ -1159,6 +1159,102 @@ fn observe_mode_holds_a_deny_the_preview_marks_uninsurable() {
     let ran = line("rm -rf ./sc");
     assert_eq!(ran["enforced"], false);
     assert_eq!(ran["coverage"], "insured");
+}
+
+/// A delete through a pattern is previewed as the copy aside takes it, in
+/// `check` and in the hook's reason. What `rm scratch/*` opens into has
+/// been copied first since v0.25.2 (#182), while the preview still read the
+/// pattern on its own and said "NOT recoverable"; under a policy that asks
+/// about every `rm`, the insurance amplifier then refused the line as
+/// unrecoverable (measured on v0.26.2). Past 64 names the pattern is not
+/// opened in full, nothing is copied, and the preview says so as before.
+#[test]
+fn a_delete_through_a_pattern_is_asked_with_the_copy_it_takes() {
+    use serde_json::json;
+    let tmp = scratch("glob-copy");
+    let home = tmp.join("home");
+    let policy = "version: 1\ndefault: ask\nrules:\n  - match: \"rm *\"\n    action: ask\n";
+    let proj = project(&tmp, policy);
+    for (dir, n) in [("scratch", 12), ("big", 70)] {
+        std::fs::create_dir_all(proj.join(dir)).unwrap();
+        for i in 1..=n {
+            std::fs::write(proj.join(dir).join(format!("f{i:02}.txt")), "x").unwrap();
+        }
+    }
+    let mk = |cmd: &str| {
+        json!({"session_id":"G","transcript_path":"/tmp/t","cwd":proj.to_string_lossy(),
+               "hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":cmd}})
+    };
+    let check = |cmd: &str| -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_termaxa"))
+            .args(["check", cmd])
+            .current_dir(&proj)
+            .env("TERMAXA_HOME", &home)
+            .env("TERMAXA_MODE", "enforce")
+            .env("NO_COLOR", "1")
+            .output()
+            .expect("check must run");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let answer = |out: &Out| -> (String, String) {
+        let v: serde_json::Value = serde_json::from_str(out.stdout.trim()).unwrap_or_default();
+        let h = &v["hookSpecificOutput"];
+        (
+            h["permissionDecision"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            h["permissionDecisionReason"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        )
+    };
+    let enforce = [("TERMAXA_MODE", "enforce")];
+
+    let said = check("rm scratch/*");
+    assert!(
+        said.contains("copy the 12 entries it matches") && !said.contains("NOT recoverable"),
+        "{said}"
+    );
+    // The copies taken, each as the number of entries it holds.
+    let copies = || -> Vec<usize> {
+        let Ok(projects) = std::fs::read_dir(home.join("projects")) else {
+            return Vec::new();
+        };
+        projects
+            .flatten()
+            .filter_map(|p| std::fs::read_dir(p.path().join("backups")).ok())
+            .flat_map(|b| b.flatten())
+            .filter(|b| b.file_name().to_string_lossy().starts_with("b-") && b.path().is_dir())
+            .map(|b| std::fs::read_dir(b.path()).map_or(0, |d| d.count()))
+            .collect()
+    };
+    let out = hook(&home, &proj, &mk("rm scratch/*"), &enforce);
+    let (decision, reason) = answer(&out);
+    assert_eq!(
+        decision, "ask",
+        "asked with its copy, not refused: {}",
+        out.stdout
+    );
+    assert!(
+        !reason.contains("NOT recoverable") && reason.contains("backup b-"),
+        "{reason}"
+    );
+    assert_eq!(
+        copies(),
+        vec![12],
+        "every entry the pattern matches: {reason}"
+    );
+
+    // Past 64 names: nothing is copied, and the amplifier refuses the ask.
+    let said = check("rm big/*");
+    assert!(said.contains("NOT recoverable"), "{said}");
+    let out = hook(&home, &proj, &mk("rm big/*"), &enforce);
+    let (decision, reason) = answer(&out);
+    assert_eq!(decision, "deny", "{}", out.stdout);
+    assert!(reason.contains("NOT recoverable"), "{reason}");
+    assert_eq!(copies(), vec![12], "no copy for the refused line");
 }
 
 /// #12. A copy over files outside the project is asked about with what it

@@ -25,6 +25,18 @@ pub struct Preview {
     pub uninsurable: bool,
 }
 
+/// `generate_copied` with nothing copied as the shell opens the line, as
+/// the tests read a preview.
+#[cfg(test)]
+pub fn generate(
+    command: &str,
+    root: Option<&std::path::Path>,
+    cwd: &std::path::Path,
+    live: bool,
+) -> Option<Preview> {
+    generate_copied(command, root, cwd, live, &[])
+}
+
 /// Generate a preview, optionally with knowledge of the project root.
 ///
 /// The root lets the delete preview answer "is this target outside the
@@ -51,16 +63,21 @@ pub struct Preview {
 /// preview never spawns anything. It is to make "may this execute?" an
 /// argument, so the caller that already knows the verdict decides.
 /// Reported by Tim Schipper.
-pub fn generate(
+///
+/// `copied` is what the copy aside holds when it is of what the shell opens
+/// the line into (`policy::Judged::preview`): a delete through a pattern
+/// every entry of which is in it is copied first, not lost.
+pub fn generate_copied(
     command: &str,
     root: Option<&std::path::Path>,
     cwd: &std::path::Path,
     live: bool,
+    copied: &[std::path::PathBuf],
 ) -> Option<Preview> {
     // Deletes are checked across the whole command first: a compound like
     // `mkdir x && rm -rf /` must not have its delete masked by an earlier
     // segment producing a preview.
-    if let Some(p) = crate::delete::preview_for(command, root, cwd) {
+    if let Some(p) = crate::delete::preview_for_copied(command, root, cwd, copied) {
         return Some(p);
     }
     // Preview the first segment that has one. A POSIX shell's -c string
