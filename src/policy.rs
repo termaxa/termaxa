@@ -443,6 +443,18 @@ pub enum ModeSource {
     NoPolicy,
 }
 
+/// `TERMAXA_MODE` as the process found it, read once by `main` before any
+/// command is judged. Production reads the environment at the boundary
+/// (decision #102); a unit test never runs `main`, so it judges with no
+/// override whatever the shell running `cargo test` exports, and a test of
+/// the override passes the value to `Policy::effective_mode_with`.
+static MODE_ENVIRONMENT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Reads `TERMAXA_MODE` for the rest of the process. Called once, from `main`.
+pub fn read_mode_environment() {
+    let _ = MODE_ENVIRONMENT.set(std::env::var("TERMAXA_MODE").ok());
+}
+
 #[derive(Debug, Clone)]
 pub struct Decision {
     pub action: Action,
@@ -955,14 +967,20 @@ impl Policy {
     /// stand on: a policy with no `floor: true` rule (one written before
     /// v0.20, say) is enforced regardless, and `doctor` says why.
     pub fn effective_mode(&self) -> (Mode, ModeSource) {
+        self.effective_mode_with(MODE_ENVIRONMENT.get().and_then(|v| v.as_deref()))
+    }
+
+    /// `effective_mode` with `TERMAXA_MODE`'s value passed in, so a test
+    /// states the environment it judges in instead of inheriting the shell's
+    /// (decision #102).
+    pub fn effective_mode_with(&self, environment: Option<&str>) -> (Mode, ModeSource) {
         // A watched project has no mode to choose: `TERMAXA_MODE=enforce`
         // on the machine must not turn the starter nobody chose into the
         // policy that asks and refuses.
         if self.watch {
             return (Mode::Observe, ModeSource::NoPolicy);
         }
-        let (mode, src) = match std::env::var("TERMAXA_MODE")
-            .ok()
+        let (mode, src) = match environment
             .map(|v| v.trim().to_ascii_lowercase())
             .as_deref()
         {
@@ -6091,6 +6109,54 @@ mod watching_tests {
         assert_eq!(watching.mode_label(Mode::Observe), "watch");
         assert_eq!(starter.mode_label(Mode::Observe), "observe");
         assert_eq!(starter.mode_label(Mode::Enforce), "enforce");
+    }
+
+    /// `TERMAXA_MODE` reaches a judgement only as a value passed in
+    /// (decision #102); `main` reads it once. A policy with a floor goes
+    /// either way by it, one with no floor is enforced whatever it says, and
+    /// a watched project ignores it. The suite's own proof is run with
+    /// `TERMAXA_MODE=observe` exported: six hook tests failed that way while
+    /// `effective_mode` read the variable itself.
+    #[test]
+    fn the_mode_comes_from_the_value_passed_in() {
+        let starter = Policy::builtin().unwrap();
+        assert!(matches!(
+            starter.effective_mode_with(Some("observe")),
+            (Mode::Observe, ModeSource::Environment)
+        ));
+        assert!(matches!(
+            starter.effective_mode_with(Some(" Enforce ")),
+            (Mode::Enforce, ModeSource::Environment)
+        ));
+        assert!(matches!(
+            starter.effective_mode_with(Some("loud")),
+            (Mode::Enforce, ModeSource::Default)
+        ));
+        assert!(matches!(
+            starter.effective_mode_with(None),
+            (Mode::Enforce, ModeSource::Default)
+        ));
+        let mut observed = Policy::builtin().unwrap();
+        observed.mode = Mode::Observe;
+        assert!(matches!(
+            observed.effective_mode_with(None),
+            (Mode::Observe, ModeSource::PolicyFile)
+        ));
+        assert!(matches!(
+            observed.effective_mode_with(Some("enforce")),
+            (Mode::Enforce, ModeSource::Environment)
+        ));
+        let mut floorless = Policy::builtin().unwrap();
+        floorless.rules.retain(|r| !r.floor);
+        assert!(matches!(
+            floorless.effective_mode_with(Some("observe")),
+            (Mode::Enforce, ModeSource::Environment)
+        ));
+        let watching = Policy::watching().unwrap();
+        assert!(matches!(
+            watching.effective_mode_with(Some("enforce")),
+            (Mode::Observe, ModeSource::NoPolicy)
+        ));
     }
 
     /// `watch` is never read from a file: a policy somebody wrote is that
