@@ -60,12 +60,12 @@ pub fn gather_with(command: &str, readable: &dyn Fn(&str) -> bool) -> Vec<Signal
     // and read case-blind it made every commit whose message came from a
     // file or a heredoc an ask (Nov 29, 2026, a Claude Code session in WSL).
     for flag in ["--force", "-f ", "--hard", "--no-verify", "-rf"] {
-        let text = if flag == "-f " {
-            command
+        let found = if flag == "-f " {
+            says_force_f(command)
         } else {
-            cmd_lc.as_str()
+            cmd_lc.contains(flag)
         };
-        if text.contains(flag) {
+        if found {
             signals.push(Signal {
                 label: format!("{DESTRUCTIVE_FLAG}: {}", flag.trim()),
                 escalate: true,
@@ -157,6 +157,32 @@ pub fn gather_with(command: &str, readable: &dyn Fn(&str) -> bool) -> Vec<Signal
 
 /// What a command does through its options besides reading: the labels of
 /// every write or run found, one per kind, in a stable order.
+/// Whether a segment gives `-f` to a command for which it can mean force.
+/// To the commands the starter allows for reading, `-f` follows a file
+/// (`tail -f`), tests that a path is a regular file (`test -f`, `[ -f … ]`),
+/// selects fields (`cut -f`), reads patterns from a file (`grep -f`), lists
+/// in directory order (`ls -f`) or prints the full format (`ps -f`). Read
+/// across the whole line as text, it made `tail -f` and `test -f Cargo.lock
+/// && echo locked` asks (the friction corpus, Dec 6, 2026). Read per
+/// segment, the `-f` given to `rm`, `cp`, `git push` or `docker rm` is found
+/// as before, behind a wrapper too, and a quoted `-f` is a word, not a flag.
+/// The list is hand-walked (decision #56).
+fn says_force_f(command: &str) -> bool {
+    const NOT_FORCE: [&str; 8] = ["tail", "test", "[", "[[", "cut", "grep", "ls", "ps"];
+    crate::shell::split_segments_deep(command)
+        .into_iter()
+        .filter(|s| !s.body_line)
+        .any(|seg| {
+            let raw = crate::pg::shell_tokens(seg.command());
+            let toks = crate::delete::without_any_wrappers(&raw).unwrap_or(raw);
+            let Some(first) = toks.first() else {
+                return false;
+            };
+            !NOT_FORCE.contains(&crate::delete::command_head(first).as_str())
+                && toks[1..].iter().any(|t| t == "-f")
+        })
+}
+
 pub fn option_effects(command: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for seg in crate::shell::split_segments_deep(command)
@@ -584,6 +610,45 @@ mod tests {
             "rm -Rf scratch",
             "git push --FORCE origin main",
             "git reset --HARD",
+        ] {
+            assert!(flagged(c), "{c}");
+        }
+    }
+
+    /// A lowercase `-f` is read by the command it is given to: following a
+    /// file, testing one, selecting fields, reading patterns or listing is
+    /// not a force, and asked on ordinary work in the friction corpus (Dec
+    /// 6, 2026). Given to `rm`, `cp`, `git push` or `docker rm`, behind a
+    /// wrapper or after a test on the same line, it is found as before.
+    #[test]
+    fn a_lowercase_f_that_follows_tests_or_selects_is_not_a_force() {
+        let flagged = |cmd: &str| {
+            gather(cmd)
+                .iter()
+                .any(|s| s.label.starts_with(DESTRUCTIVE_FLAG) && s.escalate)
+        };
+        for c in [
+            "tail -f tmp/old.log",
+            "timeout 5 tail -f app.log",
+            "test -f Cargo.lock && echo locked",
+            "[ -f Cargo.lock ] && echo locked",
+            "[[ -f Cargo.lock ]] && cargo build",
+            "cut -f 1 notes.txt",
+            "grep -f patterns.txt src/main.rs",
+            "ls -f docs",
+            "ps -f -p 1",
+            "echo 'never pass -f here'",
+        ] {
+            assert!(!flagged(c), "{c}");
+        }
+        for c in [
+            "rm -f tmp/old.log",
+            "cp -f a.txt b.txt",
+            "git push -f origin main",
+            "docker rm -f web",
+            "sudo rm -f /tmp/x",
+            "test -f x && rm -f x",
+            "tail -n 5 log; git checkout -f main",
         ] {
             assert!(flagged(c), "{c}");
         }
