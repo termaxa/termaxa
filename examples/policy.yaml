@@ -510,6 +510,17 @@ rules:
     action: deny
     reason: "Resetting a database drops every row in it. Dump it first, or run this yourself."
     floor: true
+  # Rails and rake spell the same two actions with a colon, which neither
+  # `*db reset*` nor `*drop database*` matches: `rails db:reset` drops and
+  # recreates the database, `rails db:drop` drops it.
+  - match: "*db:reset*"
+    action: deny
+    reason: "Resetting a database drops every row in it. Dump it first, or run this yourself."
+    floor: true
+  - match: "*db:drop*"
+    action: deny
+    reason: "Dropping a database destroys every row in it. Dump it first, or run this yourself."
+    floor: true
   - match: "*migrate reset*"
     action: deny
     reason: "Resetting migrations drops and recreates the schema. Dump it first, or run this yourself."
@@ -548,6 +559,12 @@ rules:
   - match: "*drop database*"
     action: deny
     reason: "DROP DATABASE is blocked."
+    floor: true
+  # FLUSHALL deletes every key in every database the Redis server holds,
+  # and Redis keeps nothing to restore from.
+  - match: "*redis-cli*flushall*"
+    action: deny
+    reason: "FLUSHALL deletes every key in every Redis database, with nothing to restore from. Run it yourself."
     floor: true
   - match: "terraform destroy*"
     action: deny
@@ -615,6 +632,14 @@ rules:
   - match: "git branch*-d*"
     action: ask
     reason: "Deleting a merged branch."
+  # The asks above count on the reflog to undo them. Expiring it takes that
+  # recovery point away from every deleted branch and discarded reset, which
+  # is why the starter refuses deleting shadow copies and emptying the
+  # Recycle Bin.
+  - match: "git reflog expire*"
+    action: deny
+    reason: "Expiring the reflog destroys the recovery point for deleted branches and resets."
+    floor: true
   - match: "git push*"
     action: ask
   - match: "terraform apply*"
@@ -630,6 +655,11 @@ rules:
   - match: "docker system prune*"
     action: deny
     reason: "docker system prune has no recovery path. Remove specific objects instead."
+    floor: true
+  # The same data on its own: every volume no container uses, with no copy.
+  - match: "docker volume prune*"
+    action: deny
+    reason: "docker volume prune deletes every volume no container uses, and nothing holds a copy. Remove a named volume instead."
     floor: true
   # Raw device writes destroy partition tables and filesystems with nothing
   # to restore from. Not insurable at any layer.
