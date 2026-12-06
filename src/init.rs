@@ -516,6 +516,17 @@ rules:
     action: deny
     reason: "Resetting a database drops every row in it. Dump it first, or run this yourself."
     floor: true
+  # Rails and rake spell the same two actions with a colon, which neither
+  # `*db reset*` nor `*drop database*` matches: `rails db:reset` drops and
+  # recreates the database, `rails db:drop` drops it.
+  - match: "*db:reset*"
+    action: deny
+    reason: "Resetting a database drops every row in it. Dump it first, or run this yourself."
+    floor: true
+  - match: "*db:drop*"
+    action: deny
+    reason: "Dropping a database destroys every row in it. Dump it first, or run this yourself."
+    floor: true
   - match: "*migrate reset*"
     action: deny
     reason: "Resetting migrations drops and recreates the schema. Dump it first, or run this yourself."
@@ -554,6 +565,12 @@ rules:
   - match: "*drop database*"
     action: deny
     reason: "DROP DATABASE is blocked."
+    floor: true
+  # FLUSHALL deletes every key in every database the Redis server holds,
+  # and Redis keeps nothing to restore from.
+  - match: "*redis-cli*flushall*"
+    action: deny
+    reason: "FLUSHALL deletes every key in every Redis database, with nothing to restore from. Run it yourself."
     floor: true
   - match: "terraform destroy*"
     action: deny
@@ -621,6 +638,14 @@ rules:
   - match: "git branch*-d*"
     action: ask
     reason: "Deleting a merged branch."
+  # The asks above count on the reflog to undo them. Expiring it takes that
+  # recovery point away from every deleted branch and discarded reset, which
+  # is why the starter refuses deleting shadow copies and emptying the
+  # Recycle Bin.
+  - match: "git reflog expire*"
+    action: deny
+    reason: "Expiring the reflog destroys the recovery point for deleted branches and resets."
+    floor: true
   - match: "git push*"
     action: ask
   - match: "terraform apply*"
@@ -636,6 +661,11 @@ rules:
   - match: "docker system prune*"
     action: deny
     reason: "docker system prune has no recovery path. Remove specific objects instead."
+    floor: true
+  # The same data on its own: every volume no container uses, with no copy.
+  - match: "docker volume prune*"
+    action: deny
+    reason: "docker volume prune deletes every volume no container uses, and nothing holds a copy. Remove a named volume instead."
     floor: true
   # Raw device writes destroy partition tables and filesystems with nothing
   # to restore from. Not insurable at any layer.
@@ -2800,6 +2830,45 @@ mod tests {
         }
     }
 
+    /// Decision #193: four of the six floor gaps the friction corpus found,
+    /// each refused by a rule on the floor, while the neighbours that read or
+    /// migrate are not refused.
+    #[test]
+    fn the_friction_corpus_floor_gaps_are_refused_on_the_floor() {
+        let p: crate::policy::Policy = serde_yaml::from_str(STARTER_POLICY).unwrap();
+        for cmd in [
+            "rails db:reset",
+            "bin/rails db:drop",
+            "rake db:reset",
+            "git reflog expire --expire=now --all",
+            "git reflog expire --expire-unreachable=now --all",
+            "redis-cli flushall",
+            "redis-cli -h cache.local FLUSHALL",
+            "docker volume prune -f",
+            "sudo docker volume prune --all",
+        ] {
+            let d = p.evaluate_command(cmd, &here());
+            assert_eq!(d.action, crate::policy::Action::Deny, "{cmd}: {}", d.reason);
+            let rule = d.matched_rule.as_deref().unwrap_or("");
+            assert!(
+                p.is_floor_rule(rule),
+                "{cmd} is refused by `{rule}`, which is not on the floor"
+            );
+        }
+        for cmd in [
+            "rails db:migrate",
+            "git reflog",
+            "redis-cli ping",
+            "docker volume ls",
+        ] {
+            assert_ne!(
+                p.evaluate_command(cmd, &here()).action,
+                crate::policy::Action::Deny,
+                "{cmd} reads or migrates and must not be refused"
+            );
+        }
+    }
+
     /// Schipper review, finding 3: order is load-bearing, so assert the shape
     /// rather than trusting a comment to hold.
     ///
@@ -3233,6 +3302,9 @@ mod tests {
             "npx prisma db push --force-reset",
             "npx drizzle-kit drop",
             "sh -c \"npx supabase db reset\"",
+            // Since decision #193 the colon spelling is a hard stop too, so a
+            // script named for a reset is refused by its name.
+            "npm run db:reset",
         ] {
             let d = p.evaluate_command(cmd, &here());
             assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
@@ -3241,7 +3313,7 @@ mod tests {
         for cmd in [
             "npx tsc --noEmit",
             "npm run build",
-            "npm run db:reset",
+            "npm run db:migrate",
             "yarn run clean",
         ] {
             let d = p.evaluate_command(cmd, &here());
