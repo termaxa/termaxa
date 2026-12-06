@@ -114,11 +114,30 @@ pub fn reproducible_within(
     })
 }
 
+/// `preview_for_copied` with nothing copied as the shell opens the line:
+/// the delete preview on its own, as the tests read it.
+#[cfg(test)]
 pub fn preview_for(command: &str, project_root: Option<&Path>, cwd: &Path) -> Option<Preview> {
+    preview_for_copied(command, project_root, cwd, &[])
+}
+
+/// `preview_for`, told the files the copy aside holds when it is of what
+/// the shell opens the line into (`policy::Judged::copied_as_opened`): a
+/// pattern every entry of which is among them is copied first, and its
+/// preview says so rather than "NOT recoverable".
+pub fn preview_for_copied(
+    command: &str,
+    project_root: Option<&Path>,
+    cwd: &Path,
+    copied: &[PathBuf],
+) -> Option<Preview> {
     let targets = targets_in(command, cwd);
     if targets.is_empty() {
         return None;
     }
+    // Compared as the disk names them, once for every pattern on the line.
+    let copied: std::collections::HashSet<PathBuf> =
+        copied.iter().map(|p| for_compare(p)).collect();
 
     let mut lines = Vec::new();
     let mut summary_parts: Vec<String> = Vec::new();
@@ -188,7 +207,10 @@ pub fn preview_for(command: &str, project_root: Option<&Path>, cwd: &Path) -> Op
         // while measuring Max Petrusenko's field report). `/*` is the
         // canonical root wipe. What it expands to is listed here, and it is
         // uninsurable: the copy aside is planned from the path as written,
-        // which exists only after the shell has expanded it.
+        // which exists only after the shell has expanded it. Unless the gate
+        // opened the pattern itself and the copy it takes is of what it
+        // opened into (#182): then every entry listed here is in that copy,
+        // and the preview says they are copied first.
         if tok.has_glob() {
             let resolved = resolve_path_in(raw, cwd);
             let matches = expand_glob(&resolved);
@@ -236,6 +258,8 @@ pub fn preview_for(command: &str, project_root: Option<&Path>, cwd: &Path) -> Op
                         }
                     }
                     worst_first.push("GLOB target".into());
+                    let copied_first = !copied.is_empty()
+                        && found.iter().all(|p| copied.contains(&for_compare(p)));
                     match rebuilt {
                         Some((name, by)) => {
                             lines.push(format!(
@@ -248,6 +272,22 @@ pub fn preview_for(command: &str, project_root: Option<&Path>, cwd: &Path) -> Op
                                 short(raw),
                                 fmt_num(found.len()),
                                 by
+                            ));
+                        }
+                        None if copied_first => {
+                            lines.push(format!(
+                                "  insurance   : copy {} it matches to .termaxa/backups before \
+                                 deletion (automatic on run/hook)",
+                                if found.len() == 1 {
+                                    "the entry".to_string()
+                                } else {
+                                    format!("the {} entries", fmt_num(found.len()))
+                                }
+                            ));
+                            summary_parts.push(format!(
+                                "{} — {} entries",
+                                short(raw),
+                                fmt_num(found.len())
                             ));
                         }
                         None => {

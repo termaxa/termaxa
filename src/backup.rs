@@ -193,6 +193,63 @@ pub fn take(termaxa_dir: &Path, command: &str, cwd: &Path) -> Result<Option<Back
     Ok(None)
 }
 
+/// The files `take` copies aside before a delete, worked out without
+/// copying anything: `Some` for the first segment `take` insures, holding
+/// what it copies there when that segment is a delete, and `None` when the
+/// line has nothing to copy, where `policy::Judged::insure` goes on to the
+/// line's next spelling. Empty when what is taken is not a delete's files
+/// (a ref, a stash, a dump, a state file, an overwrite): no entry of a
+/// pattern is among them. A stash is counted as taken without asking git
+/// whether there is anything to stash, which can only leave a pattern's
+/// entries out, never put them in.
+///
+/// The copy budget is not asked here: past it the whole take fails, and a
+/// caller that needs to know asks `delete::scan_budgeted` of these paths,
+/// as `backup_files` does before it copies.
+pub fn deleted_copies(command: &str, cwd: &Path) -> Option<Vec<PathBuf>> {
+    for segment in crate::shell::split_segments_deep(command)
+        .into_iter()
+        .filter(|s| !s.body_line)
+    {
+        // The readings `take_segment` makes, in its order.
+        let text: &str = &segment;
+        let tokens = crate::pg::shell_tokens(segment.command());
+        let shell = segment.run_dir(cwd);
+        let operands = crate::delete::operand_base(&segment, cwd);
+        let git_dir = operands.as_deref();
+        if git_dir.is_some_and(|d| {
+            git_force_push_target(&tokens, d).is_some() || git_discard_target(&tokens, d).is_some()
+        }) || pg_backup_targets(text).is_some()
+        {
+            return Some(Vec::new());
+        }
+        if let Some(paths) = rm_targets_in(&tokens, operands.as_deref()) {
+            let root = project_root_of(cwd);
+            let copied: Vec<PathBuf> = paths
+                .into_iter()
+                .filter(|p| !skipped_as_reproducible(p, root.as_deref()))
+                .collect();
+            if copied.is_empty() {
+                continue;
+            }
+            return Some(copied);
+        }
+        if tf_state_target(&tokens, shell.as_deref()).is_some()
+            || all_overwrite_paths(
+                &segment,
+                &tokens,
+                shell.as_deref(),
+                operands.as_deref(),
+                cwd,
+            )
+            .is_some()
+        {
+            return Some(Vec::new());
+        }
+    }
+    None
+}
+
 /// Insurance for a native file write (#95): the paths the harness is about
 /// to overwrite, edit or delete, copied aside under `subject` as the record's
 /// command. Paths that do not exist yet have nothing to insure and are
@@ -1424,6 +1481,57 @@ mod tests {
             .map(|s| s.redirects)
             .unwrap_or_default();
         overwrite_paths(&redirects, cwd)
+    }
+
+    /// `deleted_copies` is `take` worked out without copying: a line has
+    /// something to copy in one exactly when it has in the other, and the
+    /// files of a delete are the files `take` copies. A preview that says a
+    /// pattern's entries are copied first stands on this.
+    #[test]
+    fn what_a_delete_would_copy_is_what_take_copies() {
+        let tmp = TempTree::new("bk-deleted-copies");
+        tmp.file(".termaxa/policy.yaml", "default: ask\nrules: []\n");
+        tmp.file("a.txt", "a");
+        tmp.file("b.txt", "b");
+        tmp.file("dir/c.txt", "c");
+        tmp.file("notes.md", "n");
+        let cwd = tmp.path();
+        let state = cwd.join(".termaxa");
+        for line in [
+            "rm a.txt",
+            "rm a.txt b.txt",
+            "rm -r dir",
+            "rm missing.txt",
+            "rm missing.txt && rm b.txt",
+            "rm a*.txt",
+            "cd dir && rm c.txt",
+            "echo x > notes.md && rm a.txt",
+            "ls",
+        ] {
+            let would = deleted_copies(line, cwd);
+            let took = take(&state, line, cwd).expect("the take runs");
+            assert_eq!(would.is_some(), took.is_some(), "{line}");
+            let (Some(would), Some(took)) = (would, took) else {
+                continue;
+            };
+            if took.kind != "files" || took.command.starts_with("echo") {
+                assert!(would.is_empty(), "{line}: {would:?}");
+                continue;
+            }
+            let mut would: Vec<String> = would
+                .iter()
+                .map(|p| p.canonicalize().unwrap().display().to_string())
+                .collect();
+            let mut copied: Vec<String> = took.data["items"]
+                .as_array()
+                .expect("a files record lists its items")
+                .iter()
+                .map(|i| i["original"].as_str().unwrap_or_default().to_string())
+                .collect();
+            would.sort();
+            copied.sort();
+            assert_eq!(would, copied, "{line}");
+        }
     }
 
     /// A real temp directory containing one file. The guard is returned with
