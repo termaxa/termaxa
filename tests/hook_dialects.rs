@@ -2823,7 +2823,8 @@ fn a_native_write_into_ssh_is_refused_by_the_starters_floor() {
         out.code
     );
     assert!(
-        out.stdout.contains("Writing an SSH key or config."),
+        out.stdout
+            .contains("Writing to or removing an SSH key or config."),
         "the floor rule's reason: {}",
         out.stdout
     );

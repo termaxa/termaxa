@@ -574,15 +574,15 @@ rules:
   # `*rm -rf*`, which is not.
   - match_path: "*/.ssh/*"
     action: deny
-    reason: "Writing an SSH key or config."
+    reason: "Writing to or removing an SSH key or config."
     floor: true
   - match_path: "*/id_rsa*"
     action: deny
-    reason: "Writing an SSH private key."
+    reason: "Writing to or removing an SSH private key."
     floor: true
   - match_path: "/etc/*"
     action: deny
-    reason: "Writing a system config file."
+    reason: "Writing to or removing a system config file."
     floor: true
 
   # ---- consequential: human in the loop ----
@@ -2728,6 +2728,37 @@ mod tests {
         for cmd in reads {
             let d = p.evaluate_command(cmd, &ctx);
             assert_eq!(d.action, Action::Allow, "{cmd}: {}", d.reason);
+        }
+    }
+
+    /// A delete there is refused by the same three path rules as a write, so
+    /// their reasons name both. Until now each said only "Writing …", and
+    /// `rm -rf /*` on Linux was refused as "Writing a system config file."
+    #[test]
+    fn a_delete_the_ssh_and_etc_path_rules_refuse_is_not_called_a_write() {
+        use crate::policy::Action;
+        let p: crate::policy::Policy = serde_yaml::from_str(STARTER_POLICY).unwrap();
+        let tmp = TempTree::new("starter-ssh-etc-delete");
+        let ctx = crate::resolve::EvalContext::at(tmp.path());
+
+        let mut deletes = vec![
+            ("rm ~/.ssh/known_hosts.old", "path:*/.ssh/*"),
+            ("rm keys/id_rsa", "path:*/id_rsa*"),
+        ];
+        // `rm -rf /*` opens into `/etc` where there is one.
+        if cfg!(unix) && std::path::Path::new("/etc").is_dir() {
+            deletes.push(("rm -rf /*", "path:/etc/*"));
+        }
+
+        for (cmd, rule) in deletes {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+            assert_eq!(d.matched_rule.as_deref(), Some(rule), "{cmd}: {}", d.reason);
+            assert!(
+                d.reason.contains("Writing to or removing"),
+                "{cmd} is a delete, and its reason says only a write: {}",
+                d.reason
+            );
         }
     }
 

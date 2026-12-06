@@ -568,15 +568,15 @@ rules:
   # `*rm -rf*`, which is not.
   - match_path: "*/.ssh/*"
     action: deny
-    reason: "Writing an SSH key or config."
+    reason: "Writing to or removing an SSH key or config."
     floor: true
   - match_path: "*/id_rsa*"
     action: deny
-    reason: "Writing an SSH private key."
+    reason: "Writing to or removing an SSH private key."
     floor: true
   - match_path: "/etc/*"
     action: deny
-    reason: "Writing a system config file."
+    reason: "Writing to or removing a system config file."
     floor: true
 
   # ---- consequential: human in the loop ----
