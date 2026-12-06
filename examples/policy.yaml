@@ -709,13 +709,19 @@ rules:
   # A prefix without its trailing space is a prefix, not a command: `ls*`
   # also matched `lsof` and `lsblk`, `grep*` also matched `grepdiff`.
   # `cat *` and `echo *` below always had this right. Bare `ls` needs its own
-  # rule because `ls *` requires the space; bare `cat`/`grep` just read stdin,
-  # so they stay on the default.
+  # rule because `ls *` requires the space; a bare `grep` just reads stdin,
+  # so it stays on the default.
   - match: "ls"
     action: allow
   - match: "ls *"
     action: allow
   - match: "cat *"
+    action: allow
+  # A bare `cat` passes stdin through, as a bare `head` does: agents end a
+  # pipe with `| cat` to keep a pager away, and it was 11 of the 31 asks in
+  # a dogfood session on Termaxa's own repository (Dec 5, 2026). A file it
+  # writes through a redirect is judged by the path rules, as any is.
+  - match: "cat"
     action: allow
   - match: "grep *"
     action: allow
@@ -745,10 +751,11 @@ rules:
   # ask on `head -5`; Claude Code's first act in a session is `bash -c env`
   # (Sep 10, 2026, under `wrap`), and an unattended ask on that is a session
   # that never starts. Filters that only read stdin stay on the default in
-  # their bare form, as `cat` and `grep` do. `sort` and `uniq` are left out on
-  # purpose: `sort -o FILE` and `uniq IN OUT` write a file with no redirect
-  # for the gate to see. `env` is bare only - `env CMD` runs CMD, and an
-  # allow list widens by the head that names the action, never the runner.
+  # their bare form until real work asks for them, as `grep` does. `sort`
+  # and `uniq` are left out on purpose: `sort -o FILE` and `uniq IN OUT`
+  # write a file with no redirect for the gate to see. `env` is bare only -
+  # `env CMD` runs CMD, and an allow list widens by the head that names the
+  # action, never the runner.
   - match: "head *"
     action: allow
   # A bare `head` reads stdin; it asked mid-compound in a live Herdr
@@ -882,11 +889,27 @@ rules:
     action: allow
   # A pull request's page and its checks, through GitHub's CLI: both print
   # and change nothing. `gh pr view` asked in the same session; `gh pr
-  # checks` is the same reading of a PR's CI. `gh pr merge` stays an ask
-  # above, and the rest of `gh` falls to the default.
+  # checks` is the same reading of a PR's CI. The lists of pull requests,
+  # issues and workflow runs, an issue's page, a run's page and log, and a
+  # pull request's diff print and change nothing either; the friction corpus
+  # asked about each (Dec 6, 2026). `gh pr merge` stays an ask above, and
+  # the rest of `gh` falls to the default, `gh api` among it, since it can
+  # write.
   - match: "gh pr view*"
     action: allow
   - match: "gh pr checks*"
+    action: allow
+  - match: "gh pr list*"
+    action: allow
+  - match: "gh pr diff*"
+    action: allow
+  - match: "gh issue list*"
+    action: allow
+  - match: "gh issue view*"
+    action: allow
+  - match: "gh run list*"
+    action: allow
+  - match: "gh run view*"
     action: allow
   - match: "terraform plan*"
     action: allow
@@ -988,6 +1011,10 @@ rules:
   - match: "cargo doc*"
     action: allow
   - match: "cargo bench*"
+    action: allow
+  # The dependency tree, printed: it reads the lockfile as `cargo build`
+  # does and runs nothing (asked in the Dec 5, 2026 dogfood).
+  - match: "cargo tree*"
     action: allow
   - match: "npm test*"
     action: allow
