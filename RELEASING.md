@@ -2,7 +2,14 @@
 
 1. Land feature commits on main; wait for green CI.
 2. Cut ONE release-prep commit containing:
-   - CHANGELOG.md entry for the new version
+   - CHANGELOG.md entry for the new version. Every number in it, as in an
+     advisory, is measured on what ships: the release asset, or before the
+     tag a static musl build of the tree (the Linux asset's target,
+     `x86_64-unknown-linux-musl`), never a local glibc build. A fixture
+     that gathers state between runs, such as a home that keeps the copies
+     it took, is copied fresh for each run. A count found wrong after the
+     release is corrected in the next PR that touches the file (Nov 17,
+     2026).
    - Cargo.toml version bump (Cargo.lock updates on next build)
    - README's line counts recounted from the tree (Contributing section):
      production = every `src/*.rs` line before its `#[cfg(test)]` module;
@@ -37,6 +44,14 @@
 6. Tags are immutable. A bad release is superseded by the next
    patch version, never retagged or deleted.
 7. After the GitHub release publishes, run cargo publish — otherwise cargo install termaxa lags behind the GitHub release.
+   - Then `cargo clean -p termaxa`. The publish checks the crate by
+     building its packaged copy (`target/package/termaxa-<v>`) in this
+     target directory, as the same build unit as the workspace's own
+     binary, and leaves that unit's record listing the packaged sources,
+     which never change. Until it is cleaned, cargo never rebuilds
+     `target/debug/termaxa`, and every integration test runs the packaged
+     build: from v0.26.2's publish to Dec 6, 2026 the local gates ran their
+     unit tests on the new code and their integration tests on 0.26.2.
    - Deliberately manual. crates.io publishes are permanent — a version can be yanked, never deleted or re-published with different content. GitHub releases can be edited or removed. Automating the irreversible step would remove the last human checkpoint before a permanent action, which is the argument this tool makes about destructive commands. The gate applies to us too.
 8. After bumping Cargo.toml: run cargo build (updates Cargo.lock), then commit both Cargo.toml and Cargo.lock together in the release-prep commit, before tagging. Then tag → push → CI green → cargo publish.
 
@@ -74,7 +89,13 @@
     lands through ordinary PRs. Publish only after crates.io, the tap, Scoop
     and the playground serve the fix and the playground answers the
     advisory's proof of concept with deny, because the playground runs the
-    real gate in public. Request the CVE on the draft, publish, read the
+    real gate in public. Where the proof of concept needs what the
+    playground's machine does not have (files under `/mnt/c`, Claude Code's
+    PowerShell tool), publish once every channel serves the fix and the
+    released Linux binary refuses the advisory's lines with what they need
+    in place, and show that the playground runs the release by commands
+    whose verdict the release changes, sent `auto` before and after the
+    deploy (Nov 30, 2026). Request the CVE on the draft, publish, read the
     published page from outside with both version fields, then one docs PR
     for SECURITY.md's row (UTC dates, days exposed), and last the mail to
     whoever's report led to it. The README and the site state the policy,
