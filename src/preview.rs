@@ -25,18 +25,6 @@ pub struct Preview {
     pub uninsurable: bool,
 }
 
-/// `generate_copied` with nothing copied as the shell opens the line, as
-/// the tests read a preview.
-#[cfg(test)]
-pub fn generate(
-    command: &str,
-    root: Option<&std::path::Path>,
-    cwd: &std::path::Path,
-    live: bool,
-) -> Option<Preview> {
-    generate_copied(command, root, cwd, live, &[])
-}
-
 /// Generate a preview, optionally with knowledge of the project root.
 ///
 /// The root lets the delete preview answer "is this target outside the
@@ -965,6 +953,18 @@ pub fn parse_tf_plan(text: &str) -> Option<(u32, u32, u32, Vec<String>)> {
         }
     }
     counts.map(|(a, c, d)| (a, c, d, resources))
+}
+
+/// `generate_copied` with nothing copied as the shell opens the line, as
+/// the tests read a preview.
+#[cfg(test)]
+pub fn generate(
+    command: &str,
+    root: Option<&std::path::Path>,
+    cwd: &std::path::Path,
+    live: bool,
+) -> Option<Preview> {
+    generate_copied(command, root, cwd, live, &[])
 }
 
 #[cfg(test)]

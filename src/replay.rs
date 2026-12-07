@@ -394,13 +394,13 @@ fn text_of(v: &serde_json::Value) -> String {
 }
 
 /// Every shell call in one transcript, with its session, id and time where
-/// the harness wrote them. Claude Code: a `tool_use` block named `Bash`
-/// with `input.command`, `sessionId` and `timestamp` on the line, and the
-/// later `tool_result` for its id. Codex: a `function_call` of its shell
-/// tool with `call_id` and `arguments`, the session from `session_meta` or
-/// the rollout file's name, and a shell wrapper unwrapped to its script.
-/// Nothing else counts: a file an agent wrote that mentions a command is
-/// not a call.
+/// the harness wrote them. Claude Code: a `tool_use` block named `Bash` or
+/// `PowerShell` with `input.command`, `sessionId` and `timestamp` on the
+/// line, and the later `tool_result` for its id. Codex: a `function_call`
+/// of its shell tool with `call_id` and `arguments`, the session from
+/// `session_meta` or the rollout file's name, and a shell wrapper unwrapped
+/// to its script. Nothing else counts: a file an agent wrote that mentions
+/// a command is not a call.
 pub fn calls_in_file(path: &Path) -> Vec<Call> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
