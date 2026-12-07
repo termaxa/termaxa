@@ -62,53 +62,6 @@ pub fn transcripts(roots: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-/// The `command` values in one JSON value, wherever they sit: a string as
-/// is, an array joined the way a shell would quote it (Codex's
-/// `["bash","-lc","…"]` becomes `bash -lc '…'`, which the reader opens as
-/// the wrapper it is), and a string that is itself JSON descended into
-/// (Codex's `arguments`).
-pub fn commands_in(v: &serde_json::Value, out: &mut Vec<String>) {
-    match v {
-        serde_json::Value::Object(map) => {
-            for (k, val) in map {
-                if k == "command" {
-                    match val {
-                        serde_json::Value::String(s) if !s.trim().is_empty() => out.push(s.clone()),
-                        serde_json::Value::Array(items) => {
-                            let joined: Vec<String> = items
-                                .iter()
-                                .map(|i| match i {
-                                    serde_json::Value::String(s) => s.clone(),
-                                    other => other.to_string(),
-                                })
-                                .collect();
-                            if !joined.is_empty() {
-                                out.push(crate::runner::shell_join(&joined));
-                            }
-                        }
-                        _ => {}
-                    }
-                } else if k == "arguments" {
-                    // Codex: the call's arguments are a JSON string. Only
-                    // here is a string parsed; a file an agent WROTE that
-                    // happens to contain `"command":` is not a call (the
-                    // first run of --against-record flagged a hooks file's
-                    // `termaxa hook` as a shell call, Oct 1, 2026).
-                    if let serde_json::Value::String(s) = val {
-                        if let Ok(inner) = serde_json::from_str::<serde_json::Value>(s) {
-                            commands_in(&inner, out);
-                        }
-                    }
-                } else {
-                    commands_in(val, out);
-                }
-            }
-        }
-        serde_json::Value::Array(items) => items.iter().for_each(|i| commands_in(i, out)),
-        _ => {}
-    }
-}
-
 /// The script inside a shell wrapper: `["bash","-lc",S]`, `["sh","-c",S]`,
 /// `["powershell.exe","-Command",S]`, `["cmd","/c",S]` → `S`. What the gate
 /// judges and records is the inner command (the Codex dialect unwraps it),
@@ -149,28 +102,21 @@ pub fn unwrap_shell(argv: &[String]) -> Option<String> {
     }
 }
 
-/// Every command in one transcript, in order. Lines that are not JSON are
-/// skipped; a transcript that cannot be read is skipped and counted.
-pub fn commands_in_file(path: &Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for line in text.lines() {
-        if !line.contains("command") {
-            continue;
-        }
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-            commands_in(&v, &mut out);
-        }
-    }
-    out
-}
-
 #[derive(Debug, Default)]
 pub struct Tally {
     pub transcripts: usize,
+    /// Shell calls the policy judged: `allowed + asked + denied`.
     pub commands: usize,
+    /// Shell calls found and left out because the command is over
+    /// `MAX_COMMAND_BYTES`. Not in `commands`, not in the percentages.
+    pub too_long: usize,
+    /// Shell calls whose `command` could not be read as a command (absent,
+    /// not a string or an array, or `arguments` that are not JSON).
+    pub unextracted: usize,
+    /// Lines that mention `command` but are not JSON: a call may be in one.
+    pub malformed_lines: usize,
+    /// Transcripts that could not be read (permissions, not UTF-8).
+    pub unreadable: usize,
     pub allowed: usize,
     pub asked: usize,
     pub denied: usize,
@@ -178,6 +124,9 @@ pub struct Tally {
     pub asks: BTreeMap<String, (usize, String)>,
     pub denies: BTreeMap<String, (usize, String)>,
 }
+
+/// A command longer than this is counted, not judged.
+pub const MAX_COMMAND_BYTES: usize = 4096;
 
 /// Judge every command the way `check` would: the policy, then context,
 /// with a substitution the policy explicitly allows read as readable.
@@ -188,8 +137,14 @@ pub fn replay(policy: &Policy, ctx: &EvalContext, roots: &[PathBuf]) -> Tally {
         ..Default::default()
     };
     for f in &files {
-        for cmd in commands_in_file(f) {
-            if cmd.len() > 4096 {
+        let scan = scan_file(f, true);
+        t.unreadable += usize::from(scan.unreadable);
+        t.malformed_lines += scan.malformed_lines;
+        t.unextracted += scan.unextracted;
+        for call in scan.calls {
+            let cmd = call.command;
+            if cmd.len() > MAX_COMMAND_BYTES {
+                t.too_long += 1;
                 continue;
             }
             t.commands += 1;
@@ -229,6 +184,50 @@ fn short(s: &str, n: usize) -> String {
     out
 }
 
+/// What the verdicts below do not cover, as counts only: no command and no
+/// transcript text is printed to explain an exclusion. A line appears for
+/// each kind that happened; one line says how many recognized shell calls
+/// were found. Only the shapes `scan_file` reads count as recognized, and the
+/// unreadable-command count is a lower bound (a line that never mentions
+/// `command` is not parsed), so these totals are never a claim of completeness.
+fn coverage(t: &Tally) -> String {
+    let found = t.commands + t.too_long + t.unextracted;
+    let mut o = format!(
+        "coverage: {found} recognized shell call(s), {} classified; shell calls in a format this version does not recognize are not counted\n",
+        t.commands
+    );
+    let mut gaps = String::new();
+    if t.too_long > 0 {
+        gaps.push_str(&format!(
+            "  {:>5}  over {MAX_COMMAND_BYTES} bytes, not classified\n",
+            t.too_long
+        ));
+    }
+    if t.unextracted > 0 {
+        gaps.push_str(&format!(
+            "  at least {}  recognized shell call(s) with no readable command, not classified\n",
+            t.unextracted
+        ));
+    }
+    if t.malformed_lines > 0 {
+        gaps.push_str(&format!(
+            "  {:>5}  line(s) mentioning `command` that are not JSON, not read (may hide calls)\n",
+            t.malformed_lines
+        ));
+    }
+    if t.unreadable > 0 {
+        gaps.push_str(&format!(
+            "  {:>5}  transcript(s) could not be read, not counted (may hide calls)\n",
+            t.unreadable
+        ));
+    }
+    if !gaps.is_empty() {
+        o.push_str(&gaps);
+        o.push_str("the verdicts below cover only the classified commands\n");
+    }
+    o
+}
+
 /// The report `termaxa replay` prints.
 pub fn render(t: &Tally, roots: &[PathBuf], all: bool) -> String {
     let mut o = String::new();
@@ -242,8 +241,9 @@ pub fn render(t: &Tally, roots: &[PathBuf], all: bool) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     ));
+    o.push_str(&coverage(t));
     if t.commands == 0 {
-        o.push_str("nothing to replay: no `command` fields found\n");
+        o.push_str("nothing to replay: no classifiable recognized shell calls found\n");
         return o;
     }
     let pct = |n: usize| (n as f64 * 100.0 / t.commands as f64).round() as usize;
@@ -402,8 +402,30 @@ fn text_of(v: &serde_json::Value) -> String {
 /// Nothing else counts: a file an agent wrote that mentions a command is
 /// not a call.
 pub fn calls_in_file(path: &Path) -> Vec<Call> {
+    scan_file(path, false).calls
+}
+
+/// What one transcript yielded, and what it could not.
+#[derive(Debug, Default)]
+struct Scan {
+    calls: Vec<Call>,
+    unreadable: bool,
+    /// Non-JSON lines that mention `command`.
+    malformed_lines: usize,
+    /// Shell calls recognised whose command could not be read.
+    unextracted: usize,
+}
+
+/// The one reader of a transcript's shell calls. `for_replay` is the plain
+/// `replay`: lines that do not mention `command` are not parsed, and a Codex
+/// wrapper stays as written (`bash -lc '…'`, which the policy opens itself),
+/// so the verdicts are those plain replay always gave. `--against-record`
+/// reads every line and unwraps, to match what the gate recorded.
+fn scan_file(path: &Path, for_replay: bool) -> Scan {
+    let mut scan = Scan::default();
     let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
+        scan.unreadable = true;
+        return scan;
     };
     let mut out: Vec<Call> = Vec::new();
     let mut not_run: std::collections::HashSet<String> = Default::default();
@@ -413,7 +435,13 @@ pub fn calls_in_file(path: &Path) -> Vec<Call> {
         .and_then(|s| s.to_str())
         .map(str::to_string);
     for line in text.lines() {
+        if for_replay && !line.contains("command") {
+            continue;
+        }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            if line.contains("command") {
+                scan.malformed_lines += 1;
+            }
             continue;
         };
         if v.get("type").and_then(|t| t.as_str()) == Some("session_meta") {
@@ -446,16 +474,16 @@ pub fn calls_in_file(path: &Path) -> Vec<Call> {
                             Some("Bash" | "PowerShell")
                         ) =>
                     {
-                        if let Some(cmd) = b.pointer("/input/command").and_then(|c| c.as_str()) {
-                            if !cmd.trim().is_empty() {
-                                out.push(Call {
-                                    session: session.clone(),
-                                    id: b.get("id").and_then(|x| x.as_str()).map(str::to_string),
-                                    ts_ms,
-                                    command: cmd.to_string(),
-                                    executed: true,
-                                });
-                            }
+                        match b.pointer("/input/command").and_then(|c| c.as_str()) {
+                            Some(cmd) if cmd.trim().is_empty() => {}
+                            Some(cmd) => out.push(Call {
+                                session: session.clone(),
+                                id: b.get("id").and_then(|x| x.as_str()).map(str::to_string),
+                                ts_ms,
+                                command: cmd.to_string(),
+                                executed: true,
+                            }),
+                            None => scan.unextracted += 1,
                         }
                     }
                     Some("tool_result") => {
@@ -488,6 +516,7 @@ pub fn calls_in_file(path: &Path) -> Vec<Call> {
             .and_then(|x| x.as_str())
             .map(str::to_string);
         let Some(args) = item.get("arguments") else {
+            scan.unextracted += 1;
             continue;
         };
         let parsed: serde_json::Value = match args {
@@ -506,9 +535,15 @@ pub fn calls_in_file(path: &Path) -> Vec<Call> {
                         other => other.to_string(),
                     })
                     .collect();
-                unwrap_shell(&argv).unwrap_or_else(|| crate::runner::shell_join(&argv))
+                match unwrap_shell(&argv).filter(|_| !for_replay) {
+                    Some(inner) => inner,
+                    None => crate::runner::shell_join(&argv),
+                }
             }
-            _ => continue,
+            _ => {
+                scan.unextracted += 1;
+                continue;
+            }
         };
         if command.trim().is_empty() {
             continue;
@@ -526,7 +561,8 @@ pub fn calls_in_file(path: &Path) -> Vec<Call> {
             c.executed = false;
         }
     }
-    out
+    scan.calls = out;
+    scan
 }
 
 /// A record line or a witness line, reduced to what matching needs.
@@ -1000,8 +1036,14 @@ mod tests {
             Some("dir")
         );
         assert_eq!(unwrap_shell(&["rm".into(), "-rf".into(), "x".into()]), None);
-        // A plain replay tally no longer counts the written file's command.
-        assert_eq!(commands_in_file(&c), vec!["termaxa log", "termaxa backups"]);
+        // A plain replay reads through the same scan, and does not count the
+        // written file's command either.
+        let plain: Vec<String> = scan_file(&c, true)
+            .calls
+            .into_iter()
+            .map(|x| x.command)
+            .collect();
+        assert_eq!(plain, vec!["termaxa log", "termaxa backups"]);
     }
 
     /// Both harnesses' shapes, as captured: Claude Code's `input.command`,
@@ -1036,8 +1078,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(transcripts(std::slice::from_ref(&root)).len(), 2);
-        let mut cmds = commands_in_file(&codex);
-        assert_eq!(cmds.remove(0), "bash -lc \"ls -la\"");
+        let cmds = scan_file(&codex, true).calls;
+        assert_eq!(cmds[0].command, "bash -lc \"ls -la\"");
+        // `--against-record` unwraps the same call, to what the gate recorded.
+        assert_eq!(calls_in_file(&codex)[0].command, "ls -la");
 
         let starter = Policy::builtin().unwrap();
         let ctx = EvalContext::at(tmp.path());
@@ -1086,5 +1130,83 @@ mod tests {
         let empty = replay(&starter, &ctx, &[tmp.path().join("nowhere")]);
         assert_eq!(empty.commands, 0);
         assert!(render(&empty, &[], false).contains("nothing to replay"));
+    }
+    /// A `command` field that is not a shell call - a file an agent wrote, a
+    /// hook config, another tool's input - is not counted by a plain replay.
+    #[test]
+    fn a_command_field_that_is_not_a_shell_call_is_not_replayed() {
+        let tmp = TempTree::new("replay-phantoms");
+        let f = tmp.file(
+            "p.jsonl",
+            concat!(
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Write","input":{"file_path":"h.json","content":"{\"command\":\"rm -rf /\"}"}}]}}"#, "\n",
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__x__run","input":{"command":"rm -rf /"}}]}}"#, "\n",
+                r#"{"type":"system","hooks":[{"type":"command","command":"rm -rf /"}]}"#, "\n",
+                r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":"{\"command\":\"rm -rf /\"}"}]}}"#, "\n",
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"git status"}}]}}"#, "\n",
+                r#"{"type":"response_item","payload":{"type":"function_call","name":"apply_patch","arguments":"{\"command\":\"rm -rf /\"}"}}"#, "\n",
+                r#"{"type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{\"command\":[\"bash\",\"-lc\",\"ls\"]}"}}"#, "\n",
+            ),
+        );
+        let starter = Policy::builtin().unwrap();
+        let ctx = EvalContext::at(tmp.path());
+        let t = replay(&starter, &ctx, &[f]);
+        assert_eq!((t.commands, t.denied), (2, 0), "{t:?}");
+        assert_eq!((t.too_long, t.unextracted, t.malformed_lines), (0, 0, 0));
+    }
+
+    /// What a replay leaves out is counted and named, without printing it.
+    #[test]
+    fn a_replay_counts_what_it_left_out_and_prints_no_command_for_it() {
+        let tmp = TempTree::new("replay-coverage");
+        let root = tmp.dir("t");
+        let long = format!("echo {}", "SECRETLONG".repeat(500));
+        assert!(long.len() > MAX_COMMAND_BYTES);
+        std::fs::write(
+            root.join("a.jsonl"),
+            format!(
+                concat!(
+                    r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","name":"Bash","input":{{"command":"git status"}}}}]}}}}"#, "\n",
+                    r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","name":"Bash","input":{{"command":"{}"}}}}]}}}}"#, "\n",
+                    r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","name":"Bash","input":{{"command":5}}}}]}}}}"#, "\n",
+                    r#"{{"type":"response_item","payload":{{"type":"function_call","name":"shell","arguments":"{{not json SECRETARGS command"}}}}"#, "\n",
+                    "half a line SECRETBROKEN command\n",
+                ),
+                long
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join("b.jsonl"), [0xff, 0xfe, b'c', b'o']).unwrap();
+        let starter = Policy::builtin().unwrap();
+        let ctx = EvalContext::at(tmp.path());
+        let t = replay(&starter, &ctx, std::slice::from_ref(&root));
+        assert_eq!(t.transcripts, 2);
+        assert_eq!(
+            (
+                t.commands,
+                t.too_long,
+                t.unextracted,
+                t.malformed_lines,
+                t.unreadable
+            ),
+            (1, 1, 2, 1, 1),
+            "{t:?}"
+        );
+        let text = render(&t, &[root], false);
+        assert!(
+            text.contains("coverage: 4 recognized shell call(s), 1 classified"),
+            "{text}"
+        );
+        assert!(text.contains("over 4096 bytes"), "{text}");
+        assert!(text.contains("at least 2  recognized"), "{text}");
+        assert!(
+            text.contains("format this version does not recognize"),
+            "{text}"
+        );
+        assert!(text.contains("could not be read"), "{text}");
+        assert!(text.contains("cover only the classified"), "{text}");
+        for secret in ["SECRETLONG", "SECRETARGS", "SECRETBROKEN"] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
     }
 }
