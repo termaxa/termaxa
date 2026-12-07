@@ -5473,8 +5473,9 @@ mod except_reads_tests {
     }
 
     /// The starter says it on the hook-config belts, Claude Code's plugin
-    /// files among them, and on the commands that turn a plugin off or
-    /// remove it (v0.23.0), and nowhere else.
+    /// files among them, on the commands that turn a plugin off or remove it
+    /// (v0.23.0), and on the belts over git's hooks and config, files that
+    /// run on their own, and nowhere else.
     #[test]
     fn the_starter_says_except_reads_on_the_hook_config_belts_only() {
         let p = Policy::builtin().expect("built-in starter policy must parse");
@@ -5506,6 +5507,8 @@ mod except_reads_tests {
                 "*hermes* config* unset *",
                 "*hermes* config* edit",
                 "*hermes* config* edit *",
+                "*.git/hooks/*",
+                "*.git/config*",
             ]
         );
         assert!(p

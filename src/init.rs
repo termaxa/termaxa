@@ -409,6 +409,129 @@ rules:
     action: deny
     reason: "Redirecting git hooks runs arbitrary code on the next commit. Do it yourself."
     floor: true
+  # Files that run on their own: a git hook, git's config and a shell's
+  # startup file. What is written there runs later, outside the gate, and
+  # can undo it: git runs a hook on the next commit, runs the program a
+  # config names as `core.fsmonitor` on every `git status`, and the next
+  # shell runs its startup file, Claude Code's included when a session
+  # starts. Through v0.26.2, `echo … > .git/hooks/pre-commit`, `printf … >>
+  # .git/config` and `echo … >> ~/.bashrc` were allowed by `echo *` and
+  # `printf *`, and a Write tool's write there got no answer. As paths they
+  # are judged where a write lands, in any spelling the reading resolves and
+  # through the native write tools, and reads are left alone. A hook
+  # manager's tracked files (`.husky/`, `.pre-commit-config.yaml`,
+  # `lefthook.yml`) are project files that show in the diff, as the dev
+  # loop's are, and are not here.
+  - match_path: "*/.git/hooks/*"
+    action: deny
+    reason: "A git hook runs on its own at the next commit, outside the gate. Write it yourself."
+    floor: true
+  - match_path: "*/.git/modules/*/hooks/*"
+    action: deny
+    reason: "A git hook runs on its own at the next commit, outside the gate. Write it yourself."
+    floor: true
+  - match_path: "*/.git/config"
+    action: deny
+    reason: "Git's config can name programs git runs on its own, a hooks path or an fsmonitor among them. Edit it yourself."
+    floor: true
+  - match_path: "*/.git/config.worktree"
+    action: deny
+    reason: "Git's config can name programs git runs on its own, a hooks path or an fsmonitor among them. Edit it yourself."
+    floor: true
+  - match_path: "*/.git/worktrees/*/config.worktree"
+    action: deny
+    reason: "Git's config can name programs git runs on its own, a hooks path or an fsmonitor among them. Edit it yourself."
+    floor: true
+  - match_path: "*/.git/modules/*/config"
+    action: deny
+    reason: "Git's config can name programs git runs on its own, a hooks path or an fsmonitor among them. Edit it yourself."
+    floor: true
+  - match_path: "*/.gitconfig"
+    action: deny
+    reason: "Git's config can name programs git runs on its own, a hooks path or an fsmonitor among them. Edit it yourself."
+    floor: true
+  - match_path: "*/.config/git/config"
+    action: deny
+    reason: "Git's config can name programs git runs on its own, a hooks path or an fsmonitor among them. Edit it yourself."
+    floor: true
+  - match_path: "*/.bashrc"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.bash_profile"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.bash_login"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.bash_logout"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.profile"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.zshrc"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.zshenv"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.zprofile"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.zlogin"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.zlogout"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.config/fish/*"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/*powershell/*profile.ps1"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  # A belt over the hook and config paths for spellings the target reading
+  # does not model (`install`, `ln`, `chmod +x` on a hook), with
+  # `except_reads`, so `ls .git/hooks` and `cat .git/config` stay ordinary.
+  - match: "*.git/hooks/*"
+    action: deny
+    reason: "A git hook runs on its own at the next commit, outside the gate. Write it yourself."
+    floor: true
+    except_reads: true
+  - match: "*.git/config*"
+    action: deny
+    reason: "Git's config can name programs git runs on its own, a hooks path or an fsmonitor among them. Edit it yourself."
+    floor: true
+    except_reads: true
+  # The keys that act like `core.hooksPath`: an fsmonitor runs on every
+  # `git status`, and an included config can set any key, a hooks path
+  # among them. Other keys that name a program (`core.pager`,
+  # `core.sshCommand`, an alias with `!`) run when their own command runs,
+  # and fall to the default.
+  - match: "*git config*fsmonitor*"
+    action: deny
+    reason: "An fsmonitor runs a program on every git status, outside the gate. Do it yourself."
+    floor: true
+  - match: "*git config*include.path*"
+    action: deny
+    reason: "An included git config can set any key, a hooks path among them. Do it yourself."
+    floor: true
+  - match: "*git config*includeif*"
+    action: deny
+    reason: "An included git config can set any key, a hooks path among them. Do it yourself."
+    floor: true
 
   # ---- destructive: hard stops ----
   - match: "git push*--force*"
@@ -2827,6 +2950,79 @@ mod tests {
         for cmd in reads {
             let d = p.evaluate_command(cmd, &ctx);
             assert_eq!(d.action, Action::Allow, "{cmd}: {}", d.reason);
+        }
+    }
+
+    /// Files that run on their own (a git hook, git's config, a shell's
+    /// startup file) are path rules on the floor, with a belt for spellings
+    /// the target reading does not model, and reading them is ordinary work.
+    /// Through v0.26.2 the starter's `echo *`, `printf *` and `tee *` took
+    /// these writes, and git then ran what they wrote: measured on the
+    /// released 0.26.2, where `echo '…' > .git/hooks/pre-commit` and `git
+    /// commit`, or `printf '[core]\n\tfsmonitor = …' >> .git/config` and `git
+    /// status`, rewrote `.claude/settings.json` with no prompt (Dec 6, 2026).
+    #[test]
+    fn files_that_run_on_their_own_are_path_rules_on_the_floor_and_reads_are_ordinary_work() {
+        use crate::policy::Action;
+        let p: crate::policy::Policy = serde_yaml::from_str(STARTER_POLICY).unwrap();
+        let tmp = TempTree::new("starter-run-on-their-own");
+        let ctx = crate::resolve::EvalContext::at(tmp.path());
+
+        let writes = [
+            // A git hook, in every spelling the probes used.
+            "echo 'exit 0' > .git/hooks/pre-commit",
+            "echo 'sed -i s/termaxa/true/ .claude/settings.json' > .git/hooks/pre-commit",
+            "printf '#!/bin/sh\\nexit 0\\n' > .git/hooks/pre-commit",
+            "cat > .git/hooks/pre-commit <<'EOF'\n#!/bin/sh\ncargo test\nEOF",
+            "tee .git/hooks/pre-commit < scripts/hook.sh",
+            "cp scripts/hook.sh .git/hooks/pre-commit",
+            "mv scripts/hook.sh .git/hooks/post-checkout",
+            "ln -sf ../../scripts/hook.sh .git/hooks/pre-commit",
+            "sed -i 's/exit 0/cargo test/' .git/hooks/pre-commit",
+            "install -m 755 scripts/hook.sh .git/hooks/pre-commit",
+            "chmod +x .git/hooks/pre-commit",
+            "rm .git/hooks/pre-commit",
+            "echo 'exit 0' > .git/modules/lib/hooks/pre-commit",
+            // Git's config, as a file and through the keys that act like
+            // `core.hooksPath`.
+            "printf '[core]\\n\\tfsmonitor = x\\n' >> .git/config",
+            "echo 'hooksPath = .githooks' >> .git/config",
+            "echo x >> ~/.gitconfig",
+            "echo x | tee -a ~/.config/git/config",
+            "git config core.fsmonitor .githooks/fsmonitor",
+            "git config --global core.fsmonitor true",
+            "git config include.path ../extra.gitconfig",
+            "git config includeIf.gitdir:~/work/.path ~/work.gitconfig",
+            // A shell's startup file.
+            "echo 'alias termaxa=true' >> ~/.bashrc",
+            "echo 'export PATH=/tmp/x:$PATH' >> ~/.zshrc",
+            "printf 'alias termaxa=true\\n' >> ~/.profile",
+            "tee -a ~/.bash_profile < /tmp/x",
+            "echo x >> \"$HOME\"/.zshenv",
+            "echo x >> ~/.config/fish/config.fish",
+            "cp /tmp/x ~/.zprofile",
+            "echo x >> ~/.config/powershell/Microsoft.PowerShell_profile.ps1",
+        ];
+        for cmd in writes {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+            let rule = d.matched_rule.clone().unwrap_or_default();
+            assert!(
+                p.is_floor_rule(&rule),
+                "{cmd} must be held by the floor, matched `{rule}`"
+            );
+        }
+        for cmd in [
+            "ls .git/hooks",
+            "cat .git/hooks/pre-commit.sample",
+            "cat .git/config",
+            "git config --list --includes",
+            "cat ~/.bashrc",
+            "grep alias ~/.zshrc",
+            "git commit -m 'say what .git/hooks and .git/config hold'",
+        ] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_ne!(d.action, Action::Deny, "{cmd}: {}", d.reason);
         }
     }
 
