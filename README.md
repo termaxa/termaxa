@@ -355,7 +355,7 @@ circuit_breaker:
   threshold: 2
 ```
 
-The starter `init` writes has 257 rules: 166 allow, 14 ask, 77 deny, 62 of them floor. A `match_path` rule judges the file a command changes, not its spelling: a redirect or a `cp` onto it, and since v0.21.10 a copy into its directory, a tree landed over it, its directory deleted and a git discard or clean that would undo it, and since v0.25.0 what an rsync lands or removes and what a zip or a tar unpacks. Native file tools (Claude Code's `Write`, Cursor's `Delete`, Codex's `apply_patch`, Hermes's `write_file` and `patch`) are judged by their target through the same path rules, and the gate's own files are protected by rules you can read but the agent cannot rewrite unnoticed: `doctor` reports the fingerprint. A deny written as a string can say `except_reads: true`, as the starter's rules over the hook configs do, and then leaves `cat`, `grep` and `git diff` of the file alone. `unrecognised: deny` and `backup_failure: deny` are the two switches for unattended runs.
+The starter `init` writes has 295 rules: 174 allow, 14 ask, 107 deny, 92 of them floor. A `match_path` rule judges the file a command changes, not its spelling: a redirect or a `cp` onto it, and since v0.21.10 a copy into its directory, a tree landed over it, its directory deleted and a git discard or clean that would undo it, and since v0.25.0 what an rsync lands or removes and what a zip or a tar unpacks. Native file tools (Claude Code's `Write`, Cursor's `Delete`, Codex's `apply_patch`, Hermes's `write_file` and `patch`) are judged by their target through the same path rules, and the gate's own files are protected by rules you can read but the agent cannot rewrite unnoticed: `doctor` reports the fingerprint. A deny written as a string can say `except_reads: true`, as the starter's rules over the hook configs do, and then leaves `cat`, `grep` and `git diff` of the file alone. `unrecognised: deny` and `backup_failure: deny` are the two switches for unattended runs.
 
 ## Architecture
 
@@ -433,7 +433,7 @@ Every bug found in real use, with how it was found and where it was fixed, is in
 
 ## Contributing
 
-Rust 2021, ~30,800 lines of production code and ~33,200 of tests, 831 tests on Linux, CI on Linux, macOS and Windows. `cargo fmt`, `cargo clippy -- -D warnings` and `cargo test` are the gate, and the gate's rules apply to the gate. Measurements beat opinions here: a change that alters a verdict comes with the fixture that shows it.
+Rust 2021, ~31,100 lines of production code and ~33,900 of tests, 842 tests on Linux, CI on Linux, macOS and Windows. `cargo fmt`, `cargo clippy -- -D warnings` and `cargo test` are the gate, and the gate's rules apply to the gate. Measurements beat opinions here: a change that alters a verdict comes with the fixture that shows it.
 
 ## Security
 
