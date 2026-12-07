@@ -114,13 +114,6 @@ pub fn reproducible_within(
     })
 }
 
-/// `preview_for_copied` with nothing copied as the shell opens the line:
-/// the delete preview on its own, as the tests read it.
-#[cfg(test)]
-pub fn preview_for(command: &str, project_root: Option<&Path>, cwd: &Path) -> Option<Preview> {
-    preview_for_copied(command, project_root, cwd, &[])
-}
-
 /// `preview_for`, told the files the copy aside holds when it is of what
 /// the shell opens the line into (`policy::Judged::copied_as_opened`): a
 /// pattern every entry of which is among them is copied first, and its
@@ -2682,6 +2675,13 @@ fn short(p: &str) -> String {
 // file's production lines as everything before its first whole-line
 // `#[cfg(test)]`, and a test-only item above the production code moves the
 // rest of the file into the test count.
+
+/// `preview_for_copied` with nothing copied as the shell opens the line:
+/// the delete preview on its own, as the tests read it.
+#[cfg(test)]
+pub fn preview_for(command: &str, project_root: Option<&Path>, cwd: &Path) -> Option<Preview> {
+    preview_for_copied(command, project_root, cwd, &[])
+}
 
 /// Pull delete targets out of a command string, across the three shells the
 /// classifier already knows about. Deliberately conservative: if we can't
