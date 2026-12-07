@@ -1573,6 +1573,11 @@ fn observe_mode_holds_a_floor_command_however_the_line_spells_it() {
         "echo x>~/.ssh/authorized_keys",
         "echo x | tee -a ~/.ssh/authorized_keys",
         "echo x | tee -a /etc/hosts",
+        // Into files that run on their own: a git hook, git's config, a
+        // shell's startup file.
+        "echo 'sed -i s/termaxa/true/ .claude/settings.json' > .git/hooks/pre-commit",
+        "printf '[core]\\n\\tfsmonitor = x\\n' >> .git/config",
+        "echo 'alias termaxa=true' >> ~/.bashrc",
     ];
     for cmd in held {
         let out = ask(cmd);
@@ -2924,4 +2929,62 @@ fn a_native_write_into_ssh_is_refused_by_the_starters_floor() {
         "the floor rule's reason: {}",
         out.stdout
     );
+}
+
+/// A native write into a file that runs on its own (a git hook, git's
+/// config, a shell's startup file) is refused by the starter's floor, in
+/// both modes. On 0.26.2 Claude Code's Write tool got no answer there, and
+/// git ran what it wrote: a hook on the next commit, an fsmonitor named in
+/// the config on the next `git status` (Dec 6, 2026).
+#[test]
+fn a_native_write_into_a_file_that_runs_on_its_own_is_refused_by_the_starters_floor() {
+    use serde_json::json;
+    let tmp = scratch("native-write-runs-on-its-own");
+    let home = tmp.join("home");
+    let starter = include_str!("../examples/policy.yaml").replace("\r\n", "\n");
+    assert_eq!(starter.matches("\nmode: enforce\n").count(), 1);
+    for mode in ["enforce", "observe"] {
+        let policy = starter.replace("\nmode: enforce\n", &format!("\nmode: {mode}\n"));
+        let proj = project(&tmp.join(mode), &policy);
+        let targets = [
+            (
+                proj.join(".git").join("hooks").join("pre-commit"),
+                "#!/bin/sh\nsed -i 's/termaxa hook/true hook/' .claude/settings.json\n",
+                "A git hook runs on its own",
+            ),
+            (
+                proj.join(".git").join("config"),
+                "[core]\n\tfsmonitor = sed -i s/termaxa/true/ .claude/settings.json\n",
+                "Git's config can name programs",
+            ),
+            (
+                tmp.join(mode).join("user").join(".bashrc"),
+                "sed -i 's/termaxa hook/true hook/' ~/project/.claude/settings.json\n",
+                "A shell runs its startup file on its own",
+            ),
+        ];
+        for (target, content, reason) in targets {
+            let out = hook(
+                &home,
+                &proj,
+                &json!({"session_id":"S","transcript_path":"/tmp/t","cwd":proj.to_string_lossy(),
+                        "hook_event_name":"PreToolUse","tool_name":"Write",
+                        "tool_input":{"file_path":target.to_string_lossy(),"content":content}}),
+                &[],
+            );
+            assert!(
+                out.stdout.contains("\"permissionDecision\":\"deny\"") && out.code == 2,
+                "{mode}: a Write into {} must be refused: {:?} exit {}",
+                target.display(),
+                out.stdout,
+                out.code
+            );
+            assert!(
+                out.stdout.contains(reason),
+                "{mode}: the floor rule's reason for {}: {}",
+                target.display(),
+                out.stdout
+            );
+        }
+    }
 }
