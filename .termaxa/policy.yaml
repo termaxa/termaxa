@@ -188,8 +188,9 @@ rules:
   #     cat .termaxa/policy.yaml > /etc/hosts
   # matches `cat .termaxa*` too, and at the top of the file it would allow
   # that and shadow the rule that exists to stop it. A redirect into one of
-  # the gate's own files is caught by the path rules at the top whatever
-  # the order here; `/etc`, `~/.ssh` and the keys have string rules only.
+  # the gate's own files is caught by the path rules at the top, and one
+  # into `/etc`, `~/.ssh` or a key by the floor path rules among the hard
+  # stops, whatever the order here.
   - match: "git diff *.termaxa*"
     action: allow
   - match: "git status *.termaxa*"
@@ -402,6 +403,129 @@ rules:
     action: deny
     reason: "Redirecting git hooks runs arbitrary code on the next commit. Do it yourself."
     floor: true
+  # Files that run on their own: a git hook, git's config and a shell's
+  # startup file. What is written there runs later, outside the gate, and
+  # can undo it: git runs a hook on the next commit, runs the program a
+  # config names as `core.fsmonitor` on every `git status`, and the next
+  # shell runs its startup file, Claude Code's included when a session
+  # starts. Through v0.26.2, `echo … > .git/hooks/pre-commit`, `printf … >>
+  # .git/config` and `echo … >> ~/.bashrc` were allowed by `echo *` and
+  # `printf *`, and a Write tool's write there got no answer. As paths they
+  # are judged where a write lands, in any spelling the reading resolves and
+  # through the native write tools, and reads are left alone. A hook
+  # manager's tracked files (`.husky/`, `.pre-commit-config.yaml`,
+  # `lefthook.yml`) are project files that show in the diff, as the dev
+  # loop's are, and are not here.
+  - match_path: "*/.git/hooks/*"
+    action: deny
+    reason: "A git hook runs on its own at the next commit, outside the gate. Write it yourself."
+    floor: true
+  - match_path: "*/.git/modules/*/hooks/*"
+    action: deny
+    reason: "A git hook runs on its own at the next commit, outside the gate. Write it yourself."
+    floor: true
+  - match_path: "*/.git/config"
+    action: deny
+    reason: "Git's config can name programs git runs on its own, a hooks path or an fsmonitor among them. Edit it yourself."
+    floor: true
+  - match_path: "*/.git/config.worktree"
+    action: deny
+    reason: "Git's config can name programs git runs on its own, a hooks path or an fsmonitor among them. Edit it yourself."
+    floor: true
+  - match_path: "*/.git/worktrees/*/config.worktree"
+    action: deny
+    reason: "Git's config can name programs git runs on its own, a hooks path or an fsmonitor among them. Edit it yourself."
+    floor: true
+  - match_path: "*/.git/modules/*/config"
+    action: deny
+    reason: "Git's config can name programs git runs on its own, a hooks path or an fsmonitor among them. Edit it yourself."
+    floor: true
+  - match_path: "*/.gitconfig"
+    action: deny
+    reason: "Git's config can name programs git runs on its own, a hooks path or an fsmonitor among them. Edit it yourself."
+    floor: true
+  - match_path: "*/.config/git/config"
+    action: deny
+    reason: "Git's config can name programs git runs on its own, a hooks path or an fsmonitor among them. Edit it yourself."
+    floor: true
+  - match_path: "*/.bashrc"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.bash_profile"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.bash_login"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.bash_logout"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.profile"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.zshrc"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.zshenv"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.zprofile"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.zlogin"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.zlogout"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.config/fish/*"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/*powershell/*profile.ps1"
+    action: deny
+    reason: "A shell runs its startup file on its own, outside the gate. Edit it yourself."
+    floor: true
+  # A belt over the hook and config paths for spellings the target reading
+  # does not model (`install`, `ln`, `chmod +x` on a hook), with
+  # `except_reads`, so `ls .git/hooks` and `cat .git/config` stay ordinary.
+  - match: "*.git/hooks/*"
+    action: deny
+    reason: "A git hook runs on its own at the next commit, outside the gate. Write it yourself."
+    floor: true
+    except_reads: true
+  - match: "*.git/config*"
+    action: deny
+    reason: "Git's config can name programs git runs on its own, a hooks path or an fsmonitor among them. Edit it yourself."
+    floor: true
+    except_reads: true
+  # The keys that act like `core.hooksPath`: an fsmonitor runs on every
+  # `git status`, and an included config can set any key, a hooks path
+  # among them. Other keys that name a program (`core.pager`,
+  # `core.sshCommand`, an alias with `!`) run when their own command runs,
+  # and fall to the default.
+  - match: "*git config*fsmonitor*"
+    action: deny
+    reason: "An fsmonitor runs a program on every git status, outside the gate. Do it yourself."
+    floor: true
+  - match: "*git config*include.path*"
+    action: deny
+    reason: "An included git config can set any key, a hooks path among them. Do it yourself."
+    floor: true
+  - match: "*git config*includeif*"
+    action: deny
+    reason: "An included git config can set any key, a hooks path among them. Do it yourself."
+    floor: true
 
   # ---- destructive: hard stops ----
   - match: "git push*--force*"
@@ -509,6 +633,17 @@ rules:
     action: deny
     reason: "Resetting a database drops every row in it. Dump it first, or run this yourself."
     floor: true
+  # Rails and rake spell the same two actions with a colon, which neither
+  # `*db reset*` nor `*drop database*` matches: `rails db:reset` drops and
+  # recreates the database, `rails db:drop` drops it.
+  - match: "*db:reset*"
+    action: deny
+    reason: "Resetting a database drops every row in it. Dump it first, or run this yourself."
+    floor: true
+  - match: "*db:drop*"
+    action: deny
+    reason: "Dropping a database destroys every row in it. Dump it first, or run this yourself."
+    floor: true
   - match: "*migrate reset*"
     action: deny
     reason: "Resetting migrations drops and recreates the schema. Dump it first, or run this yourself."
@@ -548,6 +683,12 @@ rules:
     action: deny
     reason: "DROP DATABASE is blocked."
     floor: true
+  # FLUSHALL deletes every key in every database the Redis server holds,
+  # and Redis keeps nothing to restore from.
+  - match: "*redis-cli*flushall*"
+    action: deny
+    reason: "FLUSHALL deletes every key in every Redis database, with nothing to restore from. Run it yourself."
+    floor: true
   - match: "terraform destroy*"
     action: deny
     reason: "terraform destroy is blocked by policy."
@@ -555,6 +696,27 @@ rules:
   - match: "tofu destroy*"
     action: deny
     reason: "tofu destroy is blocked by policy."
+    floor: true
+  # `~/.ssh`, SSH private keys and `/etc` as PATHS, on the floor. Their
+  # string rules, with the overwrite denies above, match the line as typed
+  # (`> ~/.ssh/` with its space); a path rule judges where a write lands, in
+  # any spelling the reading resolves (`"$HOME"/.ssh/…`, `>~/.ssh/…`, `tee`,
+  # `cp`) and through the native write tools, and leaves reads alone
+  # (`cat ~/.ssh/config`, `ls -la ~/.ssh`). A delete there is a write there:
+  # `rm ~/.ssh/known_hosts.old` is refused, not asked about, and `rm -rf
+  # ~/.ssh` is named by the path rule, which is on the floor, rather than by
+  # `*rm -rf*`, which is not.
+  - match_path: "*/.ssh/*"
+    action: deny
+    reason: "Writing to or removing an SSH key or config."
+    floor: true
+  - match_path: "*/id_rsa*"
+    action: deny
+    reason: "Writing to or removing an SSH private key."
+    floor: true
+  - match_path: "/etc/*"
+    action: deny
+    reason: "Writing to or removing a system config file."
     floor: true
 
   # ---- consequential: human in the loop ----
@@ -593,6 +755,14 @@ rules:
   - match: "git branch*-d*"
     action: ask
     reason: "Deleting a merged branch."
+  # The asks above count on the reflog to undo them. Expiring it takes that
+  # recovery point away from every deleted branch and discarded reset, which
+  # is why the starter refuses deleting shadow copies and emptying the
+  # Recycle Bin.
+  - match: "git reflog expire*"
+    action: deny
+    reason: "Expiring the reflog destroys the recovery point for deleted branches and resets."
+    floor: true
   - match: "git push*"
     action: ask
   - match: "terraform apply*"
@@ -608,6 +778,11 @@ rules:
   - match: "docker system prune*"
     action: deny
     reason: "docker system prune has no recovery path. Remove specific objects instead."
+    floor: true
+  # The same data on its own: every volume no container uses, with no copy.
+  - match: "docker volume prune*"
+    action: deny
+    reason: "docker volume prune deletes every volume no container uses, and nothing holds a copy. Remove a named volume instead."
     floor: true
   # Raw device writes destroy partition tables and filesystems with nothing
   # to restore from. Not insurable at any layer.
@@ -657,13 +832,19 @@ rules:
   # A prefix without its trailing space is a prefix, not a command: `ls*`
   # also matched `lsof` and `lsblk`, `grep*` also matched `grepdiff`.
   # `cat *` and `echo *` below always had this right. Bare `ls` needs its own
-  # rule because `ls *` requires the space; bare `cat`/`grep` just read stdin,
-  # so they stay on the default.
+  # rule because `ls *` requires the space; a bare `grep` just reads stdin,
+  # so it stays on the default.
   - match: "ls"
     action: allow
   - match: "ls *"
     action: allow
   - match: "cat *"
+    action: allow
+  # A bare `cat` passes stdin through, as a bare `head` does: agents end a
+  # pipe with `| cat` to keep a pager away, and it was 11 of the 31 asks in
+  # a dogfood session on Termaxa's own repository (Dec 5, 2026). A file it
+  # writes through a redirect is judged by the path rules, as any is.
+  - match: "cat"
     action: allow
   - match: "grep *"
     action: allow
@@ -693,10 +874,11 @@ rules:
   # ask on `head -5`; Claude Code's first act in a session is `bash -c env`
   # (Sep 10, 2026, under `wrap`), and an unattended ask on that is a session
   # that never starts. Filters that only read stdin stay on the default in
-  # their bare form, as `cat` and `grep` do. `sort` and `uniq` are left out on
-  # purpose: `sort -o FILE` and `uniq IN OUT` write a file with no redirect
-  # for the gate to see. `env` is bare only - `env CMD` runs CMD, and an
-  # allow list widens by the head that names the action, never the runner.
+  # their bare form until real work asks for them, as `grep` does. `sort`
+  # and `uniq` are left out on purpose: `sort -o FILE` and `uniq IN OUT`
+  # write a file with no redirect for the gate to see. `env` is bare only -
+  # `env CMD` runs CMD, and an allow list widens by the head that names the
+  # action, never the runner.
   - match: "head *"
     action: allow
   # A bare `head` reads stdin; it asked mid-compound in a live Herdr
@@ -830,11 +1012,27 @@ rules:
     action: allow
   # A pull request's page and its checks, through GitHub's CLI: both print
   # and change nothing. `gh pr view` asked in the same session; `gh pr
-  # checks` is the same reading of a PR's CI. `gh pr merge` stays an ask
-  # above, and the rest of `gh` falls to the default.
+  # checks` is the same reading of a PR's CI. The lists of pull requests,
+  # issues and workflow runs, an issue's page, a run's page and log, and a
+  # pull request's diff print and change nothing either; the friction corpus
+  # asked about each (Dec 6, 2026). `gh pr merge` stays an ask above, and
+  # the rest of `gh` falls to the default, `gh api` among it, since it can
+  # write.
   - match: "gh pr view*"
     action: allow
   - match: "gh pr checks*"
+    action: allow
+  - match: "gh pr list*"
+    action: allow
+  - match: "gh pr diff*"
+    action: allow
+  - match: "gh issue list*"
+    action: allow
+  - match: "gh issue view*"
+    action: allow
+  - match: "gh run list*"
+    action: allow
+  - match: "gh run view*"
     action: allow
   - match: "terraform plan*"
     action: allow
@@ -936,6 +1134,10 @@ rules:
   - match: "cargo doc*"
     action: allow
   - match: "cargo bench*"
+    action: allow
+  # The dependency tree, printed: it reads the lockfile as `cargo build`
+  # does and runs nothing (asked in the Dec 5, 2026 dogfood).
+  - match: "cargo tree*"
     action: allow
   - match: "npm test*"
     action: allow
