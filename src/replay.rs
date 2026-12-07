@@ -11,8 +11,9 @@
 //! ordinary work? Every ask is a rule to add or a reason it should stay an
 //! ask (the Sep 20, 2026 replay found six of the former and fixed them).
 //!
-//! No previews, no insurance, no audit lines: the verdict only, the way
-//! `check` would decide it, context and readable substitutions included.
+//! No previews, no insurance, no audit lines, nothing created or moved: the
+//! verdict only, the way `check` would decide it, context and readable
+//! substitutions included.
 
 use crate::context;
 use crate::policy::{Action, Policy};
@@ -296,7 +297,10 @@ pub fn render(t: &Tally, roots: &[PathBuf], all: bool) -> String {
 }
 
 /// `termaxa replay [PATHS...]` with the current project's policy, or the
-/// starter when there is none.
+/// starter when there is none. The project is found as `doctor` finds it,
+/// touching nothing: `resolve` creates the state directories and moves
+/// pre-v0.8 in-repo state out of the project, which a replay has no reason to
+/// do (Dmytro Latysh's review before a first replay, Dec 7, 2026).
 pub fn run(paths: Vec<PathBuf>, all: bool, against: bool) -> Result<i32> {
     let roots = if paths.is_empty() {
         default_roots()
@@ -317,7 +321,7 @@ pub fn run(paths: Vec<PathBuf>, all: bool, against: bool) -> Result<i32> {
             },
         );
     }
-    let (policy, cwd) = match crate::paths::resolve() {
+    let (policy, cwd) = match crate::paths::resolve_readonly(&std::env::current_dir()?) {
         Ok(p) => (Policy::load(&p.policy_file())?, std::env::current_dir()?),
         Err(_) => {
             eprintln!(
