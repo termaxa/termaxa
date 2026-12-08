@@ -115,6 +115,11 @@ pub struct Tally {
     pub unextracted: usize,
     /// Lines that mention `command` but are not JSON: a call may be in one.
     pub malformed_lines: usize,
+    /// `command` fields seen outside a recognized shell call: another tool's
+    /// input, a hooks entry, a tool result, `apply_patch` arguments, or a
+    /// shell call in a format this version does not read. Occurrences only:
+    /// not shell calls, not in `commands`, and not judged.
+    pub outside_command_fields: usize,
     /// Transcripts that could not be read (permissions, not UTF-8).
     pub unreadable: usize,
     pub allowed: usize,
@@ -141,6 +146,7 @@ pub fn replay(policy: &Policy, ctx: &EvalContext, roots: &[PathBuf]) -> Tally {
         t.unreadable += usize::from(scan.unreadable);
         t.malformed_lines += scan.malformed_lines;
         t.unextracted += scan.unextracted;
+        t.outside_command_fields += scan.outside_command_fields;
         for call in scan.calls {
             let cmd = call.command;
             if cmd.len() > MAX_COMMAND_BYTES {
@@ -188,7 +194,8 @@ fn short(s: &str, n: usize) -> String {
 /// transcript text is printed to explain an exclusion. A line appears for
 /// each kind that happened; one line says how many recognized shell calls
 /// were found. Only the shapes `scan_file` reads count as recognized, and the
-/// unreadable-command count is a lower bound (a line that never mentions
+/// `command` fields outside those shapes are counted as occurrences, not as
+/// missed shell calls. The unreadable-command count is a lower bound (a line that never mentions
 /// `command` is not parsed), so these totals are never a claim of completeness.
 fn coverage(t: &Tally) -> String {
     let found = t.commands + t.too_long + t.unextracted;
@@ -207,6 +214,12 @@ fn coverage(t: &Tally) -> String {
         gaps.push_str(&format!(
             "  at least {}  recognized shell call(s) with no readable command, not classified\n",
             t.unextracted
+        ));
+    }
+    if t.outside_command_fields > 0 {
+        gaps.push_str(&format!(
+            "  {:>5}  command field(s) outside recognized shell calls, not classified; these may include non-shell data or unsupported call formats\n",
+            t.outside_command_fields
         ));
     }
     if t.malformed_lines > 0 {
@@ -414,6 +427,34 @@ struct Scan {
     malformed_lines: usize,
     /// Shell calls recognised whose command could not be read.
     unextracted: usize,
+    /// `command` fields on parsed lines that no recognized shell call owns
+    /// (plain replay only; `--against-record` does not read it).
+    outside_command_fields: usize,
+}
+
+/// Every `command` key in a parsed line, at any depth. A Codex `arguments`
+/// string is read as JSON too, since that is where its shell call keeps the
+/// field. Other strings are data and are not opened. A count, never a value.
+fn command_fields(v: &serde_json::Value) -> usize {
+    match v {
+        serde_json::Value::Object(map) => map
+            .iter()
+            .map(|(k, val)| {
+                let own = usize::from(k == "command");
+                let inner = match val {
+                    serde_json::Value::String(s) if k == "arguments" => {
+                        serde_json::from_str::<serde_json::Value>(s)
+                            .map(|a| command_fields(&a))
+                            .unwrap_or(0)
+                    }
+                    other => command_fields(other),
+                };
+                own + inner
+            })
+            .sum(),
+        serde_json::Value::Array(items) => items.iter().map(command_fields).sum(),
+        _ => 0,
+    }
 }
 
 /// The one reader of a transcript's shell calls. `for_replay` is the plain
@@ -444,6 +485,10 @@ fn scan_file(path: &Path, for_replay: bool) -> Scan {
             }
             continue;
         };
+        // Every `command` field is outside until a recognized call claims it.
+        if for_replay {
+            scan.outside_command_fields += command_fields(&v);
+        }
         if v.get("type").and_then(|t| t.as_str()) == Some("session_meta") {
             file_session = v
                 .pointer("/payload/id")
@@ -474,6 +519,10 @@ fn scan_file(path: &Path, for_replay: bool) -> Scan {
                             Some("Bash" | "PowerShell")
                         ) =>
                     {
+                        if b.pointer("/input/command").is_some() && for_replay {
+                            scan.outside_command_fields =
+                                scan.outside_command_fields.saturating_sub(1);
+                        }
                         match b.pointer("/input/command").and_then(|c| c.as_str()) {
                             Some(cmd) if cmd.trim().is_empty() => {}
                             Some(cmd) => out.push(Call {
@@ -525,6 +574,9 @@ fn scan_file(path: &Path, for_replay: bool) -> Scan {
             }
             other => other.clone(),
         };
+        if parsed.get("command").is_some() && for_replay {
+            scan.outside_command_fields = scan.outside_command_fields.saturating_sub(1);
+        }
         let command = match parsed.get("command") {
             Some(serde_json::Value::String(s)) => s.clone(),
             Some(serde_json::Value::Array(items)) => {
@@ -1153,6 +1205,96 @@ mod tests {
         let t = replay(&starter, &ctx, &[f]);
         assert_eq!((t.commands, t.denied), (2, 0), "{t:?}");
         assert_eq!((t.too_long, t.unextracted, t.malformed_lines), (0, 0, 0));
+    }
+
+    /// The four maintainer-confirmed shapes, a `local_shell_call` this
+    /// version does not read, and recognized calls: each outside `command`
+    /// field is counted once, a recognized call's own field never is, and no
+    /// outside field becomes a shell call or changes a verdict.
+    #[test]
+    fn command_fields_outside_recognized_calls_are_counted_not_classified() {
+        let tmp = TempTree::new("replay-outside");
+        let cases: [(&str, usize); 6] = [
+            (
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__x__run","input":{"command":"SECRETONE"}}]}}"#,
+                1,
+            ),
+            (
+                r#"{"type":"system","hooks":[{"type":"command","command":"SECRETTWO"}]}"#,
+                1,
+            ),
+            (
+                r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":{"command":"SECRETTHREE"}}]}}"#,
+                1,
+            ),
+            (
+                r#"{"type":"response_item","payload":{"type":"function_call","name":"apply_patch","arguments":"{\"command\":\"SECRETFOUR\"}"}}"#,
+                1,
+            ),
+            (
+                r#"{"type":"response_item","payload":{"type":"local_shell_call","action":{"type":"exec","command":["bash","-lc","SECRETFIVE"]}}}"#,
+                1,
+            ),
+            (
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Write","input":{"content":"{\"command\":\"SECRETSIX\"}"}}]}}"#,
+                0,
+            ),
+        ];
+        let starter = Policy::builtin().unwrap();
+        let ctx = EvalContext::at(tmp.path());
+        for (i, (line, want)) in cases.iter().enumerate() {
+            let f = tmp.file(&format!("o{i}.jsonl"), &format!("{line}\n"));
+            let t = replay(&starter, &ctx, &[f]);
+            assert_eq!(
+                (
+                    t.commands,
+                    t.too_long,
+                    t.unextracted,
+                    t.outside_command_fields
+                ),
+                (0, 0, 0, *want),
+                "case {i}: {t:?}"
+            );
+        }
+        // Recognized calls keep their own field out of the count, and mixed
+        // in with outside fields only the outside ones are added.
+        let mixed = tmp.file(
+            "mixed.jsonl",
+            concat!(
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"git status"}},{"type":"tool_use","name":"mcp__x__run","input":{"command":"SECRETONE"}}]}}"#, "\n",
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"PowerShell","input":{"command":5}}]}}"#, "\n",
+                r#"{"type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{\"command\":[\"bash\",\"-lc\",\"ls\"]}"}}"#, "\n",
+                r#"{"type":"response_item","payload":{"type":"function_call","name":"shell","arguments":{"command":"pwd"}}}"#, "\n",
+                r#"{"type":"response_item","payload":{"type":"local_shell_call","action":{"command":["ls"]}}}"#, "\n",
+            ),
+        );
+        let t = replay(&starter, &ctx, &[mixed]);
+        assert_eq!(
+            (t.commands, t.unextracted, t.outside_command_fields),
+            (3, 1, 2),
+            "{t:?}"
+        );
+        let text = render(&t, &[], false);
+        assert!(
+            text.contains("coverage: 4 recognized shell call(s), 3 classified"),
+            "{text}"
+        );
+        assert!(
+            text.contains("2  command field(s) outside recognized shell calls, not classified; these may include non-shell data or unsupported call formats"),
+            "{text}"
+        );
+        assert!(text.contains("cover only the classified"), "{text}");
+        assert!(!text.contains("SECRET"), "{text}");
+        // A transcript with no recognized call still shows the gap.
+        let only = tmp.file("only.jsonl", &format!("{}\n", cases[4].0));
+        let t = replay(&starter, &ctx, &[only]);
+        let text = render(&t, &[], false);
+        assert!(
+            text.contains("coverage: 0 recognized shell call(s)"),
+            "{text}"
+        );
+        assert!(text.contains("1  command field(s) outside"), "{text}");
+        assert!(!text.contains("SECRET"), "{text}");
     }
 
     /// What a replay leaves out is counted and named, without printing it.
