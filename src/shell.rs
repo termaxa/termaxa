@@ -6732,7 +6732,8 @@ mod differential_harness {
         // heredoc data and never as syntax.
         const HAZARD: [&str; 7] = ["'", "\"", "it's", "say \"hi\"", "a)", "(b", "a;b"];
         if rng.chance(45) {
-            s.push_str(rng.pick(&HAZARD));
+            let hazard = *rng.pick(&HAZARD);
+            s.push_str(hazard);
             s.push('\n');
         }
         for _ in 0..=rng.below(2) {

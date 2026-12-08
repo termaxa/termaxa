@@ -1002,3 +1002,119 @@ fn a_failed_backup_proceeds_by_default_and_is_refused_by_policy() {
         out.stderr
     );
 }
+
+/// Every path under `root`, with each file's contents: what a run leaves
+/// behind, compared whole, so a failure names what appeared or went.
+fn tree(root: &Path) -> Vec<String> {
+    fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            if path.is_dir() {
+                out.push(format!("{rel}/"));
+                walk(&path, root, out);
+            } else {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                out.push(format!("{rel} :: {text}"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// A project that denies `git status` with a reason of its own, keeping its
+/// pre-v0.8 state in the repo: the record, and a backup with its manifest.
+fn project_with_legacy_state(root: &Path) -> PathBuf {
+    let proj = root.join("proj");
+    let state = proj.join(".termaxa");
+    std::fs::create_dir_all(state.join("logs")).expect("legacy logs must be creatable");
+    std::fs::create_dir_all(state.join("backups").join("b1"))
+        .expect("legacy backups must be creatable");
+    std::fs::write(
+        state.join("policy.yaml"),
+        "version: 1\ndefault: ask\nrules:\n  - match: \"git status*\"\n    action: deny\n    \
+         reason: \"this project's own rule\"\n",
+    )
+    .expect("policy must be writable");
+    std::fs::write(
+        state.join("logs").join("audit.jsonl"),
+        "{\"command\":\"ls\",\"decision\":\"allow\"}\n",
+    )
+    .expect("legacy record must be writable");
+    std::fs::write(
+        state.join("backups").join("b1").join("file.txt"),
+        "payload\n",
+    )
+    .expect("legacy payload must be writable");
+    std::fs::write(
+        state.join("backups").join("manifest.jsonl"),
+        "{\"id\":\"b1\"}\n",
+    )
+    .expect("legacy manifest must be writable");
+    proj
+}
+
+/// `replay` judges with the project's policy and creates or moves nothing.
+/// Until v0.26.3 it found the project with `resolve`, which creates the
+/// state directories and moves pre-v0.8 in-repo state out of the project
+/// (Dmytro Latysh's review, Dec 7, 2026). The control is
+/// `log` on the same layout: it reads the record, so it moves it, which
+/// proves the layout is one the migration acts on and that a move is seen.
+#[test]
+fn replay_judges_with_the_projects_policy_and_creates_or_moves_nothing() {
+    let root = scratch("replay-inert");
+    let home = root.join("home");
+    let proj = project_with_legacy_state(&root);
+    let transcript = root.join("session.jsonl");
+    std::fs::write(
+        &transcript,
+        "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\
+         \"name\":\"Bash\",\"input\":{\"command\":\"git status\"}}]}}\n",
+    )
+    .expect("transcript must be writable");
+    let before = tree(&root);
+    let out = termaxa(
+        &home,
+        &proj,
+        &["replay", &transcript.display().to_string()],
+        "",
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stdout.contains("this project's own rule"),
+        "replay must judge with the project's policy:\n{}",
+        out.stdout
+    );
+    assert_eq!(
+        tree(&root),
+        before,
+        "replay changed the disk; its stderr:\n{}",
+        out.stderr
+    );
+
+    let control = scratch("replay-inert-control");
+    let proj = project_with_legacy_state(&control);
+    let out = termaxa(&control.join("home"), &proj, &["log"], "");
+    assert!(
+        !proj
+            .join(".termaxa")
+            .join("logs")
+            .join("audit.jsonl")
+            .exists(),
+        "the control did not move the record, so this layout proves nothing:\n{}{}",
+        out.stdout,
+        out.stderr
+    );
+}

@@ -11,8 +11,9 @@
 //! ordinary work? Every ask is a rule to add or a reason it should stay an
 //! ask (the Sep 20, 2026 replay found six of the former and fixed them).
 //!
-//! No previews, no insurance, no audit lines: the verdict only, the way
-//! `check` would decide it, context and readable substitutions included.
+//! No previews, no insurance, no audit lines, nothing created or moved: the
+//! verdict only, the way `check` would decide it, context and readable
+//! substitutions included.
 
 use crate::context;
 use crate::policy::{Action, Policy};
@@ -309,7 +310,10 @@ pub fn render(t: &Tally, roots: &[PathBuf], all: bool) -> String {
 }
 
 /// `termaxa replay [PATHS...]` with the current project's policy, or the
-/// starter when there is none.
+/// starter when there is none. The project is found as `doctor` finds it,
+/// touching nothing: `resolve` creates the state directories and moves
+/// pre-v0.8 in-repo state out of the project, which a replay has no reason to
+/// do (Dmytro Latysh's review before a first replay, Dec 7, 2026).
 pub fn run(paths: Vec<PathBuf>, all: bool, against: bool) -> Result<i32> {
     let roots = if paths.is_empty() {
         default_roots()
@@ -330,7 +334,7 @@ pub fn run(paths: Vec<PathBuf>, all: bool, against: bool) -> Result<i32> {
             },
         );
     }
-    let (policy, cwd) = match crate::paths::resolve() {
+    let (policy, cwd) = match crate::paths::resolve_readonly(&std::env::current_dir()?) {
         Ok(p) => (Policy::load(&p.policy_file())?, std::env::current_dir()?),
         Err(_) => {
             eprintln!(
@@ -407,13 +411,13 @@ fn text_of(v: &serde_json::Value) -> String {
 }
 
 /// Every shell call in one transcript, with its session, id and time where
-/// the harness wrote them. Claude Code: a `tool_use` block named `Bash`
-/// with `input.command`, `sessionId` and `timestamp` on the line, and the
-/// later `tool_result` for its id. Codex: a `function_call` of its shell
-/// tool with `call_id` and `arguments`, the session from `session_meta` or
-/// the rollout file's name, and a shell wrapper unwrapped to its script.
-/// Nothing else counts: a file an agent wrote that mentions a command is
-/// not a call.
+/// the harness wrote them. Claude Code: a `tool_use` block named `Bash` or
+/// `PowerShell` with `input.command`, `sessionId` and `timestamp` on the
+/// line, and the later `tool_result` for its id. Codex: a `function_call`
+/// of its shell tool with `call_id` and `arguments`, the session from
+/// `session_meta` or the rollout file's name, and a shell wrapper unwrapped
+/// to its script. Nothing else counts: a file an agent wrote that mentions
+/// a command is not a call.
 pub fn calls_in_file(path: &Path) -> Vec<Call> {
     scan_file(path, false).calls
 }
