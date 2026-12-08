@@ -1,0 +1,95 @@
+# Friction: what the gate does to ordinary work, on every change.
+#
+#   friction/corpus/ordinary.yaml        the corpus: ordinary commands and the verdict they deserve
+#   friction/bin/friction-replay.py      runs it through the real hook in a fixture repo
+#   friction/baseline/*.json             the last accepted run, per policy, with its report beside it
+#
+# Every push and pull request runs the corpus through the hook built from that commit,
+# against the starter policy and against this repository's own policy, and diffs the
+# verdicts against the committed baseline. A line of ordinary work that got worse
+# (allow -> ask, allow -> deny, ask -> deny), a floor line that moved (deny -> ask or
+# allow), or a line that moved off its recorded decision fails the job: the change
+# either fixes it or refreshes the baseline on purpose:
+#
+#   python3 friction/bin/friction-replay.py --termaxa target/release/termaxa --termaxa-src . \
+#       --write-baseline friction/baseline/starter-enforce.json
+#   python3 friction/bin/friction-replay.py --termaxa target/release/termaxa --termaxa-src . \
+#       --policy .termaxa/policy.yaml --write-baseline friction/baseline/own-enforce.json
+#
+# and commits the new baselines with the change that explains them. The report lands in
+# the job summary and as an artifact; the nightly run catches drift that has no commit
+# behind it (a toolchain, a dependency).
+
+name: friction
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  corpus:
+    name: ordinary work through the hook
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the gate from this commit
+        run: cargo build --release --locked
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: PyYAML for the harness
+        run: python3 -m pip install pyyaml
+      - name: The starter policy, enforce mode
+        run: |
+          python3 friction/bin/friction-replay.py \
+            --termaxa target/release/termaxa --termaxa-src . \
+            --out friction-out/starter \
+            --baseline friction/baseline/starter-enforce.json
+      - name: This repository's own policy
+        if: always()
+        run: |
+          python3 friction/bin/friction-replay.py \
+            --termaxa target/release/termaxa --termaxa-src . \
+            --policy .termaxa/policy.yaml \
+            --out friction-out/own \
+            --baseline friction/baseline/own-enforce.json
+      - name: One session, the way an agent runs (the circuit breaker's worst case; informational)
+        if: always()
+        continue-on-error: true
+        run: |
+          python3 friction/bin/friction-replay.py \
+            --termaxa target/release/termaxa --termaxa-src . \
+            --one-session --out friction-out/one-session
+      - name: Summary
+        if: always()
+        run: |
+          for arm in starter own one-session; do
+            f=friction-out/$arm/REPORT.md
+            [ -f "$f" ] || continue
+            echo "## $arm" >> "$GITHUB_STEP_SUMMARY"
+            # The one-line finding, the totals, and what changed since the baseline.
+            awk '/^## In one line/{p=1} /^## Totals/{p=1} /^## Friction/{p=0} /^## Blocked/{p=0} p' "$f" >> "$GITHUB_STEP_SUMMARY"
+            awk '/^## Since the baseline/{p=1} /^## Every line/{p=0} p' "$f" >> "$GITHUB_STEP_SUMMARY"
+            echo >> "$GITHUB_STEP_SUMMARY"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: friction-reports
+          path: |
+            friction-out/*/REPORT.md
+            friction-out/*/results.json
+          retention-days: 30
