@@ -12,16 +12,23 @@
      2026).
    - Cargo.toml version bump (Cargo.lock updates on next build)
    - README's line counts recounted from the tree (Contributing section):
-     production = every `src/*.rs` line before its `#[cfg(test)]` module;
-     tests = those modules plus `tests/`. crates.io renders the README of
-     the published crate permanently, so a stale number ships forever.
-     (v0.18.0 shipped with counts from Aug 18.) Count with exactly this,
-     in PowerShell — the marker must match the whole line, because an
-     indented `#[cfg(test)]` on a test-only helper (audit.rs, preview.rs,
-     resolve.rs, testutil.rs) is not the test module and moves ~480 lines
-     if it is taken for one (v0.18.5):
+     production = every `src/*.rs` line before its test module; tests =
+     those modules plus `tests/`. A file's test module starts at the
+     `#[cfg(test)]` line directly above a `mod` line. crates.io renders
+     the README of the published crate permanently, so a stale number
+     ships forever. (v0.18.0 shipped with counts from Aug 18.) Count with
+     exactly this, in PowerShell. The marker must match the whole line,
+     because an indented `#[cfg(test)]` on a test-only helper (audit.rs,
+     preview.rs, resolve.rs, testutil.rs) is not the test module and
+     moves ~480 lines if it is taken for one (v0.18.5). It must also open
+     the module: a whole-line `#[cfg(test)]` on a test-only item above it
+     (a function, a `thread_local!`, a `pub mod testing`) is not the test
+     module either, and such items count with production, as the code
+     around them does. Taking the first whole-line marker counted 699
+     production lines of five files as tests at 1b8c923, 539 of them in
+     paths.rs, after #207 and #238 had moved code to fit it (Dec 10, 2026):
        $prod=0; $tests=0
-       Get-ChildItem src\*.rs | ForEach-Object { $l=[IO.File]::ReadAllLines($_.FullName); $i=[array]::IndexOf($l,'#[cfg(test)]'); if ($i -lt 0) { $prod+=$l.Count } else { $prod+=$i; $tests+=$l.Count-$i } }
+       Get-ChildItem src\*.rs | ForEach-Object { $l=[IO.File]::ReadAllLines($_.FullName); $i=-1; for ($k=0; $k -lt $l.Count-1; $k++) { if ($l[$k] -eq '#[cfg(test)]' -and $l[$k+1] -match '^mod ') { $i=$k; break } }; if ($i -lt 0) { $prod+=$l.Count } else { $prod+=$i; $tests+=$l.Count-$i } }
        Get-ChildItem tests -Recurse -Filter *.rs | ForEach-Object { $tests+=[IO.File]::ReadAllLines($_.FullName).Count }
        "production $prod  tests $tests"
    - The Claude Code plugin (`claude-code-plugin/`) keeps a version of its
