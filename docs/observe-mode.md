@@ -161,7 +161,7 @@ that flag a project with no policy is watched:
   observe mode, whatever `TERMAXA_MODE` says. Nobody chose that policy, so
   nothing on the machine turns it into one that asks and refuses.
 - The floor above is what is refused, all three parts of it, with the
-  starter's 59 rules as the first. A refusal ends by saying that the
+  starter's 92 rules as the first. A refusal ends by saying that the
   project is watched by the built-in starter and that `termaxa init` writes
   a policy. The gate's own files are on that floor, so a session cannot
   write the policy, or the hook registration, that would end the watching.

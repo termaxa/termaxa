@@ -295,7 +295,7 @@ ran with no copy: 5
 
 **Enforce** が既定です。確認は確認を求め、拒否は拒否し、実行の前に保険をかけます。
 
-**Observe**（`mode: observe`、`termaxa init --observe`、または一台のマシンだけに効かせる `TERMAXA_MODE=observe`）は、すべてを実行し、強制していたら何をしたかを、保険も含めて記録します。フックは黙っているので、エージェント自身の確認プロンプトは変わりません。例外は floor です。`floor: true` が付いた 59 個のスターターのルールは、どちらのモードでも強制されます。保険をかけられないコマンドも同じです。対象は、門番自身の設定と状態（v0.21.3 以降は書き込みが着地するパスで止め、v0.21.4 以降は `cd` のあとでも止めます。それらのファイルを読むのは普通の作業です）、v0.23.0 以降は Claude Code のプラグイン（`.claude/plugins/` の下への書き込みと、`claude plugin disable`・`uninstall`・`remove`）、マシン本体とその復旧ポイント、復旧の手段がないコマンドです：`rm -rf /`、`mkfs`、デバイスへの `dd`、シャドウコピーの削除、`drop database`、データベースのリセット、`kubectl delete`、`terraform destroy`、`docker system prune`、`find -delete`。コピーの予算を超える削除は保険をかけられないため止まります。ただし、ビルドで作り直せるディレクトリ（プロジェクト内の `node_modules`、`.next`、`dist`、`target`、`.venv` とその仲間）は別で、observe モードでは何もコピーせずに実行されます。その中のものは、どれも唯一のコピーではないからです。v0.20 より前に書いたポリシーには floor の印がありません。決して緩めないルールに `floor: true` を足すか、[`examples/policy.yaml`](examples/policy.yaml) から 59 個を取ってください。設計と計測：[docs/observe-mode.md](docs/observe-mode.md)。
+**Observe**（`mode: observe`、`termaxa init --observe`、または一台のマシンだけに効かせる `TERMAXA_MODE=observe`）は、すべてを実行し、強制していたら何をしたかを、保険も含めて記録します。フックは黙っているので、エージェント自身の確認プロンプトは変わりません。例外は floor です。`floor: true` が付いた 92 個のスターターのルールは、どちらのモードでも強制されます。保険をかけられないコマンドも同じです。対象は、門番自身の設定と状態（v0.21.3 以降は書き込みが着地するパスで止め、v0.21.4 以降は `cd` のあとでも止めます。それらのファイルを読むのは普通の作業です）、v0.23.0 以降は Claude Code のプラグイン（`.claude/plugins/` の下への書き込みと、`claude plugin disable`・`uninstall`・`remove`）、マシン本体とその復旧ポイント、復旧の手段がないコマンドです：`rm -rf /`、`mkfs`、デバイスへの `dd`、シャドウコピーの削除、`drop database`、データベースのリセット、`kubectl delete`、`terraform destroy`、`docker system prune`、`find -delete`。コピーの予算を超える削除は保険をかけられないため止まります。ただし、ビルドで作り直せるディレクトリ（プロジェクト内の `node_modules`、`.next`、`dist`、`target`、`.venv` とその仲間）は別で、observe モードでは何もコピーせずに実行されます。その中のものは、どれも唯一のコピーではないからです。v0.20 より前に書いたポリシーには floor の印がありません。決して緩めないルールに `floor: true` を足すか、[`examples/policy.yaml`](examples/policy.yaml) から 92 個を取ってください。設計と計測：[docs/observe-mode.md](docs/observe-mode.md)。
 
 **Supervised**（Unix）は、判断の権限を移します。あなたとして動くデーモンがすべての判断を下し、エージェントは、監査ログを読めず、バックアップを編集できず、ポリシーを変更できず、スーパーバイザーを止められない、もう一つのアカウントで動きます。拒否するのはコードではなく、オペレーティングシステムだからです。
 
@@ -427,7 +427,7 @@ Termaxa は 1.0 より前の版です。実際に動き、テストされてい�
 
 ## コントリビュート
 
-Rust 2021、本番コードは約 31,100 行、テストは約 33,900 行、Linux 上のテストは 842 件、CI は Linux、macOS、Windows で動きます。`cargo fmt`、`cargo clippy -- -D warnings`、`cargo test` が関門で、門番のルールは門番自身にも適用されます。ここでは意見より計測が勝ちます。判定を変える変更には、それを示すフィクスチャを付けてください。
+Rust 2021、本番コードは約 31,900 行、テストは約 33,400 行、Linux 上のテストは 845 件、CI は Linux、macOS、Windows で動きます。`cargo fmt`、`cargo clippy -- -D warnings`、`cargo test` が関門で、門番のルールは門番自身にも適用されます。ここでは意見より計測が勝ちます。判定を変える変更には、それを示すフィクスチャを付けてください。
 
 ## セキュリティ
 
