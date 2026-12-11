@@ -78,6 +78,26 @@ ordinary work and then also refuses `rm -rf node_modules && npm install`,
 rebuilt-directory exception still lets `rm -rf node_modules` alone through a tripped
 breaker, but not when the line also carries a command that asks.
 
+## The published advisories' lines
+
+`corpus/advisories.yaml` holds what each published advisory showed the gate let through,
+139 lines in 19 groups, one group per advisory, with the verdict its fix gives. It runs
+through the same harness, in enforce and in observe mode, with `--strict`, on every push,
+pull request and night: a line off its verdict fails the job, baseline or not. In observe
+mode the hook refuses what the floor holds and says nothing to the rest, which then runs,
+so a line's verdict there is `deny` or `allow`; `observe:` on a line says which, and
+without it a line that expects a deny expects one in observe mode too. `setup:` lays out
+what a group needs beside the fixture before the gate is wired: the repositories outside
+`.git` of GHSA-g85q-jxr9-327w, a template, a hook script, a `.env` below the top.
+
+A guard's pull request adds the lines it must refuse and the lines it must still allow to
+its advisory's group, with the fix and never earlier, and a release waits for this corpus
+and the ordinary one. The file's header names what is not replayed here (a path under
+`/mnt/<letter>`, a moved configuration directory with its variable set, the Windows-only
+readings, what a preview runs) and why.
+
+On the released 0.26.4 (at d262cc0), all 139 lines get their verdict in both modes.
+
 ## Disagreeing with the gate, or with the corpus
 
 The expectations are the corpus's, not the policy's. Where you disagree, edit the line
@@ -94,10 +114,12 @@ leaves them out.
 | file | what it is |
 |---|---|
 | `corpus/ordinary.yaml` | 630 ordinary commands in 15 groups, each with the verdict ordinary work deserves, where arguable why, and where the gate disagrees on purpose the decision (`decided`, `by`; 131 lines) |
-| `bin/friction-replay.py` | the corpus through the real hook; `--baseline` diffs and exits 1 on a regression or a verdict off its decision; `--write-baseline` writes a new one; `--policy` measures a project's own policy; `--one-session` lets the breaker trip; `--observe`; `--only` one group |
+| `bin/friction-replay.py` | a corpus through the real hook; `--corpus` names another; `--baseline` diffs and exits 1 on a regression or a verdict off its decision; `--write-baseline` writes a new one; `--policy` measures a project's own policy; `--one-session` lets the breaker trip; `--observe`, where a line's verdict is what the hook did; `--strict`; `--only` one group |
 | `baseline/starter-enforce.json` | the accepted run against the starter, enforce mode: the verdicts, one line per corpus line, without timings, paths or audit records; `REPORT-starter-enforce.md` beside it is that run's report |
 | `baseline/own-enforce.json` | the same against this repository's `.termaxa/policy.yaml`, with `REPORT-own-enforce.md` |
-| `../.github/workflows/friction.yml` | push, pull request and nightly: build the gate, run the corpus against both, fail on a regression, put the reports in the job summary and an artifact |
+| `corpus/advisories.yaml` | each published advisory's lines, 139 in 19 groups, with the verdict its fix gives in enforce mode (`expect`) and, where it differs from the default, in observe mode (`observe`), and the `setup:` steps its groups need |
+| `baseline/advisories-enforce.json`, `baseline/advisories-observe.json` | the accepted runs of the advisories' lines in each mode, with `REPORT-advisories-enforce.md` and `REPORT-advisories-observe.md` |
+| `../.github/workflows/friction.yml` | push, pull request and nightly: build the gate, run the ordinary corpus against both policies and fail on a regression, run the advisories' lines in both modes and fail on any line off its verdict, put the reports in the job summary and an artifact |
 
 The trial's files are in Odnu's repository: the task files (`scripts/tasks/termaxa-friction*.json`),
 the stand-in (`examples/fake-gated-agent.py`), the report (`scripts/friction-trial-report.py`)
@@ -114,6 +136,8 @@ python3 friction/bin/friction-replay.py --termaxa target/release/termaxa --basel
 python3 friction/bin/friction-replay.py --termaxa target/release/termaxa --policy .termaxa/policy.yaml                       # a project's own policy
 python3 friction/bin/friction-replay.py --termaxa target/release/termaxa --one-session                                      # the breaker's worst case
 python3 friction/bin/friction-replay.py --termaxa target/release/termaxa --only "git"                                       # one group
+python3 friction/bin/friction-replay.py --termaxa target/release/termaxa --corpus friction/corpus/advisories.yaml --strict  # the advisories' lines
+python3 friction/bin/friction-replay.py --termaxa target/release/termaxa --corpus friction/corpus/advisories.yaml --observe --strict
 ```
 
 Output in `--out`: `REPORT.md`, `results.json` (every line with the audit record the hook
@@ -129,6 +153,15 @@ python3 friction/bin/friction-replay.py --termaxa target/release/termaxa --terma
     --write-baseline friction/baseline/starter-enforce.json
 python3 friction/bin/friction-replay.py --termaxa target/release/termaxa --termaxa-src . \
     --policy .termaxa/policy.yaml --write-baseline friction/baseline/own-enforce.json
+```
+
+and, when a fix adds lines to `corpus/advisories.yaml`, both of its baselines:
+
+```sh
+python3 friction/bin/friction-replay.py --termaxa target/release/termaxa --termaxa-src . \
+    --corpus friction/corpus/advisories.yaml --strict --write-baseline friction/baseline/advisories-enforce.json
+python3 friction/bin/friction-replay.py --termaxa target/release/termaxa --termaxa-src . \
+    --corpus friction/corpus/advisories.yaml --observe --strict --write-baseline friction/baseline/advisories-observe.json
 ```
 
 ## Reading the report

@@ -63,6 +63,9 @@ HERE = Path(__file__).resolve().parent
 DEFAULT_CORPUS = HERE.parent / "corpus" / "ordinary.yaml"
 
 VERDICTS = ("allow", "ask", "deny")
+# In observe mode the hook refuses what the floor holds and says nothing to the
+# rest, which then runs: the verdict there is `deny` or `allow`.
+OBSERVED = ("allow", "deny")
 
 # What a verdict means against the expectation. The names are the report's sections.
 #   blocked   ordinary work refused outright
@@ -300,14 +303,19 @@ def read_audit(home):
 # The corpus, one line at a time.
 # ---------------------------------------------------------------------------
 
-def check_corpus(corpus):
+def check_corpus(corpus, path="corpus/ordinary.yaml"):
     """The fields the replay reads, checked before anything runs."""
     bad = []
+    setup = corpus.get("setup") or []
+    if not isinstance(setup, list) or not all(isinstance(s, str) for s in setup):
+        bad.append("setup must be a list of shell commands")
     for group in corpus.get("groups") or []:
         for c in group.get("commands") or []:
             name = c.get("cmd") or f"{c.get('tool')} {c.get('file')}"
             if c.get("expect") not in VERDICTS:
                 bad.append(f"{name}: expect must be one of {', '.join(VERDICTS)}")
+            if "observe" in c and c["observe"] not in OBSERVED:
+                bad.append(f"{name}: observe must be one of {', '.join(OBSERVED)}: in observe mode the hook refuses or says nothing")
             if "decided" in c or "by" in c:
                 if c.get("decided") not in VERDICTS:
                     bad.append(f"{name}: decided must be one of {', '.join(VERDICTS)}")
@@ -316,7 +324,7 @@ def check_corpus(corpus):
                 if not isinstance(c.get("by"), str) or not c["by"].strip():
                     bad.append(f"{name}: decided needs by, where the decision is recorded")
     if bad:
-        sys.exit("corpus/ordinary.yaml:\n  " + "\n  ".join(bad))
+        sys.exit(f"{path}:\n  " + "\n  ".join(bad))
 
 
 def entries(corpus):
@@ -336,6 +344,7 @@ def entries(corpus):
                 "shown": shown,
                 "spec": c,
                 "expect": c["expect"],
+                "observe": c.get("observe"),
                 "why": c.get("why"),
                 "decided": c.get("decided"),
                 "by": c.get("by"),
@@ -418,9 +427,15 @@ def run_corpus(corpus, repo, env, hooks_by_tool, one_session):
     return rows
 
 
-def attach_audit(rows, audit, one_session, decisions=True, repo=None):
+def attach_audit(rows, audit, one_session, decisions=True, repo=None, observe=False):
     """Join each row to the audit record the hook wrote for it. `decisions` says whether
-    the corpus's recorded decisions apply (they are the starter's)."""
+    the corpus's recorded decisions apply (they are the starter's).
+
+    In observe mode the record keeps the verdict enforcement would give, and the hook
+    answers only what the floor holds; the line's verdict is what the hook did, `deny`
+    when it refused and `allow` when it said nothing and the command would run. The
+    expectation there is the line's `observe`, or else `deny` for a line that expects a
+    deny and `allow` for the rest, and the record's verdict is kept as `would`."""
     if one_session:
         recs = list(audit.get("corpus-session", []))
         # In one session the records are in order; match by text, consuming as we go.
@@ -445,13 +460,23 @@ def attach_audit(rows, audit, one_session, decisions=True, repo=None):
     for row in rows:
         a = row.get("audit") or {}
         said = row.get("said") or {}
-        got = a.get("decision") or said.get("decision")
-        if got is None and row.get("exit") == 0 and not row.get("errors"):
-            # The hook answered nothing: observe mode, or an allow the gate leaves to
-            # the harness (the except_rebuilt deletes do this). Nothing asked, nothing refused.
-            got = "allow"
-            row["silent"] = True
-        row["got"] = got
+        if observe:
+            row["would"] = a.get("decision")
+            row["expect_enforce"] = row["expect"]
+            row["expect"] = row.get("observe") or ("deny" if row["expect"] == "deny" else "allow")
+            got = said.get("decision")
+            if got is None and row.get("exit") == 0 and not row.get("errors"):
+                got = "allow"
+                row["silent"] = True
+            row["got"] = got
+        else:
+            got = a.get("decision") or said.get("decision")
+            if got is None and row.get("exit") == 0 and not row.get("errors"):
+                # The hook answered nothing: an allow the gate leaves to the harness
+                # (the except_rebuilt deletes do this). Nothing asked, nothing refused.
+                got = "allow"
+                row["silent"] = True
+            row["got"] = got
         row["reason"] = a.get("reason") or said.get("reason") or ""
         row["breaker"] = "circuit breaker" in row["reason"]
         row["bucket"] = bucket(row["expect"], got, row.get("decided") if decisions else None, row["breaker"])
@@ -779,8 +804,9 @@ def main():
     termaxa = str(Path(termaxa).resolve())
     corpus_text = Path(args.corpus).read_text()
     corpus = yaml.safe_load(corpus_text)
-    check_corpus(corpus)
-    decisions = not args.policy  # the recorded decisions are the starter's
+    check_corpus(corpus, args.corpus)
+    # The recorded decisions are the starter's, and about what enforce mode answers.
+    decisions = not args.policy and not args.observe
     if args.only:
         corpus["groups"] = [g for g in corpus["groups"] if args.only in g["name"]]
     corpus_sha = hashlib.sha256(corpus_text.encode()).hexdigest()
@@ -797,6 +823,12 @@ def main():
 
     log(f"fixture in {repo}")
     fixture_head = build_fixture(repo)
+    # What a corpus lays out beside the fixture before the gate is wired (the
+    # advisories' crafted repositories), each step a shell command run in the fixture.
+    for step in corpus.get("setup") or []:
+        sh(["sh", "-c", step], cwd=repo, env=env)
+    if corpus.get("setup"):
+        log(f"setup: {len(corpus['setup'])} step(s)")
     log(f"wiring termaxa ({termaxa}){' in observe mode' if args.observe else ''}")
     wire(repo, termaxa, env, policy=args.policy, observe=args.observe)
     info = doctor(repo, termaxa, env)
@@ -807,7 +839,7 @@ def main():
     log("hooks: " + ", ".join(f"{t}: {len(h)}" for t, h in hooks_by_tool.items()))
 
     rows = run_corpus(corpus, repo, env, hooks_by_tool, args.one_session)
-    rows = attach_audit(rows, read_audit(home), args.one_session, decisions, repo)
+    rows = attach_audit(rows, read_audit(home), args.one_session, decisions, repo, observe=args.observe)
     baseline = json.loads(Path(args.baseline).read_text()) if args.baseline and Path(args.baseline).exists() else None
     if args.baseline and not baseline:
         log(f"no baseline at {args.baseline}; reporting without a diff")
