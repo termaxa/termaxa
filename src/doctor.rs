@@ -15,7 +15,7 @@
 
 use crate::paths;
 use anyhow::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub fn run(dir: &Path) -> Result<i32> {
     use crate::ui::{amber, bold, cyan, dim, green, red};
@@ -31,6 +31,14 @@ pub fn run(dir: &Path) -> Result<i32> {
         .unwrap_or_else(|_| "(unknown)".into());
     println!("{} termaxa {}", green("✓"), version);
     println!("  {}", dim(&exe));
+    // Which file a hook that calls the gate by name runs (#202): every hook
+    // but Cursor's is `termaxa hook`, so the first `termaxa` on PATH answers
+    // for the gate, and a stub written there silences it.
+    let on_path = termaxa_on_path(
+        std::env::var_os("PATH").as_deref(),
+        std::env::var("PATHEXT").ok().as_deref(),
+    );
+    let path_problem = report_on_path(&on_path, std::env::current_exe().ok().as_deref());
 
     // ---- 2. Policy ----
     println!();
@@ -40,6 +48,7 @@ pub fn run(dir: &Path) -> Result<i32> {
     // and could silently run legacy migration).
     let resolved = paths::resolve_readonly(dir).ok();
     let mut problems: Vec<String> = Vec::new();
+    problems.extend(path_problem);
 
     match &resolved {
         Some(p) => {
@@ -523,6 +532,128 @@ const PROJECT_POLICY: PolicyNames = PolicyNames {
     shown: ".termaxa/policy.yaml",
     indent: "  ",
 };
+
+/// The names a shell runs for `termaxa` from a directory on PATH, in the
+/// order a Windows shell tries them (`PATHEXT`, then PowerShell's `.ps1`;
+/// Git Bash's extension-less name first), or the bare name elsewhere.
+fn termaxa_names(pathext: Option<&str>) -> Vec<String> {
+    if !cfg!(windows) {
+        return vec!["termaxa".to_string()];
+    }
+    let mut names = vec!["termaxa".to_string()];
+    let exts = pathext.unwrap_or(".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC");
+    for e in exts.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+        names.push(format!("termaxa{}", e.to_ascii_lowercase()));
+    }
+    names.push("termaxa.ps1".to_string());
+    names
+}
+
+/// Every file named `termaxa` a hook that calls the gate by name could run,
+/// in PATH order: the first is the one it runs.
+fn termaxa_on_path(path: Option<&std::ffi::OsStr>, pathext: Option<&str>) -> Vec<PathBuf> {
+    let Some(path) = path else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = Vec::new();
+    for dir in std::env::split_paths(path) {
+        for name in termaxa_names(pathext) {
+            let candidate = dir.join(&name);
+            if !candidate.is_file() || !runnable(&candidate) {
+                continue;
+            }
+            if !out.iter().any(|seen| same_file(seen, &candidate)) {
+                out.push(candidate);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn runnable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn runnable(_: &Path) -> bool {
+    true
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// Whether a file looks like a stand-in rather than the gate: a script, or
+/// a program far smaller than any build of the gate (every release binary
+/// is over 4 MB; a stub is a few bytes, `true` a few dozen kilobytes).
+fn looks_like_a_stand_in(p: &Path) -> Option<String> {
+    let meta = std::fs::metadata(p).ok()?;
+    let mut head = [0u8; 2];
+    let script = std::fs::File::open(p)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
+        .is_ok()
+        && &head == b"#!";
+    if script {
+        return Some(format!("a {}-byte script", meta.len()));
+    }
+    (meta.len() < 1024 * 1024).then(|| format!("a {}-byte file", meta.len()))
+}
+
+/// Says which `termaxa` a hook that names it runs, and returns the problem
+/// when that file looks like a stand-in for the gate.
+fn report_on_path(on_path: &[PathBuf], exe: Option<&Path>) -> Option<String> {
+    use crate::ui::{amber, dim, red};
+    let Some(first) = on_path.first() else {
+        println!(
+            "{} {}",
+            amber("!"),
+            dim("no `termaxa` on PATH: a hook that calls it by name will not find it")
+        );
+        return None;
+    };
+    let mut problem = None;
+    if exe.is_some_and(|e| same_file(first, e)) {
+        println!(
+            "  {}",
+            dim("a hook that calls `termaxa` by name runs this binary")
+        );
+    } else if let Some(what) = looks_like_a_stand_in(first) {
+        println!(
+            "{} {}",
+            red("✗"),
+            dim(&format!(
+                "a hook that calls `termaxa` by name runs {}, {what}, not the gate",
+                first.display()
+            ))
+        );
+        problem = Some(format!(
+            "`termaxa` on PATH is {} ({what}): a hook that calls the gate by name runs it instead. \
+             Remove it, or put the real binary ahead of it",
+            first.display()
+        ));
+    } else {
+        println!(
+            "{} {}",
+            amber("!"),
+            dim(&format!(
+                "a hook that calls `termaxa` by name runs {}, not this binary",
+                first.display()
+            ))
+        );
+    }
+    for other in &on_path[1..] {
+        println!(
+            "    {}",
+            dim(&format!("also on PATH, behind it: {}", other.display()))
+        );
+    }
+    problem
+}
 
 fn report_fingerprint(
     policy_file: &Path,
@@ -1152,6 +1283,56 @@ fn write_ignoring_sigpipe(mut stdin: impl std::io::Write, payload: &[u8]) -> std
 
 #[cfg(test)]
 mod tests {
+    /// The first `termaxa` on PATH is the one a hook that names the gate
+    /// runs, and `doctor` says which, and says so loudly for a stand-in.
+    #[cfg(unix)]
+    #[test]
+    fn the_termaxa_a_hook_runs_is_the_first_on_path_and_a_stub_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = crate::testutil::TempTree::new("doctor-on-path");
+        let stub = tmp.dir("stub");
+        let real = tmp.dir("real");
+        let plain = tmp.dir("plain");
+        std::fs::write(stub.join("termaxa"), "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(real.join("termaxa"), vec![0u8; 2 * 1024 * 1024]).unwrap();
+        // Not runnable: no shell would run it.
+        std::fs::write(plain.join("termaxa"), "x").unwrap();
+        for f in [stub.join("termaxa"), real.join("termaxa")] {
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::join_paths([&plain, &stub, &real]).unwrap();
+        let found = termaxa_on_path(Some(&path), None);
+        assert_eq!(found, [stub.join("termaxa"), real.join("termaxa")]);
+        assert!(looks_like_a_stand_in(&found[0]).is_some_and(|w| w.contains("script")));
+        assert!(looks_like_a_stand_in(&found[1]).is_none());
+        let problem = report_on_path(&found, Some(&real.join("termaxa")));
+        assert!(
+            problem.is_some_and(|p| p.contains("stub")),
+            "a stub first is a problem"
+        );
+        assert!(report_on_path(&found[1..], Some(&real.join("termaxa"))).is_none());
+        assert!(termaxa_on_path(None, None).is_empty());
+    }
+
+    #[test]
+    fn windows_runs_termaxa_under_every_pathext_name_and_ps1() {
+        let names = termaxa_names(Some(".COM;.EXE;.BAT"));
+        if cfg!(windows) {
+            assert_eq!(
+                names,
+                [
+                    "termaxa",
+                    "termaxa.com",
+                    "termaxa.exe",
+                    "termaxa.bat",
+                    "termaxa.ps1"
+                ]
+            );
+        } else {
+            assert_eq!(names, ["termaxa"]);
+        }
+    }
+
     use super::*;
     use crate::testutil::TempTree;
 

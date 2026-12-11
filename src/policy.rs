@@ -4528,18 +4528,16 @@ mod combined_gate_tests {
             d.reason
         );
 
-        // SCOPE, pinned so it is not mistaken for coverage: targets come from
-        // redirects and from the delete extractor. Nothing else has an
-        // extractor yet, so `truncate -s 0 $CONFIG` - which destroys a file
-        // named by an unresolvable variable - produces NO targets and reaches
-        // its ordinary verdict. cp/mv/tee/dd destinations are roadmap 2.1;
-        // truncate is covered by nothing. The machinery is only as wide as
-        // the extractors feeding it.
-        assert!(
-            resolved_targets("truncate -s 0 $CONFIG", &here()).is_empty(),
-            "if this starts finding targets, an extractor was added and this \
-             test should be narrowed rather than deleted"
-        );
+        // SCOPE: the machinery is only as wide as the extractors feeding it.
+        // `truncate` has one since v0.26.4 (#202), so `truncate -s 0
+        // $CONFIG`, which cuts a file named by an unresolvable variable,
+        // reports that target, and with nothing explicit above it the deny
+        // reading governs, as it does for the redirect above. Through
+        // v0.26.3 it produced no target and reached its ordinary verdict.
+        let found = resolved_targets("truncate -s 0 $CONFIG", &here());
+        assert!(found.iter().any(|t| t.is_unresolved()), "{found:?}");
+        let d = p.evaluate_command("truncate -s 0 $CONFIG", &here());
+        assert_eq!(d.action, Action::Deny, "{}", d.reason);
     }
 
     /// THE MATCHER INVARIANT: at least one matcher, neither individually

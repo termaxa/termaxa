@@ -402,8 +402,16 @@ pub fn command_targets(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> 
         let grammar: Vec<(String, TargetRole)> = match head.as_str() {
             "cp" | "copy" => copy_move_targets(&head, args, TargetRole::Source),
             "mv" | "move" => copy_move_targets(&head, args, TargetRole::Removed),
+            // `ln` and `install` put a file where `cp` would: the last
+            // operand, or a file named after each source inside it, or `-t
+            // DIR`. Read since v0.26.4 (#202): `ln -s /bin/true
+            // ~/.local/bin/termaxa` and `install -m 755 x ~/.ssh/k` asked by
+            // the default and ran in observe mode, where the path rules on
+            // the floor would have held them (measured Dec 8, 2026).
+            "ln" | "install" | "ginstall" => link_install_targets(&head, args),
             "tee" => tee_targets(args),
             "dd" => dd_targets(args),
+            "truncate" => truncate_targets(args),
             _ => Vec::new(),
         };
         // `tee -a` adds to its files, as `>>` does.
@@ -872,6 +880,12 @@ fn copy_move_of(head: &str, tokens: &[String]) -> Option<CopyMove> {
             (TargetRole::Removed, g[2..].to_vec())
         }
         "rsync" => return rsync_of(rest),
+        "ln" | "install" | "ginstall" => {
+            if install_makes_directories(head, rest) {
+                return None;
+            }
+            (TargetRole::Source, without_install_values(head, rest))
+        }
         _ => return None,
     };
     let grammar_head = match source_role {
@@ -2689,6 +2703,8 @@ pub fn option_write_targets(head: &str, args: &[String]) -> Vec<String> {
                 i += 1;
             }
         }
+        "curl" => out.extend(curl_writes(args)),
+        "wget" => out.extend(wget_writes(args)),
         "psql" => {
             let mut i = 0;
             while i < args.len() {
@@ -2708,7 +2724,204 @@ pub fn option_write_targets(head: &str, args: &[String]) -> Vec<String> {
         }
         _ => {}
     }
-    out.retain(|p| !p.is_empty() && !p.starts_with("/dev/"));
+    out.retain(|p| !p.is_empty() && p != "-" && !p.starts_with("/dev/"));
+    out
+}
+
+/// `install`'s and `ln`'s words with the values of `install`'s valued
+/// options taken out (`-m 755`, `-o root`, `-g wheel`), so a mode is not
+/// read as a source; `-t`, `-S` and the switches are `cp`'s grammar.
+fn without_install_values(head: &str, args: &[String]) -> Vec<String> {
+    if head == "ln" {
+        return args.to_vec();
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(a, "-m" | "--mode" | "-o" | "--owner" | "-g" | "--group") {
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--mode=") || a.starts_with("--owner=") || a.starts_with("--group=") {
+            i += 1;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// `install -d DIR...` makes directories and copies nothing.
+fn install_makes_directories(head: &str, args: &[String]) -> bool {
+    head != "ln"
+        && args.iter().take_while(|a| *a != "--").any(|a| {
+            a == "--directory" || (a.starts_with('-') && !a.starts_with("--") && a.contains('d'))
+        })
+}
+
+/// `ln` and `install` in `cp`'s grammar; `install -d` makes every operand a
+/// directory it creates.
+fn link_install_targets(head: &str, args: &[String]) -> Vec<(String, TargetRole)> {
+    if install_makes_directories(head, args) {
+        return args
+            .iter()
+            .filter(|a| !a.starts_with('-'))
+            .map(|a| (a.clone(), TargetRole::Destination))
+            .collect();
+    }
+    copy_move_targets(
+        if head == "ln" { "ln" } else { "cp" },
+        &without_install_values(head, args),
+        TargetRole::Source,
+    )
+}
+
+/// `truncate` grammar: every operand is a file it cuts to a size. `-s` and
+/// `-r` take values.
+fn truncate_targets(args: &[String]) -> Vec<(String, TargetRole)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(a, "-s" | "--size" | "-r" | "--reference") {
+            i += 2;
+            continue;
+        }
+        if !a.starts_with('-') {
+            out.push((args[i].clone(), TargetRole::Destination));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The last path component of a URL, which is where `curl -O` and a plain
+/// `wget` save it.
+fn url_file_name(url: &str) -> Option<String> {
+    let after = url.split_once("://")?.1;
+    let path = after.split(['?', '#']).next()?;
+    let (_, rest) = path.split_once('/')?;
+    let name = rest.rsplit('/').next()?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+fn joined_under(dir: Option<&String>, name: &str) -> String {
+    match dir {
+        Some(d) if !name.starts_with('/') && !name.starts_with('~') => {
+            format!("{}/{}", d.trim_end_matches('/'), name)
+        }
+        _ => name.to_string(),
+    }
+}
+
+/// The files `curl` writes: `-o`/`--output`, the URL's own name with `-O`,
+/// both under `--output-dir`, and the headers, cookies and traces it is told
+/// to keep.
+fn curl_writes(args: &[String]) -> Vec<String> {
+    const KEEPS: [&str; 10] = [
+        "-D",
+        "--dump-header",
+        "-c",
+        "--cookie-jar",
+        "--trace",
+        "--trace-ascii",
+        "--stderr",
+        "--etag-save",
+        "--libcurl",
+        "--hsts",
+    ];
+    let mut outputs: Vec<String> = Vec::new();
+    let mut kept: Vec<String> = Vec::new();
+    let mut dir: Option<String> = None;
+    let mut remote_name = false;
+    let mut urls: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-o" || a == "--output" {
+            if let Some(v) = args.get(i + 1) {
+                outputs.push(v.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--output=") {
+            outputs.push(v.to_string());
+        } else if a.len() > 2 && a.starts_with("-o") && !a.starts_with("--") {
+            outputs.push(a[2..].to_string());
+        } else if matches!(a, "-O" | "--remote-name" | "--remote-name-all") {
+            remote_name = true;
+        } else if a == "--output-dir" {
+            dir = args.get(i + 1).cloned();
+            i += 1;
+        } else if let Some(v) = a.strip_prefix("--output-dir=") {
+            dir = Some(v.to_string());
+        } else if KEEPS.contains(&a) {
+            if let Some(v) = args.get(i + 1) {
+                kept.push(v.clone());
+            }
+            i += 1;
+        } else if a.contains("://") && !a.starts_with('-') {
+            urls.push(a.to_string());
+        }
+        i += 1;
+    }
+    if remote_name {
+        outputs.extend(urls.iter().filter_map(|u| url_file_name(u)));
+    }
+    outputs
+        .iter()
+        .map(|o| joined_under(dir.as_ref(), o))
+        .chain(kept)
+        .collect()
+}
+
+/// The files `wget` writes: `-O`/`--output-document`, or else each URL's
+/// own name under `-P`/`--directory-prefix`, and the log `-o` and `-a`
+/// keep.
+fn wget_writes(args: &[String]) -> Vec<String> {
+    let mut document: Option<String> = None;
+    let mut dir: Option<String> = None;
+    let mut logs: Vec<String> = Vec::new();
+    let mut urls: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-O" || a == "--output-document" {
+            document = args.get(i + 1).cloned();
+            i += 2;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--output-document=") {
+            document = Some(v.to_string());
+        } else if a.len() > 2 && a.starts_with("-O") && !a.starts_with("--") {
+            document = Some(a[2..].to_string());
+        } else if a == "-P" || a == "--directory-prefix" {
+            dir = args.get(i + 1).cloned();
+            i += 1;
+        } else if let Some(v) = a.strip_prefix("--directory-prefix=") {
+            dir = Some(v.to_string());
+        } else if matches!(a, "-o" | "--output-file" | "-a" | "--append-output") {
+            if let Some(v) = args.get(i + 1) {
+                logs.push(v.clone());
+            }
+            i += 1;
+        } else if a.contains("://") && !a.starts_with('-') {
+            urls.push(a.to_string());
+        }
+        i += 1;
+    }
+    let mut out: Vec<String> = match document {
+        Some(d) => vec![d],
+        None => urls
+            .iter()
+            .filter_map(|u| url_file_name(u))
+            .map(|n| joined_under(dir.as_ref(), &n))
+            .collect(),
+    };
+    out.extend(logs);
     out
 }
 
