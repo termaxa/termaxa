@@ -49,7 +49,7 @@ verdicts send no notifications.
 
 Three things are enforced in both modes:
 
-1. Every rule marked `floor: true`. The starter marks 92 of its denies, in
+1. Every rule marked `floor: true`. The starter marks 106 of its denies, in
    three groups: the gate's own configuration and state (hook configs,
    Claude Code's plugins since v0.23.0, `.termaxa/` policy, record,
    backups, shims, `core.hooksPath`; since
