@@ -2000,6 +2000,20 @@ fn expand_into(
             None
         };
         seg.wraps = wrapped.is_some();
+        // What git, or a program that reads the same variables, runs out of
+        // this segment's own words (`gitread::programs`): the editor
+        // `GIT_EDITOR` names, the ssh command `git -c core.sshCommand=…`
+        // names, the program `git fetch --upload-pack=…` hands over. Read
+        // where the segment runs, as a `-c` string is, so what they would
+        // run meets the rules the same command typed would meet. Through
+        // v0.26.3 `GIT_EDITOR='kubectl delete pod web-1' git commit` was
+        // the git command alone, allowed by `git commit*` (#202). A line of
+        // a body nobody runs names nothing.
+        let named = if seg.body_line {
+            Vec::new()
+        } else {
+            crate::gitread::programs(seg.command())
+        };
         // Where this segment, if it moves the shell, leaves it.
         let mut moves_to: Option<RunDir> = cds[i]
             .take()
@@ -2060,6 +2074,24 @@ fn expand_into(
                 moves_to = Some(after);
             }
             script_read = Some(script);
+        }
+        for n in named {
+            // Past the depth limit the program is not read, and the segment
+            // says so, as a `-c` string past it does.
+            if depth >= MAX_WRAP_DEPTH {
+                out[at].unread = true;
+                break;
+            }
+            expand_into(
+                out,
+                split_with(&n.command, false),
+                Some(&n.label),
+                depth + 1,
+                here.clone(),
+                false,
+                read,
+                reading,
+            );
         }
         for inner_cmd in inner_words {
             // A quoted heredoc is data (`is_literal_heredoc`), and a

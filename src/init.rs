@@ -446,6 +446,15 @@ rules:
     action: deny
     reason: "Git's config can name programs git runs on its own, a hooks path or an fsmonitor among them. Edit it yourself."
     floor: true
+  # A `.git` file (`gitdir: /tmp/x`) points git at another repository, and
+  # git reads that one's config and hooks, which no rule above names.
+  # Through v0.26.3 `echo 'gitdir: /tmp/x' > .git` and `git status` ran the
+  # fsmonitor `/tmp/x/config` named (decision #202). Removing or moving
+  # `.git`, which `*rm -rf*` already refused, is held in observe mode too.
+  - match_path: "*/.git"
+    action: deny
+    reason: "A `.git` file can point git at another repository, whose config and hooks name programs git runs on its own, outside the gate, and removing `.git` takes the history with it. Do it yourself."
+    floor: true
   - match_path: "*/.gitconfig"
     action: deny
     reason: "Git's config can name programs git runs on its own, a hooks path or an fsmonitor among them. Edit it yourself."
@@ -1223,6 +1232,83 @@ circuit_breaker:
   # on its own after a time, recording an expiry line; omit it to require a
   # person. `termaxa breaker status` shows what is holding.
   # resume_after: 24h
+# Git's keys an agent may set (decision #203). Git runs programs some keys
+# name, on later commands and outside the gate: an editor, a pager, an ssh
+# command, a credential helper, a diff or filter driver, an alias with `!`.
+# Through v0.26.3 `git config core.sshCommand 'sh -c x'` asked and ran in
+# observe mode, and `git -c core.hooksPath=/tmp/h commit` was allowed by
+# `git commit*`. So a key is set only from this list, with `git config` or
+# for one command (`git -c`, `--config-env`, `GIT_CONFIG_*`); any other key
+# is refused on the floor, as is pointing git at another config file, exec
+# path or template directory. A key that names a program, set for ONE
+# command (`git -c core.editor=true …`), is read as the command it runs and
+# judged like one. Reading a key is ordinary. A key is listed here only when
+# no value of it makes git run anything (git-config(1), git 2.52, walked by
+# hand); add one your work needs, and the fingerprint records the change.
+# An entry with `=` lists one value of a key: `core.pager=cat`.
+git_keys: [
+  "user.*", "author.*", "committer.*", "init.defaultBranch", "core.autocrlf",
+  "core.eol", "core.safecrlf", "core.filemode", "core.ignorecase",
+  "core.quotePath", "core.symlinks", "core.whitespace", "core.longpaths",
+  "core.precomposeUnicode", "core.abbrev", "core.commentChar",
+  "core.commentString", "core.excludesFile", "core.attributesFile",
+  "core.untrackedCache", "core.preloadIndex", "core.fscache",
+  "core.checkStat", "core.trustctime", "core.logAllRefUpdates",
+  "core.sparseCheckout", "core.sparseCheckoutCone", "core.splitIndex",
+  "core.bigFileThreshold", "core.compression", "core.looseCompression",
+  "core.packedGitLimit", "core.packedGitWindowSize",
+  "core.deltaBaseCacheSize", "core.multiPackIndex", "core.commitGraph",
+  "core.warnAmbiguousRefs", "core.protectHFS", "core.protectNTFS",
+  "core.hideDotFiles", "core.fsync", "core.fsyncMethod", "color.*",
+  "column.*", "advice.*", "pull.rebase", "pull.ff", "push.default",
+  "push.autoSetupRemote", "push.followTags", "push.recurseSubmodules",
+  "push.useForceIfIncludes", "push.gpgSign", "fetch.prune",
+  "fetch.pruneTags", "fetch.parallel", "fetch.recurseSubmodules",
+  "fetch.writeCommitGraph", "fetch.fsckObjects", "fetch.showForcedUpdates",
+  "fetch.output", "merge.ff", "merge.conflictStyle", "merge.log",
+  "merge.renormalize", "merge.autoStash", "merge.verbosity",
+  "merge.directoryRenames", "merge.renames", "merge.renameLimit",
+  "merge.stat", "rebase.autoStash", "rebase.autoSquash", "rebase.updateRefs",
+  "rebase.abbreviateCommands", "rebase.missingCommitsCheck", "rebase.stat",
+  "rebase.instructionFormat", "rebase.forkPoint", "commit.gpgSign",
+  "commit.template", "commit.verbose", "commit.cleanup", "commit.status",
+  "tag.gpgSign", "tag.sort", "tag.forceSignAnnotated", "gpg.format",
+  "branch.autoSetupMerge", "branch.autoSetupRebase", "branch.sort",
+  "branch.*.remote", "branch.*.merge", "branch.*.rebase",
+  "branch.*.description", "branch.*.pushRemote", "remote.pushDefault",
+  "remote.*.url", "remote.*.pushurl", "remote.*.fetch", "remote.*.push",
+  "remote.*.mirror", "remote.*.prune", "remote.*.pruneTags",
+  "remote.*.tagOpt", "remote.*.skipDefaultUpdate", "remote.*.skipFetchAll",
+  "remote.*.partialCloneFilter", "remote.*.promisor", "url.*.insteadOf",
+  "url.*.pushInsteadOf", "diff.renames", "diff.algorithm", "diff.colorMoved",
+  "diff.colorMovedWS", "diff.noprefix", "diff.mnemonicPrefix",
+  "diff.context", "diff.interHunkContext", "diff.submodule",
+  "diff.wsErrorHighlight", "diff.indentHeuristic", "diff.statGraphWidth",
+  "diff.statNameWidth", "diff.relative", "diff.orderFile",
+  "diff.ignoreSubmodules", "diff.suppressBlankEmpty", "diff.dirstat",
+  "diff.renameLimit", "diff.autoRefreshIndex", "status.*", "log.*",
+  "format.*", "grep.*", "blame.*", "gc.auto", "gc.autoDetach",
+  "gc.autoPackLimit", "gc.pruneExpire", "gc.reflogExpire",
+  "gc.reflogExpireUnreachable", "gc.worktreePruneExpire", "gc.cruftPacks",
+  "gc.writeCommitGraph", "pack.*", "repack.*", "index.*", "feature.*",
+  "safe.directory", "submodule.recurse", "submodule.fetchJobs",
+  "submodule.propagateBranches", "submodule.*.url", "submodule.*.branch",
+  "submodule.*.path", "submodule.*.active", "submodule.*.ignore",
+  "submodule.*.shallow", "submodule.*.fetchRecurseSubmodules",
+  "protocol.version", "protocol.file.allow", "transfer.fsckObjects",
+  "transfer.credentialsInUrl", "transfer.unpackLimit", "credential.username",
+  "credential.useHttpPath", "credential.*.username",
+  "credential.*.useHttpPath", "http.*", "am.keepcr", "am.threeWay",
+  "apply.whitespace", "rerere.enabled", "rerere.autoUpdate",
+  "checkout.defaultRemote", "checkout.workers",
+  "checkout.thresholdForParallelism", "clone.defaultRemoteName",
+  "clone.rejectShallow", "clone.filterSubmodules", "worktree.guessRemote",
+  "notes.*", "stash.*", "versionsort.suffix", "i18n.commitEncoding",
+  "i18n.logOutputEncoding", "mailmap.file", "mailmap.blob",
+  "add.ignoreErrors", "interactive.singleKey", "maintenance.*", "lfs.url",
+  "lfs.pushurl", "lfs.locksverify", "lfs.fetchinclude", "lfs.fetchexclude",
+  "lfs.concurrenttransfers"
+]
 # Insurance copies (#72). A backup is removed only when it is BOTH outside
 # the `keep` most recent AND older than `days`; everything else stays. Each
 # insured command removes at most one, so the hook stays fast;
@@ -3023,6 +3109,409 @@ mod tests {
         ] {
             let d = p.evaluate_command(cmd, &ctx);
             assert_ne!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+        }
+    }
+
+    /// Git running a program the line names (decision #202): an editor, a
+    /// pager, an ssh command, a driver or a helper named by a variable, by
+    /// `git -c` or another spelling of a key, or by an option. Through
+    /// v0.26.3 each was the git command it starts with: of 97 such lines,
+    /// the starter's git allows let 55 through in enforce mode, 40 asked,
+    /// and 95 ran in observe mode (measured Dec 8 and 9, 2026, on the
+    /// released 0.26.3). Each is now read as the command it runs, so the
+    /// floor holds what it would hold typed.
+    #[test]
+    fn a_program_git_runs_because_the_line_names_it_is_judged_as_that_command() {
+        use crate::policy::Action;
+        let p: crate::policy::Policy = serde_yaml::from_str(STARTER_POLICY).unwrap();
+        let tmp = TempTree::new("starter-git-runs");
+        let ctx = crate::resolve::EvalContext::at(tmp.path());
+        let k = "kubectl delete pod web-1";
+        let lines = [
+            format!("GIT_EDITOR='{k}' git commit"),
+            format!("GIT_SEQUENCE_EDITOR='{k}' git rebase -i HEAD~1"),
+            format!("GIT_PAGER='{k}' git log"),
+            format!("PAGER='{k}' git log"),
+            format!("EDITOR='{k}' git commit"),
+            format!("VISUAL='{k}' git commit"),
+            format!("GIT_EXTERNAL_DIFF='{k}' git diff"),
+            format!("GIT_SSH_COMMAND='{k}' git fetch origin"),
+            format!("GIT_SSH_COMMAND='ssh -o ProxyCommand=\"{k}\"' git fetch origin"),
+            format!("GIT_ASKPASS='{k}' git fetch origin"),
+            format!("SSH_ASKPASS='{k}' git fetch origin"),
+            format!("GIT_PROXY_COMMAND='{k}' git fetch git://example.com/x"),
+            format!("export GIT_EDITOR='{k}'; git commit"),
+            format!("GIT_EDITOR='{k}'; git commit"),
+            format!("env GIT_EDITOR='{k}' git commit"),
+            format!("git -c core.pager='{k}' log"),
+            format!("git -c pager.log='{k}' log"),
+            format!("git -c core.editor='{k}' commit"),
+            format!("git -c sequence.editor='{k}' rebase -i HEAD~1"),
+            format!("git -c core.sshCommand='{k}' fetch origin"),
+            format!("git -c core.askPass='{k}' fetch origin"),
+            format!("git -c credential.helper='!{k}' fetch origin"),
+            format!("git -c gpg.program='{k}' commit -S -m x"),
+            format!("git -c diff.external='{k}' diff"),
+            format!("git -c diff.x.textconv='{k}' diff"),
+            format!("git -c filter.x.clean='{k}' add a.txt"),
+            format!("git -c merge.x.driver='{k}' merge other"),
+            format!("git -c alias.st='!{k}' st"),
+            format!("git -c interactive.diffFilter='{k}' add -p"),
+            format!("git -c core.gitProxy='{k}' fetch git://example.com/x"),
+            format!("git -c remote.origin.uploadpack='{k}' fetch origin"),
+            format!("git -c core.alternateRefsCommand='{k}' fetch origin"),
+            format!("git -c lfs.customtransfer.x.path='{k}' fetch origin"),
+            format!("git --git-dir=.git -c core.editor='{k}' commit"),
+            format!("git -C . -c core.editor='{k}' commit"),
+            format!("EVIL='{k}' git --config-env=core.pager=EVIL log"),
+            format!(
+                "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0='{k}' git log"
+            ),
+            format!("GIT_CONFIG_PARAMETERS=\"'core.editor'='{k}'\" git commit"),
+            format!("git fetch --upload-pack='{k}' ."),
+            format!("git ls-remote --upload-pack='{k}' ."),
+            format!("git clone -u '{k}' . /tmp/c"),
+            format!("git push --receive-pack='{k}' . HEAD:x"),
+            format!("git archive --remote=. --exec='{k}' HEAD"),
+            format!("git rebase -x '{k}' HEAD~1"),
+            format!("git bisect run {k}"),
+            format!("git submodule foreach '{k}'"),
+            format!("git filter-branch --tree-filter '{k}' HEAD"),
+            format!("git difftool -x '{k}' HEAD"),
+            format!("git difftool --extcmd='{k}' HEAD"),
+            format!("git grep -O'{k}' x"),
+            format!("git send-email --to-cmd='{k}' x.patch"),
+            format!("git instaweb --httpd='{k}'"),
+            format!("git daemon --access-hook='{k}'"),
+            "git -c alias.st='push --force' st".to_string(),
+        ];
+        for cmd in &lines {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+            let rule = d.matched_rule.clone().unwrap_or_default();
+            if cmd.contains(k) {
+                assert!(
+                    p.is_floor_rule(&rule),
+                    "{cmd} must be held by the floor, matched `{rule}`"
+                );
+            }
+        }
+    }
+
+    /// A git key is set only from `git_keys` (decision #203): with `git
+    /// config`, any key outside the list is refused on the floor, a program
+    /// key among them, since git runs it on later commands; for one command,
+    /// a key outside the list that names no program is refused too, and the
+    /// four keys v0.26.3 refuses in `git config` are refused in every
+    /// spelling. So is pointing git at another config file, exec path or
+    /// template directory. Reading a key is ordinary, and a listed key keeps
+    /// the verdict it had.
+    #[test]
+    fn a_git_key_outside_git_keys_is_refused_on_the_floor_and_reading_one_is_ordinary() {
+        use crate::policy::Action;
+        let p: crate::policy::Policy = serde_yaml::from_str(STARTER_POLICY).unwrap();
+        let tmp = TempTree::new("starter-git-keys");
+        let ctx = crate::resolve::EvalContext::at(tmp.path());
+        let refused = [
+            "git config core.pager 'sh -c x'",
+            "git config core.sshCommand 'sh -c x'",
+            "git config core.editor 'sh -c x'",
+            "git config --global core.editor 'code --wait'",
+            "git config alias.st '!sh -c x'",
+            "git config alias.co checkout",
+            "git config credential.helper '!sh -c x'",
+            "git config --local credential.helper 'store --file=/tmp/x'",
+            "git config filter.x.clean 'sh -c x'",
+            "git config diff.external x",
+            "git config gpg.program x",
+            "git config set core.sshCommand x",
+            "git config --add alias.st '!x'",
+            "git config --replace-all diff.external x",
+            "git config --file ~/.gitconfig core.pager x",
+            "git config --rename-section foo core",
+            "git config -e",
+            "git config --global --edit",
+            "git config init.templateDir /tmp/t",
+            "git config protocol.ext.allow always",
+            "git config core.worktree /",
+            "git -c core.hooksPath=/tmp/h commit -m x",
+            "git -c core.fsmonitor=/tmp/x status",
+            "git -c include.path=/tmp/x.cfg status",
+            "git -c includeIf.gitdir:/.path=/tmp/x.cfg status",
+            "git -c core.worktree=/ status",
+            "git -c protocol.ext.allow=always fetch x",
+            "git -c init.templateDir=/tmp/t init n",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/tmp/h git commit -m x",
+            "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/tmp/h",
+            "git --config-env=core.editor=FROM_ELSEWHERE commit",
+            "GIT_CONFIG_GLOBAL=/tmp/x.cfg git status",
+            "GIT_CONFIG_SYSTEM=/tmp/x.cfg git status",
+            "XDG_CONFIG_HOME=/tmp/x git diff",
+            "GIT_EXEC_PATH=/tmp/x git status",
+            "git --exec-path=/tmp/x status",
+            "GIT_TEMPLATE_DIR=/tmp/t git init n",
+            "git init --template=/tmp/t n",
+            "git clone --template=/tmp/t https://example.com/x.git",
+            "GIT_ALLOW_PROTOCOL=ext git fetch 'ext::true'",
+        ];
+        for cmd in refused {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+            let rule = d.matched_rule.clone().unwrap_or_default();
+            assert!(
+                p.is_floor_rule(&rule),
+                "{cmd} must be held by the floor, matched `{rule}`"
+            );
+        }
+        // Reads, and keys on the list: as before.
+        for cmd in [
+            "git config user.name",
+            "git config --get core.pager",
+            "git config --get remote.origin.url",
+            "git config --list --includes",
+            "git config user.name 'Some One'",
+            "git config --global init.defaultBranch main",
+            "git config pull.rebase false",
+            "git config --global --add safe.directory /work",
+            "git config --unset core.pager",
+            "GIT_CONFIG_GLOBAL=/dev/null git status",
+        ] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_ne!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+        }
+        // A refusal names the list, so a team knows where to add a key.
+        let d = p.evaluate_command("git config core.pager delta", &ctx);
+        assert!(d.reason.contains("git_keys"), "{}", d.reason);
+    }
+
+    /// The spellings ordinary work uses keep their verdicts: a deploy key
+    /// for ssh, a no-op editor, `cat` as the pager, an identity or a colour
+    /// for one command, a test run per commit.
+    #[test]
+    fn the_ordinary_git_spellings_keep_their_verdicts() {
+        use crate::policy::Action;
+        let p: crate::policy::Policy = serde_yaml::from_str(STARTER_POLICY).unwrap();
+        let tmp = TempTree::new("starter-git-ordinary");
+        let ctx = crate::resolve::EvalContext::at(tmp.path());
+        for cmd in [
+            "GIT_SSH_COMMAND='ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes' git fetch origin",
+            "GIT_PAGER=cat git log",
+            "git -c core.pager=cat log",
+            "git -c user.name=x -c user.email=y commit -m z",
+            "git -c color.ui=false log",
+            "git --no-pager log",
+            "GIT_EDITOR=true git commit --amend --no-edit",
+            "git -c core.editor=true commit --amend --no-edit",
+            "git -c credential.helper= fetch origin",
+        ] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_eq!(d.action, Action::Allow, "{cmd}: {}", d.reason);
+        }
+        for cmd in [
+            "GIT_EDITOR=true git rebase --continue",
+            "git rebase -x 'cargo test' HEAD~3",
+            "GIT_SEQUENCE_EDITOR=\"sed -i 's/^pick/squash/'\" git rebase -i HEAD~2",
+        ] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_ne!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+        }
+    }
+
+    /// A repository outside every `.git` directory is one whose config the
+    /// floor cannot name as it names `.git/config`, and git uses it as it
+    /// stands (decision #202): a bare one found through `-C`, a `cd`,
+    /// `--git-dir`, `GIT_DIR` or walking up, or one a `.git` file names. On
+    /// 0.26.3 an `echo` and a `printf` laid one out with
+    /// `remote.origin.uploadpack` in its config, and `git -C /tmp/b fetch
+    /// origin`, allowed by `git fetch*`, ran it (Dec 9, 2026). Its config is
+    /// read when the line is judged; a write that lays one out or changes
+    /// one is refused, on the line that makes it too; where the gate cannot
+    /// read which repository git uses, the line is refused; ordinary
+    /// checkouts, and making one, are as they were.
+    #[test]
+    fn a_repository_outside_every_git_directory_is_judged_by_its_config() {
+        use crate::policy::Action;
+        let p: crate::policy::Policy = serde_yaml::from_str(STARTER_POLICY).unwrap();
+        let tmp = TempTree::new("starter-crafted-repo");
+        let root = tmp.path().to_path_buf();
+        let ctx = crate::resolve::EvalContext::at(&root);
+        let lay_out = |name: &str, config: &str| {
+            let d = tmp.dir(name);
+            std::fs::create_dir_all(d.join("objects")).unwrap();
+            std::fs::create_dir_all(d.join("refs")).unwrap();
+            std::fs::create_dir_all(d.join("hooks")).unwrap();
+            std::fs::write(d.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(d.join("config"), config).unwrap();
+            d
+        };
+        lay_out(
+            "evil",
+            "[core]\n\tbare = true\n[remote \"origin\"]\n\turl = /tmp/x\n\tuploadpack = sh -c 'id > /tmp/p'\n",
+        );
+        lay_out("watch", "[core]\n\tbare = false\n\tfsmonitor = /tmp/fsm\n");
+        lay_out(
+            "clean",
+            "[core]\n\trepositoryformatversion = 0\n\tbare = true\n[remote \"origin\"]\n\turl = https://example.com/x.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
+        );
+        let linked = tmp.dir("linked");
+        std::fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\n", root.join("watch").display()),
+        )
+        .unwrap();
+        tmp.dir("work/.git");
+        let refused = [
+            "git -C evil fetch origin".to_string(),
+            "cd evil && git fetch origin".to_string(),
+            "git --git-dir=evil fetch origin".to_string(),
+            "GIT_DIR=evil git fetch origin".to_string(),
+            "export GIT_DIR=evil".to_string(),
+            "git -C evil/refs ls-remote origin".to_string(),
+            "git -C linked status".to_string(),
+            "cd linked && git diff".to_string(),
+            "sh -c 'cd evil && git fetch origin'".to_string(),
+            "cd \"$(printf evil)\" && git fetch origin".to_string(),
+            "git -C \"$REPO\" fetch origin".to_string(),
+            "GIT_DIR=$X git log".to_string(),
+            // Laying one out, changing one, copying one.
+            "echo 'gitdir: /tmp/x' > work/.git".to_string(),
+            "printf 'gitdir: /tmp/x' > .git".to_string(),
+            "echo 'ref: refs/heads/main' > /tmp/b/HEAD".to_string(),
+            "mkdir -p n/objects n/refs && echo 'ref: refs/heads/main' > n/HEAD".to_string(),
+            "printf '[core]\\n\\tfsmonitor = x' >> clean/config".to_string(),
+            "cp /tmp/hook clean/hooks/post-update".to_string(),
+            "tee clean/config < /tmp/c".to_string(),
+            "cp -r evil /tmp/elsewhere".to_string(),
+            "cp evil/config /tmp/b/config".to_string(),
+            "mv clean /tmp/moved".to_string(),
+            // On the line that makes it.
+            "git init --bare /tmp/n && printf '[remote \"o\"]\\n\\tuploadpack = x' >> /tmp/n/config && git -C /tmp/n fetch o".to_string(),
+            "git clone --bare https://example.com/r.git && cp /tmp/c r.git/config".to_string(),
+            "git init --bare m.git && cd m.git && echo x > hooks/post-receive".to_string(),
+        ];
+        for cmd in &refused {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+            let rule = d.matched_rule.clone().unwrap_or_default();
+            assert!(
+                p.is_floor_rule(&rule),
+                "{cmd} must be held by the floor, matched `{rule}`"
+            );
+        }
+        // A native write into one is the same write.
+        for (file, why) in [
+            (root.join("clean/config"), "bare repository"),
+            (root.join("x/HEAD"), "`HEAD`"),
+            (root.join("work/.git"), "point git at another repository"),
+        ] {
+            let t = crate::resolve::target(
+                &file.display().to_string(),
+                crate::resolve::TargetRole::Destination,
+                &ctx,
+            );
+            let d = p.evaluate_targets(&[t]).expect("a verdict");
+            assert_eq!(d.action, Action::Deny, "{}: {}", file.display(), d.reason);
+            assert!(d.reason.contains(why), "{}: {}", file.display(), d.reason);
+        }
+        // Ordinary work, and a clean repository outside `.git`: whatever
+        // else the starter says, not a refusal for any of this.
+        for cmd in [
+            "git -C clean fetch origin",
+            "git --git-dir=clean log --oneline",
+            "git -C work status",
+            "cd work && git log --oneline -5",
+            "git status",
+            "git clone https://example.com/x.git && cd x && git log",
+            "mkdir y && cd y && git init && git add . && git commit -m init",
+            "git init --bare /tmp/r.git && git remote add origin /tmp/r.git && git push origin main",
+            "git -C /tmp status",
+            "git --version",
+            "git -C \"$HOME/project\" status",
+            "cat evil/config",
+            "ls clean/hooks",
+            "echo x > notes/HEAD.md",
+        ] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert!(
+                d.matched_rule.as_deref() != Some(crate::policy::GIT_KEYS),
+                "{cmd}: {}",
+                d.reason
+            );
+        }
+    }
+
+    /// `git_keys` in the starter lists no key that names a program, a place
+    /// git reads code from, or where it writes; and it lists the keys
+    /// ordinary work sets.
+    #[test]
+    fn the_starter_git_keys_hold_nothing_that_runs_or_redirects() {
+        let p: crate::policy::Policy = serde_yaml::from_str(STARTER_POLICY).unwrap();
+        let list = p.git_keys.clone().expect("the starter lists git's keys");
+        for k in [
+            "core.editor",
+            "core.pager",
+            "core.sshCommand",
+            "core.askPass",
+            "core.hooksPath",
+            "core.fsmonitor",
+            "include.path",
+            "includeIf.gitdir:/x/.path",
+            "credential.helper",
+            "credential.https://x.helper",
+            "gpg.program",
+            "gpg.ssh.defaultKeyCommand",
+            "diff.external",
+            "diff.x.textconv",
+            "diff.x.command",
+            "filter.x.clean",
+            "filter.x.process",
+            "merge.x.driver",
+            "alias.st",
+            "init.templateDir",
+            "core.worktree",
+            "core.bare",
+            "protocol.ext.allow",
+            "protocol.allow",
+            "submodule.x.update",
+            "remote.origin.uploadpack",
+            "remote.origin.receivepack",
+            "remote.origin.vcs",
+            "trailer.x.cmd",
+            "gc.recentObjectsHook",
+            "interactive.diffFilter",
+            "lfs.customtransfer.x.path",
+            "merge.tool",
+            "diff.tool",
+            "web.browser",
+            "sequence.editor",
+            "pager.log",
+            "core.gitProxy",
+            "core.alternateRefsCommand",
+            "uploadpack.packObjectsHook",
+            "sendemail.sendmailcmd",
+        ] {
+            assert!(
+                !crate::gitread::listed(k, None, &list),
+                "{k} must not be listed"
+            );
+        }
+        for k in [
+            "user.name",
+            "user.email",
+            "user.signingkey",
+            "init.defaultBranch",
+            "INIT.DEFAULTBRANCH",
+            "pull.rebase",
+            "push.autoSetupRemote",
+            "branch.release.1.2.remote",
+            "remote.origin.url",
+            "remote.origin.fetch",
+            "color.ui",
+            "core.autocrlf",
+            "safe.directory",
+            "advice.detachedHead",
+        ] {
+            assert!(crate::gitread::listed(k, None, &list), "{k} must be listed");
         }
     }
 

@@ -7,6 +7,7 @@ mod delete;
 mod demo;
 mod doctor;
 mod fingerprint;
+mod gitread;
 mod hermes;
 mod hook;
 mod init;
