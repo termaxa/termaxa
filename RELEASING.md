@@ -42,6 +42,13 @@
    title of the tag-triggered Actions run.
 3. Wait for green CI on that commit. Never tag red or in-flight runs. 
    - Before the release-prep commit, run the gate locally: cargo fmt --check, cargo clippy -- -D warnings, cargo test. Toolchain updates can fail CI on code you never touched — v0.12.0 hit fresh clippy lints in hook.rs and pg.rs that had been clean for weeks. Fixing that after tagging means untagging.
+   - Both corpora pass on that commit, in the friction workflow: the ordinary
+     corpus against its baselines, and the published advisories' lines
+     (`friction/corpus/advisories.yaml`) in both modes, each at the verdict
+     its fix gives. No finding of a class sweep is open without a
+     maintainer's decision, and once the private nightly run of generated
+     lines has started, its latest night has every finding fixed or decided.
+     A step that blocks the tag does not depend on anyone remembering it.
 4. Tag and push exactly that commit:
        git tag v0.12.0 && git push origin v0.12.0
    (Push the single tag, never `--tags`.)

@@ -1,8 +1,10 @@
-# Friction: what the gate does to ordinary work, on every change.
+# Friction: what the gate does to ordinary work, on every change, and the published
+# advisories' lines, each held at the verdict its fix gives.
 #
 #   friction/corpus/ordinary.yaml        the corpus: ordinary commands and the verdict they deserve
-#   friction/bin/friction-replay.py      runs it through the real hook in a fixture repo
-#   friction/baseline/*.json             the last accepted run, per policy, with its report beside it
+#   friction/corpus/advisories.yaml      each published advisory's lines and the verdict with its fix
+#   friction/bin/friction-replay.py      runs a corpus through the real hook in a fixture repo
+#   friction/baseline/*.json             the last accepted run, per policy and mode, with its report beside it
 #
 # Every push and pull request runs the corpus through the hook built from that commit,
 # against the starter policy and against this repository's own policy, and diffs the
@@ -16,9 +18,11 @@
 #   python3 friction/bin/friction-replay.py --termaxa target/release/termaxa --termaxa-src . \
 #       --policy .termaxa/policy.yaml --write-baseline friction/baseline/own-enforce.json
 #
-# and commits the new baselines with the change that explains them. The report lands in
-# the job summary and as an artifact; the nightly run catches drift that has no commit
-# behind it (a toolchain, a dependency).
+# and commits the new baselines with the change that explains them. The advisories' lines
+# run in enforce and in observe mode with --strict, so any line off the verdict its fix
+# gives fails the job, baseline or not. The report lands in the job summary and as an
+# artifact; the nightly run catches drift that has no commit behind it (a toolchain, a
+# dependency).
 
 name: friction
 
@@ -66,6 +70,22 @@ jobs:
             --policy .termaxa/policy.yaml \
             --out friction-out/own \
             --baseline friction/baseline/own-enforce.json
+      - name: The published advisories' lines, enforce mode
+        if: always()
+        run: |
+          python3 friction/bin/friction-replay.py \
+            --termaxa target/release/termaxa --termaxa-src . \
+            --corpus friction/corpus/advisories.yaml --strict \
+            --out friction-out/advisories \
+            --baseline friction/baseline/advisories-enforce.json
+      - name: The published advisories' lines, observe mode
+        if: always()
+        run: |
+          python3 friction/bin/friction-replay.py \
+            --termaxa target/release/termaxa --termaxa-src . \
+            --corpus friction/corpus/advisories.yaml --observe --strict \
+            --out friction-out/advisories-observe \
+            --baseline friction/baseline/advisories-observe.json
       - name: One session, the way an agent runs (the circuit breaker's worst case; informational)
         if: always()
         continue-on-error: true
@@ -76,7 +96,7 @@ jobs:
       - name: Summary
         if: always()
         run: |
-          for arm in starter own one-session; do
+          for arm in starter own advisories advisories-observe one-session; do
             f=friction-out/$arm/REPORT.md
             [ -f "$f" ] || continue
             echo "## $arm" >> "$GITHUB_STEP_SUMMARY"

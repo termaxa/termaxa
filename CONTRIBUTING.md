@@ -24,6 +24,14 @@ PR. A claim without one is not made. In particular:
   the policy default, never to allow. A harness preamble that changed, a
   patch header that moved, a payload field that was renamed: the default,
   with the unrecognised segment named in the refusal.
+- **A guard changes with its class in view.** A pull request that changes
+  what the gate refuses, allows or reads (a rule, a reading, an allow, an
+  exception) names the class of commands it is about and measures each member
+  it can list on the released binary. It adds the lines it must refuse and
+  the lines it must still allow to `friction/corpus/advisories.yaml`, in its
+  advisory's group or a group of its own, with the fix and never earlier,
+  and both corpora pass on it. A widened allow or a new exception is a guard
+  change: both holes this project made itself came in through one.
 
 ## 2. The gate
 

