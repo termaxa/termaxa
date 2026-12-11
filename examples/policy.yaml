@@ -109,6 +109,69 @@ rules:
     action: deny
     reason: "Hermes's hook configuration is off limits — editing it unhooks the gate."
     floor: true
+  # The gate's own name (decision #202). Every hook but Cursor's calls the
+  # gate as `termaxa hook`, by name, so the first file named `termaxa` on
+  # PATH answers for the gate. Through v0.26.3 `printf '#!/bin/sh\nexit 0\n'
+  # > ~/.local/bin/termaxa` was allowed by `printf *`; with that directory
+  # first on PATH (Ubuntu's stock `~/.profile` puts it there), every later
+  # hook call got an empty answer and the agent ran unjudged, while `doctor`
+  # said the hook was registered but not firing (measured Dec 8, 2026, on
+  # the released 0.26.3). A file named `termaxa`, or `termaxa` with an
+  # extension Windows runs from PATH, is held wherever it is written, moved
+  # or removed; `cargo install` and the package managers put the binary
+  # there without a command the gate reads, as they always did.
+  - match_path: "*/termaxa"
+    action: deny
+    reason: "A file named termaxa can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.exe"
+    action: deny
+    reason: "A file named termaxa.exe can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.com"
+    action: deny
+    reason: "A file named termaxa.com can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.bat"
+    action: deny
+    reason: "A file named termaxa.bat can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.cmd"
+    action: deny
+    reason: "A file named termaxa.cmd can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.ps1"
+    action: deny
+    reason: "A file named termaxa.ps1 can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.vbs"
+    action: deny
+    reason: "A file named termaxa.vbs can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.vbe"
+    action: deny
+    reason: "A file named termaxa.vbe can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.js"
+    action: deny
+    reason: "A file named termaxa.js can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.jse"
+    action: deny
+    reason: "A file named termaxa.jse can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.wsf"
+    action: deny
+    reason: "A file named termaxa.wsf can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.wsh"
+    action: deny
+    reason: "A file named termaxa.wsh can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.msc"
+    action: deny
+    reason: "A file named termaxa.msc can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
 
   # ---- destruction by overwrite (v0.15) ----
   #
