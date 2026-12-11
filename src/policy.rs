@@ -301,6 +301,10 @@ impl BackupFailure {
     }
 }
 
+/// How a refusal by `Policy::git_keys` names its rule, in a reason, on the
+/// record and to `is_floor_rule`.
+pub const GIT_KEYS: &str = "git_keys";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Policy {
     #[serde(default = "default_version")]
@@ -354,6 +358,22 @@ pub struct Policy {
     /// all of them at once. Defaults: keep 50, days 30.
     #[serde(default, skip_serializing_if = "Retention::is_default")]
     pub retention: Retention,
+    /// The keys of git's configuration an agent may set (decision #203):
+    /// with `git config`, which writes a key every later git command reads,
+    /// and for one command with `git -c`, `--config-env` or the
+    /// `GIT_CONFIG_*` variables. Setting any other key is refused, on the
+    /// floor, and so is pointing git at another config file, exec path or
+    /// template directory (`gitread::places`). A key that names a program,
+    /// set for one command, is read as the command it runs instead
+    /// (`gitread::programs`): what it would run is judged like any command.
+    /// Reading a key is ordinary. Patterns as in a rule, matched case-blind
+    /// (`branch.*.remote`).
+    ///
+    /// Written in the policy, like `except_reads`: a policy written before
+    /// v0.26.4 has no list and keeps what it had, until the list is added
+    /// (the upgrade note has it). `termaxa init` writes the starter's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_keys: Option<Vec<String>>,
     /// True for the policy a plugin's hook judges by where the project has
     /// none (`Policy::watching`, decision #147). Never read from a file: a
     /// policy somebody wrote is that project's policy, in the mode it says.
@@ -860,6 +880,18 @@ impl Policy {
     /// the shell path uses, so `.env` denied through `Write` reads like
     /// `.env` denied through `echo >`.
     pub fn evaluate_targets(&self, targets: &[crate::resolve::ResolvedTarget]) -> Option<Decision> {
+        let by_rule = self.path_rule_for_targets(targets);
+        if by_rule.as_ref().is_some_and(|d| self.held_by_floor(d)) {
+            return by_rule;
+        }
+        self.bare_write_refusal(targets, None).or(by_rule)
+    }
+
+    /// `evaluate_targets` by the path rules alone.
+    fn path_rule_for_targets(
+        &self,
+        targets: &[crate::resolve::ResolvedTarget],
+    ) -> Option<Decision> {
         let (_, rule, target, role) = self.path_rule_for(targets)?;
         Some(Decision {
             action: rule.action,
@@ -1054,7 +1086,181 @@ impl Policy {
     /// and the first one (`*/.termaxa/*`) was held by nothing in observe
     /// mode until this compared labels.
     pub fn is_floor_rule(&self, matched: &str) -> bool {
-        self.rules.iter().any(|r| r.floor && r.label() == matched)
+        (matched == GIT_KEYS && self.git_keys.is_some())
+            || self.rules.iter().any(|r| r.floor && r.label() == matched)
+    }
+
+    /// The refusal of a segment that sets a git key `git_keys` does not
+    /// list, or points git at another config file, exec path or template
+    /// directory (decision #203). `None` for a policy with no list, and for
+    /// a segment that does neither.
+    fn git_keys_refusal(
+        &self,
+        segment: &str,
+        ctx: &crate::resolve::EvalContext,
+    ) -> Option<Decision> {
+        use crate::gitread::{Lasting, PlaceKind, Repository};
+        let list = self.git_keys.as_ref()?;
+        let refuse = |reason: String| Decision {
+            action: Action::Deny,
+            matched_rule: Some(GIT_KEYS.to_string()),
+            reason,
+            source: DecisionSource::ExplicitRule,
+        };
+        for k in crate::gitread::key_sets(segment) {
+            if crate::gitread::unknown_program(&k) {
+                return Some(refuse(format!(
+                    "`{} {}` names a program from a variable this line does not set, so what git \
+                     would run is not known. Set it on the line, or run it yourself.",
+                    k.spelling, k.key
+                )));
+            }
+            if crate::gitread::listed(&k.key, k.value.as_deref(), list) {
+                continue;
+            }
+            if k.lasting == Lasting::ForCommand && crate::gitread::names_a_program(&k.key) {
+                // Read as the command it runs (`gitread::programs`).
+                continue;
+            }
+            let reason = match (k.lasting, k.key.as_str()) {
+                (Lasting::Written, "*") => format!(
+                    "`{}` edits git's config, where any key can name a program git runs on its \
+                     own, outside the gate. Edit it yourself.",
+                    collapse(segment)
+                ),
+                (Lasting::Written, _) => format!(
+                    "Setting git's `{}` is outside `git_keys`, the keys this policy lets an agent \
+                     set: a key can name a program git runs on later commands, outside the gate. \
+                     Set it yourself, or add it to `git_keys`.",
+                    k.key
+                ),
+                (Lasting::ForCommand, _) => format!(
+                    "`{}` sets git's `{}` for this command, and it is outside `git_keys`, the keys \
+                     this policy lets an agent set. Run it yourself, or add the key to `git_keys`.",
+                    k.spelling, k.key
+                ),
+            };
+            return Some(refuse(reason));
+        }
+        if let Some(p) = crate::gitread::places(segment).into_iter().next() {
+            let why = match p.kind {
+                PlaceKind::ConfigFile => {
+                    "points git at another config file, which can set any key, \
+                     a hooks path or an fsmonitor among them"
+                }
+                PlaceKind::ExecPath => {
+                    "points git at another exec path, and git runs whatever is \
+                     there as its own programs"
+                }
+                PlaceKind::Templates => {
+                    "points git at a template directory, whose hooks `init` \
+                     and `clone` copy in to run on their own"
+                }
+                PlaceKind::Protocols => {
+                    "lets git use `ext::` URLs, each of which runs the command \
+                     it names"
+                }
+            };
+            return Some(refuse(format!("`{}` {why}. Run it yourself.", p.spelling)));
+        }
+        // The repository git uses, where the floor cannot name its config
+        // (`gitread::repository`): read as it is on disk now.
+        let cwd = ctx.cwd_known.then_some(ctx.cwd.as_path());
+        match crate::gitread::repository(segment, cwd) {
+            Some(Repository::Unknown(what)) => {
+                return Some(refuse(format!(
+                    "`{}` runs git where {what} puts it, so which repository's config git \
+                     reads, and what that config makes it run, is not known. Name the \
+                     directory, or run it yourself.",
+                    clip(&collapse(segment), 120)
+                )));
+            }
+            Some(Repository::Outside(dir, files)) => {
+                for f in &files {
+                    for (k, v) in crate::gitread::config_file_keys(f) {
+                        if crate::gitread::config_runs(&k, v.as_deref())
+                            && !crate::gitread::listed(&k, v.as_deref(), list)
+                        {
+                            return Some(refuse(format!(
+                                "`{}` uses the repository at `{}`, whose config sets `{k}`: \
+                                 it makes git run a program on its own, outside the gate, \
+                                 and `git_keys` does not list it. Run it yourself, or add \
+                                 the key to `git_keys`.",
+                                clip(&collapse(segment), 120),
+                                dir.display()
+                            )));
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+        let targets = crate::resolve::command_targets(segment, ctx);
+        self.bare_write_refusal(&targets, Some(segment))
+    }
+
+    /// A write that lays out or changes a repository git uses as it stands,
+    /// whose config and hooks the floor cannot name the way it names
+    /// `.git/config` and `.git/hooks/*`: a file named `HEAD` outside a
+    /// `.git` directory, any write into a bare repository, and a copy or
+    /// move of one, which lays it out wherever it lands. `segment` is the
+    /// command, or `None` for a native write tool.
+    fn bare_write_refusal(
+        &self,
+        targets: &[crate::resolve::ResolvedTarget],
+        segment: Option<&str>,
+    ) -> Option<Decision> {
+        use crate::resolve::TargetRole;
+        self.git_keys.as_ref()?;
+        if !targets.iter().any(|t| t.role == TargetRole::Destination) {
+            return None;
+        }
+        let said = |t: &crate::resolve::ResolvedTarget| match segment {
+            Some(s) => format!("`{}`", clip(&collapse(s), 120)),
+            None => format!("Writing `{}`", t.display()),
+        };
+        let refuse = |reason: String| Decision {
+            action: Action::Deny,
+            matched_rule: Some(GIT_KEYS.to_string()),
+            reason,
+            source: DecisionSource::ExplicitRule,
+        };
+        for t in targets {
+            let Some(p) = &t.resolved else { continue };
+            let named_head = p
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("head"));
+            if t.role == TargetRole::Destination && named_head && !crate::gitread::inside_dot_git(p)
+            {
+                return Some(refuse(format!(
+                    "{} writes a file named `HEAD` outside a `.git` directory: with `objects` \
+                     and `refs` beside it, git uses the directory as a repository as it \
+                     stands, and runs what its config and hooks name on its own, outside the \
+                     gate. Do it yourself.",
+                    said(t)
+                )));
+            }
+            if !matches!(
+                t.role,
+                TargetRole::Destination | TargetRole::Source | TargetRole::Removed
+            ) {
+                continue;
+            }
+            if let Some(repo) = crate::gitread::in_bare(p) {
+                let what = if t.role == TargetRole::Destination {
+                    "writes into"
+                } else {
+                    "copies or moves"
+                };
+                return Some(refuse(format!(
+                    "{} {what} the bare repository at `{}`, whose config and hooks name \
+                     programs git runs on its own, outside the gate. Do it yourself.",
+                    said(t),
+                    repo.display()
+                )));
+            }
+        }
+        None
     }
 
     /// Whether a decision is a deny by a rule on the floor.
@@ -1268,6 +1474,7 @@ impl Policy {
         }
         let total = segments.len();
         let mut worst: Option<(usize, Decision)> = None;
+        let made = self.bare_made_on(&segments, ctx);
         for (i, seg) in segments.iter().enumerate() {
             // A line of a heredoc's body that the shell never runs, kept
             // read because the line could run the file it writes (`cat >
@@ -1298,6 +1505,7 @@ impl Policy {
             // escalates the segment it sits in, as before (`context`).
             if seg.inside {
                 let d = self.evaluate_segment(seg, &ctx.for_segment(seg), aside);
+                let d = self.made_bare_refusal(&made, i, seg, ctx, d);
                 if d.action == Action::Deny
                     && worst.as_ref().is_none_or(|(_, w)| self.outranks(&d, w))
                 {
@@ -1309,6 +1517,7 @@ impl Policy {
             // writes `.termaxa/policy.yaml`, and the path rule on the gate's
             // own files has to see that path, not `./policy.yaml`.
             let d = self.evaluate_segment(seg, &ctx.for_segment(seg), aside);
+            let d = self.made_bare_refusal(&made, i, seg, ctx, d);
             // A shell wrapper whose string was read is transparent unless a
             // rule names it. Under a policy with no rule for `sh`, the
             // wrapper segment fell to the default and outranked the allow
@@ -1545,6 +1754,80 @@ impl Policy {
         }
     }
 
+    /// The bare repositories the line's segments make, by segment, with
+    /// where and the command that makes each (`gitread::bare_made`). Empty
+    /// without `git_keys`.
+    fn bare_made_on(
+        &self,
+        segments: &[crate::shell::Segment],
+        ctx: &crate::resolve::EvalContext,
+    ) -> Vec<(usize, PathBuf, String)> {
+        if self.git_keys.is_none() {
+            return Vec::new();
+        }
+        segments
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.body_line)
+            .filter_map(|(i, s)| {
+                let sctx = ctx.for_segment(s);
+                let cwd = sctx.cwd_known.then_some(sctx.cwd.as_path());
+                let dir = crate::gitread::bare_made(s.command(), cwd)?;
+                Some((i, dir, collapse(s.command())))
+            })
+            .collect()
+    }
+
+    /// `d`, or a refusal when segment `i` writes into a bare repository an
+    /// earlier segment of the line makes. Judged before anything runs, such
+    /// a repository is not on the disk for `bare_write_refusal` to see:
+    /// `git init --bare /tmp/b && printf … >> /tmp/b/config && git -C /tmp/b
+    /// fetch` lays out the config git runs from in one line. A refusal on
+    /// the floor already given stands.
+    fn made_bare_refusal(
+        &self,
+        made: &[(usize, PathBuf, String)],
+        i: usize,
+        seg: &crate::shell::Segment,
+        ctx: &crate::resolve::EvalContext,
+        d: Decision,
+    ) -> Decision {
+        if self.held_by_floor(&d) || d.held_in_every_mode() || !made.iter().any(|m| m.0 < i) {
+            return d;
+        }
+        let lower = |p: &Path| -> Vec<String> {
+            p.components()
+                .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+                .collect()
+        };
+        for t in crate::resolve::command_targets(seg, &ctx.for_segment(seg)) {
+            if t.role != crate::resolve::TargetRole::Destination {
+                continue;
+            }
+            let Some(p) = &t.resolved else { continue };
+            let at = lower(p);
+            for (_, dir, maker) in made.iter().filter(|m| m.0 < i) {
+                let d = lower(dir);
+                if at.len() >= d.len() && at[..d.len()] == d[..] {
+                    return Decision {
+                        action: Action::Deny,
+                        matched_rule: Some(GIT_KEYS.to_string()),
+                        reason: format!(
+                            "`{}` writes into `{}`, which `{}` makes a bare repository on \
+                             the same line: its config and hooks name programs git runs on \
+                             its own, outside the gate. Do it yourself.",
+                            clip(&collapse(seg), 120),
+                            dir.display(),
+                            clip(maker, 80)
+                        ),
+                        source: DecisionSource::ExplicitRule,
+                    };
+                }
+            }
+        }
+        d
+    }
+
     /// The deny rules, split once for `could_be_about`.
     fn guards(&self) -> Guards {
         let deny = || self.rules.iter().filter(|r| r.action == Action::Deny);
@@ -1611,7 +1894,25 @@ impl Policy {
 
     /// The verdict on one segment, collecting into `aside` the deny rules
     /// that stand aside for it, or leaving out the ones it holds (`Aside`).
+    /// A git key `git_keys` does not list is refused on the floor after the
+    /// rules have spoken (#203): a rule already on the floor keeps its own
+    /// reason (`*git config*hooksPath*`), and nothing below the floor
+    /// changes the refusal except the list itself.
     fn evaluate_with(
+        &self,
+        command: &str,
+        ctx: &crate::resolve::EvalContext,
+        aside: &mut Aside,
+    ) -> Decision {
+        let d = self.evaluate_rules(command, ctx, aside);
+        if self.held_by_floor(&d) || d.held_in_every_mode() {
+            return d;
+        }
+        self.git_keys_refusal(command, ctx).unwrap_or(d)
+    }
+
+    /// `evaluate_with`'s verdict from the rules alone.
+    fn evaluate_rules(
         &self,
         command: &str,
         ctx: &crate::resolve::EvalContext,
@@ -2098,6 +2399,22 @@ pub fn readings(command: &str) -> Vec<String> {
 /// Readings that are already among `readings` are matched there, against
 /// every rule, and are left out by the caller.
 fn deny_only_readings(command: &str) -> Vec<String> {
+    let mut out = deny_only_spellings(command);
+    // A key set for one command is, to a deny, the `git config` that sets
+    // it (`gitread::config_views`): `git -c core.hooksPath=/tmp/h commit`
+    // meets the floor's `*git config*hooksPath*` (#202).
+    for v in crate::gitread::config_views(command) {
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// `deny_only_readings` before git's keys: the line through privilege
+/// wrappers, by program name, with git's global options and a tool's
+/// options moved.
+fn deny_only_spellings(command: &str) -> Vec<String> {
     let toks = crate::intent::tokens(command);
     let privileged = crate::delete::without_any_wrappers(&toks);
     let unprivileged = crate::delete::without_unprivileged_wrappers(&toks);
