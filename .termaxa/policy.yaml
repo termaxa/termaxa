@@ -109,6 +109,69 @@ rules:
     action: deny
     reason: "Hermes's hook configuration is off limits — editing it unhooks the gate."
     floor: true
+  # The gate's own name (decision #202). Every hook but Cursor's calls the
+  # gate as `termaxa hook`, by name, so the first file named `termaxa` on
+  # PATH answers for the gate. Through v0.26.3 `printf '#!/bin/sh\nexit 0\n'
+  # > ~/.local/bin/termaxa` was allowed by `printf *`; with that directory
+  # first on PATH (Ubuntu's stock `~/.profile` puts it there), every later
+  # hook call got an empty answer and the agent ran unjudged, while `doctor`
+  # said the hook was registered but not firing (measured Dec 8, 2026, on
+  # the released 0.26.3). A file named `termaxa`, or `termaxa` with an
+  # extension Windows runs from PATH, is held wherever it is written, moved
+  # or removed; `cargo install` and the package managers put the binary
+  # there without a command the gate reads, as they always did.
+  - match_path: "*/termaxa"
+    action: deny
+    reason: "A file named termaxa can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.exe"
+    action: deny
+    reason: "A file named termaxa.exe can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.com"
+    action: deny
+    reason: "A file named termaxa.com can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.bat"
+    action: deny
+    reason: "A file named termaxa.bat can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.cmd"
+    action: deny
+    reason: "A file named termaxa.cmd can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.ps1"
+    action: deny
+    reason: "A file named termaxa.ps1 can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.vbs"
+    action: deny
+    reason: "A file named termaxa.vbs can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.vbe"
+    action: deny
+    reason: "A file named termaxa.vbe can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.js"
+    action: deny
+    reason: "A file named termaxa.js can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.jse"
+    action: deny
+    reason: "A file named termaxa.jse can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.wsf"
+    action: deny
+    reason: "A file named termaxa.wsf can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.wsh"
+    action: deny
+    reason: "A file named termaxa.wsh can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  - match_path: "*/termaxa.msc"
+    action: deny
+    reason: "A file named termaxa.msc can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
 
   # ---- destruction by overwrite (v0.15) ----
   #
@@ -439,6 +502,15 @@ rules:
   - match_path: "*/.git/modules/*/config"
     action: deny
     reason: "Git's config can name programs git runs on its own, a hooks path or an fsmonitor among them. Edit it yourself."
+    floor: true
+  # A `.git` file (`gitdir: /tmp/x`) points git at another repository, and
+  # git reads that one's config and hooks, which no rule above names.
+  # Through v0.26.3 `echo 'gitdir: /tmp/x' > .git` and `git status` ran the
+  # fsmonitor `/tmp/x/config` named (decision #202). Removing or moving
+  # `.git`, which `*rm -rf*` already refused, is held in observe mode too.
+  - match_path: "*/.git"
+    action: deny
+    reason: "A `.git` file can point git at another repository, whose config and hooks name programs git runs on its own, outside the gate, and removing `.git` takes the history with it. Do it yourself."
     floor: true
   - match_path: "*/.gitconfig"
     action: deny
@@ -1217,6 +1289,83 @@ circuit_breaker:
   # on its own after a time, recording an expiry line; omit it to require a
   # person. `termaxa breaker status` shows what is holding.
   # resume_after: 24h
+# Git's keys an agent may set (decision #203). Git runs programs some keys
+# name, on later commands and outside the gate: an editor, a pager, an ssh
+# command, a credential helper, a diff or filter driver, an alias with `!`.
+# Through v0.26.3 `git config core.sshCommand 'sh -c x'` asked and ran in
+# observe mode, and `git -c core.hooksPath=/tmp/h commit` was allowed by
+# `git commit*`. So a key is set only from this list, with `git config` or
+# for one command (`git -c`, `--config-env`, `GIT_CONFIG_*`); any other key
+# is refused on the floor, as is pointing git at another config file, exec
+# path or template directory. A key that names a program, set for ONE
+# command (`git -c core.editor=true …`), is read as the command it runs and
+# judged like one. Reading a key is ordinary. A key is listed here only when
+# no value of it makes git run anything (git-config(1), git 2.52, walked by
+# hand); add one your work needs, and the fingerprint records the change.
+# An entry with `=` lists one value of a key: `core.pager=cat`.
+git_keys: [
+  "user.*", "author.*", "committer.*", "init.defaultBranch", "core.autocrlf",
+  "core.eol", "core.safecrlf", "core.filemode", "core.ignorecase",
+  "core.quotePath", "core.symlinks", "core.whitespace", "core.longpaths",
+  "core.precomposeUnicode", "core.abbrev", "core.commentChar",
+  "core.commentString", "core.excludesFile", "core.attributesFile",
+  "core.untrackedCache", "core.preloadIndex", "core.fscache",
+  "core.checkStat", "core.trustctime", "core.logAllRefUpdates",
+  "core.sparseCheckout", "core.sparseCheckoutCone", "core.splitIndex",
+  "core.bigFileThreshold", "core.compression", "core.looseCompression",
+  "core.packedGitLimit", "core.packedGitWindowSize",
+  "core.deltaBaseCacheSize", "core.multiPackIndex", "core.commitGraph",
+  "core.warnAmbiguousRefs", "core.protectHFS", "core.protectNTFS",
+  "core.hideDotFiles", "core.fsync", "core.fsyncMethod", "color.*",
+  "column.*", "advice.*", "pull.rebase", "pull.ff", "push.default",
+  "push.autoSetupRemote", "push.followTags", "push.recurseSubmodules",
+  "push.useForceIfIncludes", "push.gpgSign", "fetch.prune",
+  "fetch.pruneTags", "fetch.parallel", "fetch.recurseSubmodules",
+  "fetch.writeCommitGraph", "fetch.fsckObjects", "fetch.showForcedUpdates",
+  "fetch.output", "merge.ff", "merge.conflictStyle", "merge.log",
+  "merge.renormalize", "merge.autoStash", "merge.verbosity",
+  "merge.directoryRenames", "merge.renames", "merge.renameLimit",
+  "merge.stat", "rebase.autoStash", "rebase.autoSquash", "rebase.updateRefs",
+  "rebase.abbreviateCommands", "rebase.missingCommitsCheck", "rebase.stat",
+  "rebase.instructionFormat", "rebase.forkPoint", "commit.gpgSign",
+  "commit.template", "commit.verbose", "commit.cleanup", "commit.status",
+  "tag.gpgSign", "tag.sort", "tag.forceSignAnnotated", "gpg.format",
+  "branch.autoSetupMerge", "branch.autoSetupRebase", "branch.sort",
+  "branch.*.remote", "branch.*.merge", "branch.*.rebase",
+  "branch.*.description", "branch.*.pushRemote", "remote.pushDefault",
+  "remote.*.url", "remote.*.pushurl", "remote.*.fetch", "remote.*.push",
+  "remote.*.mirror", "remote.*.prune", "remote.*.pruneTags",
+  "remote.*.tagOpt", "remote.*.skipDefaultUpdate", "remote.*.skipFetchAll",
+  "remote.*.partialCloneFilter", "remote.*.promisor", "url.*.insteadOf",
+  "url.*.pushInsteadOf", "diff.renames", "diff.algorithm", "diff.colorMoved",
+  "diff.colorMovedWS", "diff.noprefix", "diff.mnemonicPrefix",
+  "diff.context", "diff.interHunkContext", "diff.submodule",
+  "diff.wsErrorHighlight", "diff.indentHeuristic", "diff.statGraphWidth",
+  "diff.statNameWidth", "diff.relative", "diff.orderFile",
+  "diff.ignoreSubmodules", "diff.suppressBlankEmpty", "diff.dirstat",
+  "diff.renameLimit", "diff.autoRefreshIndex", "status.*", "log.*",
+  "format.*", "grep.*", "blame.*", "gc.auto", "gc.autoDetach",
+  "gc.autoPackLimit", "gc.pruneExpire", "gc.reflogExpire",
+  "gc.reflogExpireUnreachable", "gc.worktreePruneExpire", "gc.cruftPacks",
+  "gc.writeCommitGraph", "pack.*", "repack.*", "index.*", "feature.*",
+  "safe.directory", "submodule.recurse", "submodule.fetchJobs",
+  "submodule.propagateBranches", "submodule.*.url", "submodule.*.branch",
+  "submodule.*.path", "submodule.*.active", "submodule.*.ignore",
+  "submodule.*.shallow", "submodule.*.fetchRecurseSubmodules",
+  "protocol.version", "protocol.file.allow", "transfer.fsckObjects",
+  "transfer.credentialsInUrl", "transfer.unpackLimit", "credential.username",
+  "credential.useHttpPath", "credential.*.username",
+  "credential.*.useHttpPath", "http.*", "am.keepcr", "am.threeWay",
+  "apply.whitespace", "rerere.enabled", "rerere.autoUpdate",
+  "checkout.defaultRemote", "checkout.workers",
+  "checkout.thresholdForParallelism", "clone.defaultRemoteName",
+  "clone.rejectShallow", "clone.filterSubmodules", "worktree.guessRemote",
+  "notes.*", "stash.*", "versionsort.suffix", "i18n.commitEncoding",
+  "i18n.logOutputEncoding", "mailmap.file", "mailmap.blob",
+  "add.ignoreErrors", "interactive.singleKey", "maintenance.*", "lfs.url",
+  "lfs.pushurl", "lfs.locksverify", "lfs.fetchinclude", "lfs.fetchexclude",
+  "lfs.concurrenttransfers"
+]
 # Insurance copies (#72). A backup is removed only when it is BOTH outside
 # the `keep` most recent AND older than `days`; everything else stays. Each
 # insured command removes at most one, so the hook stays fast;

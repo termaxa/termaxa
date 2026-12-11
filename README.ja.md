@@ -10,6 +10,8 @@
 
 **十秒で試せます：** [play.termaxa.com](https://play.termaxa.com) では、使い捨てのプロジェクトで本物の門番が動きます。**インストール：** `brew install termaxa/tap/termaxa` または `cargo install termaxa`。
 
+Termaxa は [Black Hat Asia 2027 の Arsenal](https://blackhat.com/asia/arsenal/schedule/index.html#termaxa-see-what-an-ai-coding-agents-command-would-destroy-before-it-runs-59054) に選ばれました（2027年3月2日・3日、シンガポール、マリーナベイ・サンズ）。
+
 <img src="https://termaxa.com/termaxa-claude-code-v2.gif" alt="Claude Code 自身の承認をオフにした実際のセッション：エージェントは scratch/ を調べ、rm -rf ./scratch を試み、Termaxa のフックが理由と、削除されるはずだった 12 個のファイルを示して止める。エージェントはそれを迂回しようとしない" width="800">
 
 *承認をオフにした実際の Claude Code セッション。調べるコマンドは通り、`rm -rf` は理由と影響範囲を添えて止まり、エージェントは迂回しません。Claude Code 2.1.283 で録画。*
@@ -295,7 +297,7 @@ ran with no copy: 5
 
 **Enforce** が既定です。確認は確認を求め、拒否は拒否し、実行の前に保険をかけます。
 
-**Observe**（`mode: observe`、`termaxa init --observe`、または一台のマシンだけに効かせる `TERMAXA_MODE=observe`）は、すべてを実行し、強制していたら何をしたかを、保険も含めて記録します。フックは黙っているので、エージェント自身の確認プロンプトは変わりません。例外は floor です。`floor: true` が付いた 92 個のスターターのルールは、どちらのモードでも強制されます。保険をかけられないコマンドも同じです。対象は、門番自身の設定と状態（v0.21.3 以降は書き込みが着地するパスで止め、v0.21.4 以降は `cd` のあとでも止めます。それらのファイルを読むのは普通の作業です）、v0.23.0 以降は Claude Code のプラグイン（`.claude/plugins/` の下への書き込みと、`claude plugin disable`・`uninstall`・`remove`）、マシン本体とその復旧ポイント、復旧の手段がないコマンドです：`rm -rf /`、`mkfs`、デバイスへの `dd`、シャドウコピーの削除、`drop database`、データベースのリセット、`kubectl delete`、`terraform destroy`、`docker system prune`、`find -delete`。コピーの予算を超える削除は保険をかけられないため止まります。ただし、ビルドで作り直せるディレクトリ（プロジェクト内の `node_modules`、`.next`、`dist`、`target`、`.venv` とその仲間）は別で、observe モードでは何もコピーせずに実行されます。その中のものは、どれも唯一のコピーではないからです。v0.20 より前に書いたポリシーには floor の印がありません。決して緩めないルールに `floor: true` を足すか、[`examples/policy.yaml`](examples/policy.yaml) から 92 個を取ってください。設計と計測：[docs/observe-mode.md](docs/observe-mode.md)。
+**Observe**（`mode: observe`、`termaxa init --observe`、または一台のマシンだけに効かせる `TERMAXA_MODE=observe`）は、すべてを実行し、強制していたら何をしたかを、保険も含めて記録します。フックは黙っているので、エージェント自身の確認プロンプトは変わりません。例外は floor です。`floor: true` が付いた 106 個のスターターのルールは、どちらのモードでも強制されます。保険をかけられないコマンドも同じです。対象は、門番自身の設定と状態（v0.21.3 以降は書き込みが着地するパスで止め、v0.21.4 以降は `cd` のあとでも止めます。それらのファイルを読むのは普通の作業です）、v0.23.0 以降は Claude Code のプラグイン（`.claude/plugins/` の下への書き込みと、`claude plugin disable`・`uninstall`・`remove`）、マシン本体とその復旧ポイント、復旧の手段がないコマンドです：`rm -rf /`、`mkfs`、デバイスへの `dd`、シャドウコピーの削除、`drop database`、データベースのリセット、`kubectl delete`、`terraform destroy`、`docker system prune`、`find -delete`。コピーの予算を超える削除は保険をかけられないため止まります。ただし、ビルドで作り直せるディレクトリ（プロジェクト内の `node_modules`、`.next`、`dist`、`target`、`.venv` とその仲間）は別で、observe モードでは何もコピーせずに実行されます。その中のものは、どれも唯一のコピーではないからです。v0.20 より前に書いたポリシーには floor の印がありません。決して緩めないルールに `floor: true` を足すか、[`examples/policy.yaml`](examples/policy.yaml) から 106 個を取ってください。設計と計測：[docs/observe-mode.md](docs/observe-mode.md)。
 
 **Supervised**（Unix）は、判断の権限を移します。あなたとして動くデーモンがすべての判断を下し、エージェントは、監査ログを読めず、バックアップを編集できず、ポリシーを変更できず、スーパーバイザーを止められない、もう一つのアカウントで動きます。拒否するのはコードではなく、オペレーティングシステムだからです。
 
@@ -350,7 +352,7 @@ circuit_breaker:
   threshold: 2
 ```
 
-`init` が書き出すスターターには 295 個のルールがあります。内訳は許可 174、確認 14、拒否 107 で、うち 92 が floor です。ネイティブのファイルツール（Claude Code の `Write`、Cursor の `Delete`、Codex の `apply_patch`、Hermes の `write_file` と `patch`）は、同じパスのルールで、対象によって判定されます。門番自身のファイルは、読めるけれども、エージェントが気づかれずに書き換えることはできないルールで守られています。`doctor` がフィンガープリントを報告します。`unrecognised: deny` と `backup_failure: deny` は、無人で動かすときの二つのスイッチです。
+`init` が書き出すスターターには 309 個のルールがあります。内訳は許可 174、確認 14、拒否 121 で、うち 106 が floor です。ネイティブのファイルツール（Claude Code の `Write`、Cursor の `Delete`、Codex の `apply_patch`、Hermes の `write_file` と `patch`）は、同じパスのルールで、対象によって判定されます。門番自身のファイルは、読めるけれども、エージェントが気づかれずに書き換えることはできないルールで守られています。`doctor` がフィンガープリントを報告します。`unrecognised: deny` と `backup_failure: deny` は、無人で動かすときの二つのスイッチです。
 
 ## アーキテクチャ
 
@@ -427,7 +429,7 @@ Termaxa は 1.0 より前の版です。実際に動き、テストされてい�
 
 ## コントリビュート
 
-Rust 2021、本番コードは約 31,900 行、テストは約 33,400 行、Linux 上のテストは 845 件、CI は Linux、macOS、Windows で動きます。`cargo fmt`、`cargo clippy -- -D warnings`、`cargo test` が関門で、門番のルールは門番自身にも適用されます。ここでは意見より計測が勝ちます。判定を変える変更には、それを示すフィクスチャを付けてください。
+Rust 2021、本番コードは約 34,200 行、テストは約 34,400 行、Linux 上のテストは 870 件、CI は Linux、macOS、Windows で動きます。`cargo fmt`、`cargo clippy -- -D warnings`、`cargo test` が関門で、門番のルールは門番自身にも適用されます。ここでは意見より計測が勝ちます。判定を変える変更には、それを示すフィクスチャを付けてください。
 
 ## セキュリティ
 
