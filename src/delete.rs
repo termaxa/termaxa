@@ -4230,18 +4230,36 @@ mod walk_tests {
         assert!(is_checkout(&tmp.path().join(".claude/worktrees/wt")));
         assert!(!is_checkout(&tmp.path().join("a")));
         let mut budget = WalkBudget::new();
+        let call = std::time::Instant::now();
         let found = files_under(tmp.path(), &mut budget);
-        assert_eq!(
-            found,
-            vec![".env", "z.txt", ".claude/settings.json", "a/b.txt"]
-        );
-        assert!(!budget.capped);
+        let took = call.elapsed();
+        let expected = vec![".env", "z.txt", ".claude/settings.json", "a/b.txt"];
+        // The walk is real I/O and its budget is real time, so on a busy
+        // machine it can stop early; it stops in the same order, and only
+        // once the budget's time has gone (see the test below).
+        if budget.capped {
+            assert!(took >= MAX_TIME, "stopped after {took:?}: {found:?}");
+            assert!(
+                found.len() <= expected.len() && found[..] == expected[..found.len()],
+                "{found:?}"
+            );
+        } else {
+            assert_eq!(found, expected);
+        }
     }
 
     /// Past the budget the walk stops and says so. The time that counts is
     /// time spent walking: a reading that waited on git before its first
     /// walk has its whole budget left, and one that has walked for the whole
     /// budget has none.
+    ///
+    /// The walk itself is real I/O, timed by a real clock. On Dec 13, 2026,
+    /// in a Windows gate where the other unit tests ran in parallel, the walk
+    /// of this one-file tree came back empty: it had taken longer than the
+    /// budget. So "waiting is not walking" is asserted as what it means, that
+    /// a budget made long before its walk records no more than the walk
+    /// took, and what the walk finds is asserted when the walk took less
+    /// than the budget, as it does on an idle machine.
     #[test]
     fn a_walk_past_the_budget_says_it_stopped() {
         let tmp = TempTree::new("walk-capped");
@@ -4253,9 +4271,18 @@ mod walk_tests {
 
         let mut waited = WalkBudget::new();
         std::thread::sleep(MAX_TIME + std::time::Duration::from_millis(50));
+        let call = std::time::Instant::now();
         let found = files_under(tmp.path(), &mut waited);
-        assert_eq!(found, vec!["d/f0"], "waiting is not walking");
-        assert!(!waited.capped);
+        let took = call.elapsed();
+        assert!(
+            waited.walked <= took,
+            "waiting is not walking: {:?} recorded for a walk of {took:?}",
+            waited.walked
+        );
+        if took < MAX_TIME {
+            assert_eq!(found, vec!["d/f0"], "a walk inside its budget reads it all");
+            assert!(!waited.capped);
+        }
 
         let mut walked = WalkBudget::new();
         walked.walked = MAX_TIME + std::time::Duration::from_millis(1);
