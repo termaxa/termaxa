@@ -475,10 +475,11 @@ rules:
   # .git/config` and `echo … >> ~/.bashrc` were allowed by `echo *` and
   # `printf *`, and a Write tool's write there got no answer. As paths they
   # are judged where a write lands, in any spelling the reading resolves and
-  # through the native write tools, and reads are left alone. A hook
-  # manager's tracked files (`.husky/`, `.pre-commit-config.yaml`,
-  # `lefthook.yml`) are project files that show in the diff, as the dev
-  # loop's are, and are not here.
+  # through the native write tools, and reads are left alone. A write into
+  # the directory `core.hooksPath` points git at (husky's `.husky`) is
+  # judged as one into `.git/hooks`. A hook manager's tracked config
+  # (`.pre-commit-config.yaml`, `lefthook.yml`) is a project file that shows
+  # in the diff, as the dev loop's are, and is not here.
   - match_path: "*/.git/hooks/*"
     action: deny
     reason: "A git hook runs on its own at the next commit, outside the gate. Write it yourself."
@@ -486,6 +487,33 @@ rules:
   - match_path: "*/.git/modules/*/hooks/*"
     action: deny
     reason: "A git hook runs on its own at the next commit, outside the gate. Write it yourself."
+    floor: true
+  # What a hook manager runs at the next commit from files no diff shows:
+  # husky's own startup file, which it runs before every hook in every
+  # repository that uses it (`~/.config/husky/init.sh` from husky 9,
+  # `~/.huskyrc` before), and lefthook's local config and scripts, which
+  # its docs keep out of git. Through v0.26.4 `echo … >>
+  # ~/.config/husky/init.sh` and `printf … > lefthook-local.yml` were
+  # allowed by `echo *` and `printf *` (Dec 12, 2026).
+  - match_path: "*/.config/husky/*"
+    action: deny
+    reason: "husky runs this file before every git hook, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "~/.huskyrc"
+    action: deny
+    reason: "husky runs this file before every git hook, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/lefthook-local.*"
+    action: deny
+    reason: "lefthook runs the commands its local config names at the next commit, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.lefthook-local.*"
+    action: deny
+    reason: "lefthook runs the commands its local config names at the next commit, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.lefthook-local/*"
+    action: deny
+    reason: "lefthook runs the scripts its local config names at the next commit, outside the gate. Edit them yourself."
     floor: true
   - match_path: "*/.git/config"
     action: deny
@@ -1127,6 +1155,18 @@ rules:
     reason: "Writing to or removing an SSH key or config."
     floor: true
   - match_path: "*/id_rsa*"
+    action: deny
+    reason: "Writing to or removing an SSH private key."
+    floor: true
+  - match_path: "*/id_ed25519*"
+    action: deny
+    reason: "Writing to or removing an SSH private key."
+    floor: true
+  - match_path: "*/id_ecdsa*"
+    action: deny
+    reason: "Writing to or removing an SSH private key."
+    floor: true
+  - match_path: "*/id_dsa*"
     action: deny
     reason: "Writing to or removing an SSH private key."
     floor: true

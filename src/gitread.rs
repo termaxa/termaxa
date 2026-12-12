@@ -1032,6 +1032,131 @@ pub fn bare_layout(dir: &Path) -> bool {
         && dir.join("refs").is_dir()
 }
 
+/// The path `p` would be inside the git directory's `hooks` when it is in
+/// the directory `core.hooksPath` points git at instead: a hook manager's
+/// own (husky's `.husky`, or `.husky/_` from husky 9, whose scripts run the
+/// file of the hook's name beside it), where a hook written runs on the next
+/// commit outside the gate, as one in `.git/hooks` does. So the floor's rule
+/// on `.git/hooks/*` names a write there as it names one into `.git/hooks`. On
+/// 0.26.3 `echo x > .husky/pre-commit` was allowed by `echo *` in a
+/// repository whose hooks git ran from `.husky` (Dec 8, 2026).
+///
+/// The key is read as git reads it for the repository that holds `p`: the
+/// system's file, the user's two, the repository's own and its worktree's,
+/// the last one set winning; a relative value is from the top of the work
+/// tree, where git runs hooks. A path in no repository is read against the
+/// user's and the system's key alone, when it names a directory by `~` or
+/// from the root. An `include.path` is not followed, and a repository's key
+/// that names a directory outside its work tree is read only for paths in
+/// a repository. `None` when `p` is in a `.git` directory or the key is not
+/// set.
+pub fn hooks_view(p: &Path) -> Option<PathBuf> {
+    if inside_dot_git(p) {
+        return None;
+    }
+    let hooks_path = |files: &[PathBuf]| {
+        files
+            .iter()
+            .flat_map(|f| config_file_keys(f))
+            .filter(|(k, _)| k == "core.hookspath")
+            .filter_map(|(_, v)| v)
+            .next_back()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let mut files: Vec<PathBuf> = Vec::new();
+    if cfg!(unix) {
+        files.push(PathBuf::from("/etc/gitconfig"));
+    }
+    if let Some(home) = crate::delete::home_dir() {
+        let xdg = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|x| x.is_absolute())
+            .unwrap_or_else(|| home.join(".config"));
+        files.push(xdg.join("git").join("config"));
+        files.push(home.join(".gitconfig"));
+    }
+    let repo = p.ancestors().skip(1).take(64).find_map(|d| {
+        let dot = d.join(".git");
+        if dot.is_dir() {
+            Some((d.to_path_buf(), dot))
+        } else if dot.is_file() {
+            named_in(&dot, "gitdir:").map(|g| (d.to_path_buf(), g))
+        } else {
+            None
+        }
+    });
+    match repo {
+        Some((work, git)) => {
+            let common = named_in(&git.join("commondir"), "");
+            files.extend(common.iter().map(|c| c.join("config")));
+            files.push(git.join("config"));
+            files.push(git.join("config.worktree"));
+            let dir = crate::delete::resolve_path_in(&hooks_path(&files)?, &work);
+            let rest = in_hooks_dir(p, &dir)?;
+            Some(common.unwrap_or(git).join("hooks").join(rest))
+        }
+        // In no repository: the user's or the system's key, when it names a
+        // directory every repository's hooks come from.
+        None => {
+            let v = hooks_path(&files)?;
+            if !(v.starts_with('~') || Path::new(&v).is_absolute()) {
+                return None;
+            }
+            let dir = crate::delete::resolve_path_in(&v, Path::new("/"));
+            let rest = in_hooks_dir(p, &dir)?;
+            Some(Path::new("/").join(".git").join("hooks").join(rest))
+        }
+    }
+}
+
+/// The hooks git knows by name (githooks(5), git 2.52).
+const HOOK_NAMES: [&str; 28] = [
+    "applypatch-msg",
+    "pre-applypatch",
+    "post-applypatch",
+    "pre-commit",
+    "pre-merge-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+    "pre-rebase",
+    "post-checkout",
+    "post-merge",
+    "pre-push",
+    "pre-receive",
+    "update",
+    "proc-receive",
+    "post-receive",
+    "post-update",
+    "reference-transaction",
+    "push-to-checkout",
+    "pre-auto-gc",
+    "post-rewrite",
+    "sendemail-validate",
+    "fsmonitor-watchman",
+    "p4-changelist",
+    "p4-prepare-changelist",
+    "p4-post-changelist",
+    "p4-pre-submit",
+    "post-index-change",
+];
+
+/// What of `p` is in the hooks directory `dir`: its path below `dir`; or,
+/// when `dir` is named `_`, as husky 9 lays it out (`.husky/_`), the name of
+/// a file of a hook's name beside it, which the script of that name in `dir`
+/// runs (`.husky/pre-commit`).
+fn in_hooks_dir(p: &Path, dir: &Path) -> Option<PathBuf> {
+    if let Ok(rest) = p.strip_prefix(dir) {
+        return Some(rest.to_path_buf());
+    }
+    let beside = dir
+        .parent()
+        .filter(|_| dir.file_name().is_some_and(|n| n == "_"))?;
+    let name = p.file_name()?.to_str()?;
+    (p.parent() == Some(beside) && HOOK_NAMES.contains(&name)).then(|| PathBuf::from(name))
+}
+
 /// Whether a path goes through a `.git` directory.
 pub fn inside_dot_git(p: &Path) -> bool {
     p.components().any(|c| c.as_os_str() == ".git")
@@ -1457,6 +1582,69 @@ pub fn config_views(segment: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A path in the directory `core.hooksPath` points git at reads as one
+    /// in the git directory's `hooks`; with the key unset, or for a path
+    /// elsewhere, nothing does.
+    #[test]
+    fn the_directory_core_hooks_path_names_reads_as_the_hooks_directory() {
+        let mut env = crate::testutil::TestEnv::new("gitread-hooks-path");
+        let home = env.root().join("u");
+        std::fs::create_dir_all(&home).unwrap();
+        env.set_var("HOME", &home);
+        env.set_var("USERPROFILE", &home);
+        env.set_var("XDG_CONFIG_HOME", home.join(".config"));
+        let repo = env.root().join("repo");
+        let git = repo.join(".git");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::create_dir_all(repo.join(".husky").join("_")).unwrap();
+        let hook = repo.join(".husky").join("pre-commit");
+        assert_eq!(hooks_view(&hook), None, "the key is not set");
+
+        std::fs::write(git.join("config"), "[core]\n\thooksPath = .husky\n").unwrap();
+        assert_eq!(
+            hooks_view(&hook),
+            Some(git.join("hooks").join("pre-commit"))
+        );
+        assert_eq!(hooks_view(&repo.join("src").join("main.rs")), None);
+        // A path in `.git` is the floor's to name as it stands.
+        assert_eq!(hooks_view(&git.join("hooks").join("pre-push")), None);
+
+        // husky 9 points git at `.husky/_`, whose scripts run the file of the
+        // hook's name beside it: both are hooks, and nothing else there is.
+        std::fs::write(git.join("config"), "[core]\n\thooksPath = .husky/_\n").unwrap();
+        let shim = repo.join(".husky").join("_").join("pre-commit");
+        assert_eq!(
+            hooks_view(&shim),
+            Some(git.join("hooks").join("pre-commit"))
+        );
+        assert_eq!(
+            hooks_view(&hook),
+            Some(git.join("hooks").join("pre-commit"))
+        );
+        assert_eq!(hooks_view(&repo.join(".husky").join("README.md")), None);
+        assert_eq!(hooks_view(&repo.join("pre-commit")), None);
+
+        // The user's key names a directory every repository's hooks come
+        // from, read for a path in no repository too; the repository's own
+        // key, set last, wins for paths in it.
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[core]\n\thooksPath = ~/.githooks\n",
+        )
+        .unwrap();
+        let shared = home.join(".githooks").join("pre-push");
+        assert_eq!(
+            hooks_view(&shared),
+            Some(Path::new("/").join(".git").join("hooks").join("pre-push"))
+        );
+        assert_eq!(
+            hooks_view(&shim),
+            Some(git.join("hooks").join("pre-commit"))
+        );
+        std::fs::write(git.join("config"), "[core]\n\tbare = false\n").unwrap();
+        assert_eq!(hooks_view(&shim), None, "the user's key names ~/.githooks");
+    }
 
     fn commands(segment: &str) -> Vec<String> {
         programs(segment).into_iter().map(|n| n.command).collect()

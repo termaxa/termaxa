@@ -2705,6 +2705,15 @@ pub fn option_write_targets(head: &str, args: &[String]) -> Vec<String> {
         }
         "curl" => out.extend(curl_writes(args)),
         "wget" => out.extend(wget_writes(args)),
+        // `perl -i`, `patch` and `ssh-keygen -f` write a file their words
+        // name. Through 0.26.4 nothing read where, so `perl -pi -e '…'
+        // ~/.bashrc`, `patch ~/.bashrc fix.diff` and `ssh-keygen -f
+        // ~/.ssh/authorized_keys …` asked by the default and ran in observe
+        // mode, where the floor's path rules would have held them (measured
+        // on 0.26.3, Dec 8, and on 0.26.4, Dec 12, 2026).
+        "perl" => out.extend(perl_in_place(args)),
+        "patch" | "gpatch" => out.extend(patch_writes(args)),
+        "ssh-keygen" => out.extend(ssh_keygen_writes(args)),
         "psql" => {
             let mut i = 0;
             while i < args.len() {
@@ -2816,14 +2825,55 @@ fn joined_under(dir: Option<&String>, name: &str) -> String {
     }
 }
 
+/// The short options of one word, read as getopt-style programs bundle
+/// them (`-fsSLo FILE`, `-qO FILE`): each letter in turn, until one in
+/// `with_value`, which takes the rest of the word, or the next word when it
+/// is the last letter. `i` is moved past a value taken from the next word.
+fn short_options(args: &[String], i: &mut usize, with_value: &str) -> Vec<(char, Option<String>)> {
+    let letters: Vec<char> = args[*i].chars().skip(1).collect();
+    let mut out = Vec::new();
+    for (j, &c) in letters.iter().enumerate() {
+        if with_value.contains(c) {
+            let value = if j + 1 < letters.len() {
+                Some(letters[j + 1..].iter().collect())
+            } else {
+                *i += 1;
+                args.get(*i).cloned()
+            };
+            out.push((c, value));
+            break;
+        }
+        out.push((c, None));
+    }
+    out
+}
+
+/// The files a curl `--write-out` format sends its output to from that
+/// point on, `%output{FILE}` or `%output{>>FILE}` (curl 8.3 and later).
+fn write_out_files(format: &str) -> Vec<String> {
+    format
+        .split("%output{")
+        .skip(1)
+        .filter_map(|rest| rest.split('}').next())
+        .map(|name| name.strip_prefix(">>").unwrap_or(name))
+        .filter(|name| !name.is_empty())
+        .map(String::from)
+        .collect()
+}
+
 /// The files `curl` writes: `-o`/`--output`, the URL's own name with `-O`,
-/// both under `--output-dir`, and the headers, cookies and traces it is told
-/// to keep.
+/// both under `--output-dir`, the headers, cookies, caches and traces it is
+/// told to keep, and the files a `--write-out` format names. Short options
+/// bundle as curl reads them: `-fsSLo FILE` is `-o FILE` and `-sD FILE`
+/// keeps the headers. Through 0.26.4 a bundle was not read, so `curl -fsSLo
+/// ~/.local/bin/termaxa URL` asked and ran in observe mode where `curl -o`
+/// was refused (Dec 12, 2026). A file named only in a config curl reads
+/// (`-K`, `~/.curlrc`) is not read.
 fn curl_writes(args: &[String]) -> Vec<String> {
+    // Short options that take a value, from curl's own option table.
+    const WITH_VALUE: &str = "ACDEFHKPQTUXYbcdehmortuwxyz";
     const KEEPS: [&str; 10] = [
-        "-D",
         "--dump-header",
-        "-c",
         "--cookie-jar",
         "--trace",
         "--trace-ascii",
@@ -2831,6 +2881,8 @@ fn curl_writes(args: &[String]) -> Vec<String> {
         "--etag-save",
         "--libcurl",
         "--hsts",
+        "--alt-svc",
+        "--ssl-sessions",
     ];
     let mut outputs: Vec<String> = Vec::new();
     let mut kept: Vec<String> = Vec::new();
@@ -2840,18 +2892,12 @@ fn curl_writes(args: &[String]) -> Vec<String> {
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        if a == "-o" || a == "--output" {
-            if let Some(v) = args.get(i + 1) {
-                outputs.push(v.clone());
-            }
-            i += 2;
-            continue;
-        }
-        if let Some(v) = a.strip_prefix("--output=") {
+        if a == "--output" {
+            outputs.extend(args.get(i + 1).cloned());
+            i += 1;
+        } else if let Some(v) = a.strip_prefix("--output=") {
             outputs.push(v.to_string());
-        } else if a.len() > 2 && a.starts_with("-o") && !a.starts_with("--") {
-            outputs.push(a[2..].to_string());
-        } else if matches!(a, "-O" | "--remote-name" | "--remote-name-all") {
+        } else if matches!(a, "--remote-name" | "--remote-name-all") {
             remote_name = true;
         } else if a == "--output-dir" {
             dir = args.get(i + 1).cloned();
@@ -2859,10 +2905,25 @@ fn curl_writes(args: &[String]) -> Vec<String> {
         } else if let Some(v) = a.strip_prefix("--output-dir=") {
             dir = Some(v.to_string());
         } else if KEEPS.contains(&a) {
-            if let Some(v) = args.get(i + 1) {
-                kept.push(v.clone());
-            }
+            kept.extend(args.get(i + 1).cloned());
             i += 1;
+        } else if a == "--write-out" {
+            kept.extend(
+                args.get(i + 1)
+                    .map(|w| write_out_files(w))
+                    .unwrap_or_default(),
+            );
+            i += 1;
+        } else if a.len() > 1 && a.starts_with('-') && !a.starts_with("--") {
+            for (c, value) in short_options(args, &mut i, WITH_VALUE) {
+                match (c, value) {
+                    ('o', Some(v)) => outputs.push(v),
+                    ('O', _) => remote_name = true,
+                    ('D' | 'c', Some(v)) => kept.push(v),
+                    ('w', Some(v)) => kept.extend(write_out_files(&v)),
+                    _ => {}
+                }
+            }
         } else if a.contains("://") && !a.starts_with('-') {
             urls.push(a.to_string());
         }
@@ -2875,53 +2936,399 @@ fn curl_writes(args: &[String]) -> Vec<String> {
         .iter()
         .map(|o| joined_under(dir.as_ref(), o))
         .chain(kept)
+        .filter(|f| f.as_str() != "-")
         .collect()
 }
 
+/// What a wget option or a `-e` command sets that names a file wget
+/// writes, by the name wget's own table gives the command.
+#[derive(Clone, Copy, PartialEq)]
+enum WgetFile {
+    Document,
+    Directory,
+    DefaultPage,
+    Kept,
+}
+
+/// A wget command (`-e NAME=VALUE`, or a line of a wgetrc) that names a file
+/// wget writes. wget reads the name with `_` and `-` taken out and case
+/// ignored, so `output_document`, `output-document` and `OutputDocument`
+/// are one command.
+fn wget_command(name: &str) -> Option<WgetFile> {
+    let key: String = name
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-'))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    Some(match key.as_str() {
+        "outputdocument" => WgetFile::Document,
+        "dirprefix" => WgetFile::Directory,
+        "defaultpage" => WgetFile::DefaultPage,
+        "logfile" | "savecookies" | "rejectedlog" | "hstsfile" => WgetFile::Kept,
+        _ => return None,
+    })
+}
+
 /// The files `wget` writes: `-O`/`--output-document`, or else each URL's
-/// own name under `-P`/`--directory-prefix`, and the log `-o` and `-a`
-/// keep.
+/// own name under `-P`/`--directory-prefix` (`index.html`, or the
+/// `--default-page`, for a URL that ends in a directory); the log `-o` and
+/// `-a` keep; the cookies, the rejected-URL log and the HSTS cache it is
+/// told to save; and each of these set by a `-e` command. Short options
+/// bundle as wget reads them: `-qO FILE` is `-O FILE`, and `-n` takes the
+/// letters after it (`-nv`). Through 0.26.4 a bundle, `-e` and the saved
+/// files were not read, so `wget -qO ~/.local/bin/termaxa URL` asked and ran
+/// in observe mode where `wget -O` was refused (Dec 12, 2026). A file named
+/// only in what wget reads (`-i`, `--config`, `~/.wgetrc`) or by the server
+/// (`-r`) is not read.
 fn wget_writes(args: &[String]) -> Vec<String> {
+    // Short options that take a value, from wget's own option table.
+    const WITH_VALUE: &str = "ABDIOPQRTUXaeilnotw";
     let mut document: Option<String> = None;
     let mut dir: Option<String> = None;
-    let mut logs: Vec<String> = Vec::new();
+    let mut default_page: Option<String> = None;
+    let mut kept: Vec<String> = Vec::new();
     let mut urls: Vec<String> = Vec::new();
+    let mut set = |what: WgetFile, value: String| match what {
+        WgetFile::Document => document = Some(value),
+        WgetFile::Directory => dir = Some(value),
+        WgetFile::DefaultPage => default_page = Some(value),
+        WgetFile::Kept => kept.push(value),
+    };
+    let execute = |command: &str| {
+        let (name, value) = command.split_once('=')?;
+        Some((wget_command(name.trim())?, value.trim().to_string()))
+    };
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        if a == "-O" || a == "--output-document" {
-            document = args.get(i + 1).cloned();
-            i += 2;
-            continue;
-        }
-        if let Some(v) = a.strip_prefix("--output-document=") {
-            document = Some(v.to_string());
-        } else if a.len() > 2 && a.starts_with("-O") && !a.starts_with("--") {
-            document = Some(a[2..].to_string());
-        } else if a == "-P" || a == "--directory-prefix" {
-            dir = args.get(i + 1).cloned();
-            i += 1;
-        } else if let Some(v) = a.strip_prefix("--directory-prefix=") {
-            dir = Some(v.to_string());
-        } else if matches!(a, "-o" | "--output-file" | "-a" | "--append-output") {
-            if let Some(v) = args.get(i + 1) {
-                logs.push(v.clone());
+        if a.starts_with("--") {
+            let (name, inline) = match a.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (a, None),
+            };
+            let what = match name {
+                "--output-document" => Some(WgetFile::Document),
+                "--directory-prefix" => Some(WgetFile::Directory),
+                "--default-page" => Some(WgetFile::DefaultPage),
+                "--output-file" | "--append-output" | "--save-cookies" | "--rejected-log"
+                | "--hsts-file" => Some(WgetFile::Kept),
+                "--execute" => None,
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            let value = match inline {
+                Some(v) => Some(v),
+                None => {
+                    i += 1;
+                    args.get(i).cloned()
+                }
+            };
+            match (what, value) {
+                (Some(w), Some(v)) => set(w, v),
+                (None, Some(v)) => {
+                    if let Some((w, v)) = execute(&v) {
+                        set(w, v);
+                    }
+                }
+                _ => {}
             }
-            i += 1;
-        } else if a.contains("://") && !a.starts_with('-') {
+        } else if a.len() > 1 && a.starts_with('-') {
+            for (c, value) in short_options(args, &mut i, WITH_VALUE) {
+                let Some(v) = value else { continue };
+                match c {
+                    'O' => set(WgetFile::Document, v),
+                    'P' => set(WgetFile::Directory, v),
+                    'o' | 'a' => set(WgetFile::Kept, v),
+                    'e' => {
+                        if let Some((w, v)) = execute(&v) {
+                            set(w, v);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if a.contains("://") {
             urls.push(a.to_string());
         }
         i += 1;
     }
+    let page = default_page.unwrap_or_else(|| "index.html".to_string());
     let mut out: Vec<String> = match document {
         Some(d) => vec![d],
         None => urls
             .iter()
-            .filter_map(|u| url_file_name(u))
+            .map(|u| url_file_name(u).unwrap_or_else(|| page.clone()))
             .map(|n| joined_under(dir.as_ref(), &n))
             .collect(),
     };
-    out.extend(logs);
+    out.extend(kept);
+    out.retain(|f| f.as_str() != "-");
+    out
+}
+
+/// The files `perl -i` edits in place: every operand after the program,
+/// which is `-e`'s or `-E`'s code or, with neither, the first operand (the
+/// program file). Switches bundle (`-pi`, `-lpi`, `-pi.bak`): `-i` takes the
+/// rest of its word as the backup suffix, so `-pie` is `-p -i` with the
+/// suffix `e`, as perl reads it; `-e`/`-E` take the rest of the word or the
+/// next one as code; `-0` takes the octal or `x` hex digits after it and `-l` the octal ones; `-I`, `-M`,
+/// `-m`, `-x`, `-d`, `-D`, `-F` and `-C` take the rest of the word, and the
+/// first three the next word when nothing follows. Without `-i` nothing is
+/// written.
+fn perl_in_place(args: &[String]) -> Vec<String> {
+    let mut in_place = false;
+    let mut code = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if a == "-" || !a.starts_with('-') {
+            break;
+        }
+        let s: Vec<char> = a[1..].chars().collect();
+        let mut takes_next = false;
+        let mut j = 0;
+        while j < s.len() {
+            match s[j] {
+                'i' => {
+                    in_place = true;
+                    break;
+                }
+                'e' | 'E' => {
+                    code = true;
+                    takes_next = j + 1 == s.len();
+                    break;
+                }
+                'I' | 'M' | 'm' => {
+                    takes_next = j + 1 == s.len();
+                    break;
+                }
+                'x' | 'd' | 'D' | 'F' | 'C' => break,
+                '0' => {
+                    j += 1;
+                    if j < s.len() && matches!(s[j], 'x' | 'X') {
+                        j += 1;
+                        while j < s.len() && s[j].is_ascii_hexdigit() {
+                            j += 1;
+                        }
+                    } else {
+                        while j < s.len() && s[j].is_digit(8) {
+                            j += 1;
+                        }
+                    }
+                }
+                'l' => {
+                    j += 1;
+                    while j < s.len() && s[j].is_digit(8) {
+                        j += 1;
+                    }
+                }
+                _ => j += 1,
+            }
+        }
+        i += if takes_next { 2 } else { 1 };
+    }
+    if !in_place || i >= args.len() {
+        return Vec::new();
+    }
+    let rest = &args[i..];
+    let files = if code { rest } else { &rest[1..] };
+    files
+        .iter()
+        .filter(|f| f.as_str() != "-")
+        .cloned()
+        .collect()
+}
+
+/// The files `patch` names it writes: the original-file operand (the first),
+/// or `-o FILE` in its place, and the reject file (`-r FILE`), each under
+/// `-d DIR` when one is given; a dry run (`--dry-run`, BSD's `-C`) writes
+/// nothing. The files named only inside the diff are not read here.
+fn patch_writes(args: &[String]) -> Vec<String> {
+    // Short options that take a value, attached or as the next word.
+    const WITH_VALUE: &str = "BDdFgioprVYz";
+    let mut operands: Vec<String> = Vec::new();
+    let mut output: Option<String> = None;
+    let mut reject: Option<String> = None;
+    let mut dir: Option<String> = None;
+    let mut dry = false;
+    let mut i = 0;
+    let mut options = true;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if options && a == "--" {
+            options = false;
+        } else if options && matches!(a, "--dry-run" | "--check" | "-C") {
+            dry = true;
+        } else if options && a.starts_with("--") {
+            let (name, value) = match a.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (a, None),
+            };
+            let takes = matches!(
+                name,
+                "--output"
+                    | "--reject-file"
+                    | "--directory"
+                    | "--input"
+                    | "--strip"
+                    | "--fuzz"
+                    | "--backup-prefix"
+                    | "--prefix"
+                    | "--basename-prefix"
+                    | "--suffix"
+                    | "--ifdef"
+                    | "--get"
+                    | "--version-control"
+                    | "--quoting-style"
+                    | "--read-only"
+            );
+            let value = if takes && value.is_none() {
+                i += 1;
+                args.get(i).cloned()
+            } else {
+                value
+            };
+            match name {
+                "--output" => output = value,
+                "--reject-file" => reject = value,
+                "--directory" => dir = value,
+                _ => {}
+            }
+        } else if options && a.len() > 1 && a.starts_with('-') {
+            let s: Vec<char> = a[1..].chars().collect();
+            let mut j = 0;
+            while j < s.len() {
+                let c = s[j];
+                if WITH_VALUE.contains(c) {
+                    let value = if j + 1 < s.len() {
+                        Some(s[j + 1..].iter().collect::<String>())
+                    } else {
+                        i += 1;
+                        args.get(i).cloned()
+                    };
+                    match c {
+                        'o' => output = value,
+                        'r' => reject = value,
+                        'd' => dir = value,
+                        _ => {}
+                    }
+                    break;
+                }
+                j += 1;
+            }
+        } else {
+            operands.push(a.to_string());
+        }
+        i += 1;
+    }
+    let mut out: Vec<String> = Vec::new();
+    if dry {
+        return out;
+    }
+    match output {
+        Some(o) => out.push(o),
+        None => out.extend(operands.first().cloned()),
+    }
+    out.extend(reject);
+    let under = |p: String| match dir.as_ref() {
+        Some(d) if !p.starts_with('/') && !p.starts_with('~') && p != "-" => {
+            format!("{}/{}", d.trim_end_matches('/'), p)
+        }
+        _ => p,
+    };
+    out.into_iter().map(under).collect()
+}
+
+/// Where `ssh-keygen` writes a file `-f` names: the key and its `.pub` when it
+/// makes a key, the file itself when it changes it in place (`-p` and `-c`
+/// rewrite a key, `-R` and `-H` a known_hosts file and its `.old` copy, `-k`
+/// a revocation list), a certificate beside each public key it signs (`-s`)
+/// and a `.sig` beside each file `-Y sign` signs. A mode that only reads
+/// (`-l`, `-y`, `-r`, `-F`, `-B`, `-L`, `-Q`, `-e`, `-i`, `-D`, `-Y` but sign)
+/// writes nothing there; `-T` and `-G` name a file written in any mode.
+fn ssh_keygen_writes(args: &[String]) -> Vec<String> {
+    // Options that take a value, attached or as the next word.
+    const WITH_VALUE: &str = "abCDEFfGIJjmMNnOPRrSsTtVwYzZ";
+    let mut file: Option<String> = None;
+    let mut outputs: Vec<String> = Vec::new();
+    let mut operands: Vec<String> = Vec::new();
+    let mut reads = false;
+    let mut changes = false;
+    let mut backup = false;
+    let mut signs = false;
+    let mut sign_data = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a.len() > 1 && a.starts_with('-') && a != "--" {
+            let s: Vec<char> = a[1..].chars().collect();
+            let mut j = 0;
+            while j < s.len() {
+                let c = s[j];
+                if WITH_VALUE.contains(c) {
+                    let value = if j + 1 < s.len() {
+                        Some(s[j + 1..].iter().collect::<String>())
+                    } else {
+                        i += 1;
+                        args.get(i).cloned()
+                    };
+                    match c {
+                        'f' => file = value,
+                        'T' | 'G' => outputs.extend(value),
+                        'Y' => {
+                            reads = true;
+                            sign_data = value.as_deref() == Some("sign");
+                        }
+                        'F' | 'D' | 'r' => reads = true,
+                        'R' => {
+                            changes = true;
+                            backup = true;
+                        }
+                        's' => signs = true,
+                        _ => {}
+                    }
+                    break;
+                }
+                match c {
+                    'l' | 'y' | 'B' | 'L' | 'Q' | 'e' | 'i' => reads = true,
+                    'H' => {
+                        changes = true;
+                        backup = true;
+                    }
+                    'p' | 'c' | 'k' => changes = true,
+                    _ => {}
+                }
+                j += 1;
+            }
+        } else if a != "--" {
+            operands.push(a.to_string());
+        }
+        i += 1;
+    }
+    let mut out = outputs;
+    if signs {
+        for k in &operands {
+            let stem = k.strip_suffix(".pub").unwrap_or(k);
+            out.push(format!("{stem}-cert.pub"));
+        }
+    } else if sign_data {
+        out.extend(operands.iter().map(|d| format!("{d}.sig")));
+    } else if !reads {
+        if let Some(f) = file {
+            if backup {
+                out.push(format!("{f}.old"));
+            } else if !changes {
+                out.push(format!("{f}.pub"));
+            }
+            out.push(f);
+        }
+    }
     out
 }
 
@@ -3142,6 +3549,140 @@ fn has_unexpanded_var(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// curl and wget name what they write in a bundle of short options, as
+    /// each reads its own (`-fsSLo FILE`, `-qO FILE`), and in the files they
+    /// are told to keep: headers, cookies, caches, a `--write-out` file and
+    /// what a wget `-e` command sets. A value is never read as an option.
+    #[test]
+    fn curl_and_wget_name_what_they_write_in_a_bundle_of_options() {
+        let w = |head: &str, line: &str| {
+            let args: Vec<String> = line.split_whitespace().map(String::from).collect();
+            option_write_targets(head, &args)
+        };
+        let u = "https://example.com/t";
+        // curl: `-o` last in a bundle takes the next word, or the rest.
+        assert_eq!(w("curl", &format!("-fsSLo out {u}")), vec!["out"]);
+        assert_eq!(w("curl", &format!("-Lo out {u}")), vec!["out"]);
+        assert_eq!(w("curl", &format!("-sSLoout {u}")), vec!["out"]);
+        assert_eq!(w("curl", &format!("-fsSL {u} -o out")), vec!["out"]);
+        assert_eq!(
+            w("curl", "-fsSLO https://example.com/tool --output-dir bin"),
+            vec!["bin/tool"]
+        );
+        assert_eq!(w("curl", "-sO https://example.com/tool"), vec!["tool"]);
+        assert_eq!(
+            w("curl", &format!("-sD h.txt -c jar.txt {u}")),
+            vec!["h.txt", "jar.txt"]
+        );
+        assert_eq!(
+            w(
+                "curl",
+                &format!("-s --alt-svc svc.txt --ssl-sessions s.bin {u}")
+            ),
+            vec!["svc.txt", "s.bin"]
+        );
+        assert_eq!(
+            w(
+                "curl",
+                &format!("-sw %output{{>>log.txt}}%{{http_code}} {u}")
+            ),
+            vec!["log.txt"]
+        );
+        // `-d` takes the next word as its data, `-o` and all; `-` is stdout.
+        assert!(w("curl", &format!("-sd -o {u}")).is_empty());
+        assert!(w("curl", &format!("-so - {u}")).is_empty());
+        assert!(w("curl", &format!("-fsSL {u}")).is_empty());
+        // wget: `-O` in a bundle, `-n` taking its letters, `-e` commands.
+        assert_eq!(w("wget", &format!("-qO out {u}")), vec!["out"]);
+        assert_eq!(w("wget", &format!("-qOout {u}")), vec!["out"]);
+        assert_eq!(w("wget", &format!("-nv -O out {u}")), vec!["out"]);
+        assert_eq!(
+            w("wget", "-qP bin https://example.com/tool"),
+            vec!["bin/tool"]
+        );
+        assert_eq!(
+            w("wget", &format!("-e output_document=out {u}")),
+            vec!["out"]
+        );
+        assert_eq!(
+            w("wget", &format!("--execute=OutputDocument=out {u}")),
+            vec!["out"]
+        );
+        assert_eq!(
+            w("wget", "-qe dir-prefix=bin https://example.com/tool"),
+            vec!["bin/tool"]
+        );
+        assert_eq!(
+            w(
+                "wget",
+                "-P home --default-page=.bashrc https://example.com/"
+            ),
+            vec!["home/.bashrc"]
+        );
+        assert_eq!(
+            w("wget", &format!("-q --save-cookies jar.txt {u}")),
+            vec!["t", "jar.txt"]
+        );
+        assert_eq!(
+            w(
+                "wget",
+                &format!("--rejected-log=r.csv --hsts-file h.db -O out {u}")
+            ),
+            vec!["out", "r.csv", "h.db"]
+        );
+        assert!(w("wget", &format!("-qO- {u}")).is_empty());
+        assert!(w("wget", &format!("-q -e robots=off -O - {u}")).is_empty());
+    }
+
+    /// `perl -i`, `patch` and `ssh-keygen` name the files they write in their
+    /// words, read as each program reads its own options.
+    #[test]
+    fn perl_in_place_patch_and_ssh_keygen_name_what_they_write() {
+        let w = |head: &str, line: &str| {
+            let args: Vec<String> = line.split_whitespace().map(String::from).collect();
+            option_write_targets(head, &args)
+        };
+        // perl: the files after the code, or after the program file.
+        assert_eq!(w("perl", "-pi -e s/a/b/ f1 f2"), vec!["f1", "f2"]);
+        assert_eq!(w("perl", "-i.bak -pe s/a/b/ f1"), vec!["f1"]);
+        assert_eq!(w("perl", "-i -p -e s/a/b/ -- f1"), vec!["f1"]);
+        assert_eq!(w("perl", "-0777 -pi -e s/a/b/g f1"), vec!["f1"]);
+        assert_eq!(w("perl", "-lpi -e s/a/b/ f1"), vec!["f1"]);
+        assert_eq!(w("perl", "-pe's/a/b/' -i f1"), vec!["f1"]);
+        // `-pie` is `-p -i` with the suffix `e`: the next word is the program.
+        assert_eq!(w("perl", "-pie s/a/b/ f1"), vec!["f1"]);
+        assert_eq!(w("perl", "-pi fix.pl f1 f2"), vec!["f1", "f2"]);
+        assert_eq!(w("perl", "-I lib -pi -e s/a/b/ f1"), vec!["f1"]);
+        // Without `-i` perl writes nothing it names.
+        assert!(w("perl", "-ne print f1").is_empty());
+        assert!(w("perl", "-le print").is_empty());
+        assert!(w("perl", "script.pl f1").is_empty());
+        // patch: the original file, or `-o` in its place, and the reject file.
+        assert_eq!(w("patch", "f1 fix.diff"), vec!["f1"]);
+        assert_eq!(w("patch", "-p1 -o out.txt f1 fix.diff"), vec!["out.txt"]);
+        assert_eq!(w("patch", "--output=out.txt f1"), vec!["out.txt"]);
+        assert_eq!(w("patch", "-r rej.txt f1 fix.diff"), vec!["f1", "rej.txt"]);
+        assert_eq!(w("patch", "-d sub f1 fix.diff"), vec!["sub/f1"]);
+        assert_eq!(w("patch", "-i fix.diff f1"), vec!["f1"]);
+        assert!(w("patch", "-p1 -i fix.diff").is_empty());
+        assert!(w("patch", "--dry-run f1 fix.diff").is_empty());
+        // ssh-keygen: a new key and its `.pub`, a file changed in place, a
+        // certificate beside a signed key; nothing for a mode that reads.
+        assert_eq!(w("ssh-keygen", "-t ed25519 -f k -N x"), vec!["k.pub", "k"]);
+        assert_eq!(w("ssh-keygen", "-qf k -t rsa"), vec!["k.pub", "k"]);
+        assert_eq!(w("ssh-keygen", "-p -f k"), vec!["k"]);
+        assert_eq!(w("ssh-keygen", "-R host -f kh"), vec!["kh.old", "kh"]);
+        assert_eq!(w("ssh-keygen", "-s ca -I id u.pub"), vec!["u-cert.pub"]);
+        assert_eq!(
+            w("ssh-keygen", "-Y sign -f k -n file data.txt"),
+            vec!["data.txt.sig"]
+        );
+        assert!(w("ssh-keygen", "-l -f k.pub").is_empty());
+        assert!(w("ssh-keygen", "-y -f k").is_empty());
+        assert!(w("ssh-keygen", "-F host -f kh").is_empty());
+        assert!(w("ssh-keygen", "-t ed25519").is_empty());
+    }
+
     #[test]
     fn the_files_an_option_writes_are_named() {
         let w = |head: &str, args: &[&str]| {
