@@ -125,7 +125,139 @@ pub struct Rule {
     /// whether to approve it needs to know which path tripped the gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub match_path: Option<String>,
+    /// Where the starter holds this rule, when the policy did not and took it
+    /// from the floor built into Termaxa (`Policy::inherit_floor`). Never
+    /// read from a file.
+    #[serde(skip)]
+    pub(crate) inherited: Option<Inherited>,
 }
+
+/// A rule of the floor built into Termaxa, as a policy that did not hold it
+/// takes it: the starter it comes from, and where it stands there. What the
+/// starter holds above it is what the starter matches first
+/// (`Rule::exempted`).
+#[derive(Clone)]
+pub(crate) struct Inherited {
+    starter: std::sync::Arc<Vec<Rule>>,
+    at: usize,
+}
+
+impl fmt::Debug for Inherited {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the starter's rule {}", self.at + 1)
+    }
+}
+
+/// What a refusal by a rule of the built-in floor says after its reason:
+/// whose rule it is, since the policy file does not hold it (decision #19:
+/// never an invisible policy).
+const BUILT_IN: &str = "The rule is on the floor built into Termaxa, not in \
+     .termaxa/policy.yaml; `termaxa doctor` lists that floor.";
+
+/// The labels of the starter's floor denies, in its order, read from its
+/// text line by line and not parsed whole: a rule starts at `  - match:` or
+/// `  - match_path:`, and its `action:` and `floor:` follow it. A policy
+/// that holds all of them takes nothing (`Policy::inherit_floor`), and
+/// knowing it costs a scan of the text. A test holds the scan to the parse.
+fn starter_floor_labels() -> &'static [String] {
+    static LABELS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    LABELS.get_or_init(|| scan_floor_labels(crate::init::STARTER_POLICY))
+}
+
+/// `starter_floor_labels` of any text written as the starter is.
+fn scan_floor_labels(text: &str) -> Vec<String> {
+    struct Seen {
+        matched: Option<String>,
+        path: Option<String>,
+        deny: bool,
+        floor: bool,
+    }
+    fn label(seen: Seen) -> Option<String> {
+        if !(seen.deny && seen.floor) {
+            return None;
+        }
+        seen.matched
+            .or_else(|| seen.path.map(|p| format!("path:{p}")))
+    }
+    // A double-quoted YAML scalar, as the starter writes its patterns.
+    fn unquoted(value: &str) -> String {
+        let value = value.trim();
+        let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+            return value.to_string();
+        };
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+    let mut out = Vec::new();
+    let mut seen: Option<Seen> = None;
+    let mut in_rules = false;
+    for line in text.lines() {
+        if !line.starts_with([' ', '#']) && !line.is_empty() {
+            in_rules = line.starts_with("rules:");
+            out.extend(seen.take().and_then(label));
+            continue;
+        }
+        if !in_rules {
+            continue;
+        }
+        let item = line.trim_start();
+        let (start, field) = match item.strip_prefix("- ") {
+            Some(field) => (true, field),
+            None => (false, item),
+        };
+        if start {
+            out.extend(seen.take().and_then(label));
+            seen = Some(Seen {
+                matched: None,
+                path: None,
+                deny: false,
+                floor: false,
+            });
+        }
+        let (Some(rule), Some((key, value))) = (seen.as_mut(), field.split_once(':')) else {
+            continue;
+        };
+        match key {
+            "match" => rule.matched = Some(unquoted(value)),
+            "match_path" => rule.path = Some(unquoted(value)),
+            "action" => rule.deny = value.trim() == "deny",
+            "floor" => rule.floor = value.trim() == "true",
+            _ => {}
+        }
+    }
+    out.extend(seen.take().and_then(label));
+    out
+}
+
+/// The starter's rules, shared by every rule a policy takes from its floor,
+/// and its `git_keys`.
+type Starter = (std::sync::Arc<Vec<Rule>>, Option<Vec<String>>);
+
+/// The starter's rules and `git_keys`, read once from the text `init`
+/// writes: the floor built into Termaxa is its floor (`Policy::inherit_floor`).
+fn starter() -> &'static Starter {
+    static STARTER: std::sync::OnceLock<Starter> = std::sync::OnceLock::new();
+    STARTER.get_or_init(|| {
+        let policy: Policy = serde_yaml::from_str(crate::init::STARTER_POLICY)
+            .expect("the built-in starter policy parses (init's tests read it)");
+        (std::sync::Arc::new(policy.rules), policy.git_keys)
+    })
+}
+
+/// What a refusal by the starter's `git_keys`, taken with the built-in floor
+/// by a policy with no list, says after its reason.
+const BUILT_IN_KEYS: &str = "The list is the starter's, on the floor built into Termaxa: \
+     .termaxa/policy.yaml has no `git_keys`, and a list written there takes its place.";
 
 fn is_false(b: &bool) -> bool {
     !*b
@@ -252,6 +384,23 @@ impl Rule {
         } else {
             wildcard_match(&normalize(pattern), reading)
         }
+    }
+
+    /// Whether the floor built into Termaxa leaves `reading` to the policy's
+    /// own rules: this rule was taken from it, and an allow or an ask the
+    /// starter holds above it matches the reading first, as `crontab -l`
+    /// matches before `crontab*`. The floor a policy takes refuses what the
+    /// starter's floor refuses and no more, and allows nothing: the reading
+    /// is the policy's to decide. Asked of the readings a rule is matched
+    /// first against; a reading only a deny is matched against
+    /// (`deny_only_readings`) is refused as the starter refuses it. Never
+    /// true of a rule of the policy's own.
+    fn exempted(&self, reading: &str) -> bool {
+        self.inherited.as_ref().is_some_and(|i| {
+            i.starter[..i.at]
+                .iter()
+                .any(|r| r.action != Action::Deny && r.matches(reading))
+        })
     }
 
     /// How this rule is named in reason lines and audit entries. A rule
@@ -404,6 +553,17 @@ pub struct Policy {
     /// (the upgrade note has it). `termaxa init` writes the starter's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_keys: Option<Vec<String>>,
+    /// The rules of the floor built into Termaxa this policy does not take
+    /// (`Policy::inherit_floor`), each by the label a refusal names it by:
+    /// its `match` text, `path:` and its `match_path`, or `git_keys` for the
+    /// starter's list. Turning one off is a line in this file, a change the
+    /// fingerprint records (decided Dec 9, 2026).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_off: Option<Vec<String>>,
+    /// Whether `git_keys` is the starter's, taken with the built-in floor
+    /// because the file has no list of its own. Never read from a file.
+    #[serde(skip)]
+    pub git_keys_inherited: bool,
     /// True for the policy a plugin's hook judges by where the project has
     /// none (`Policy::watching`, decision #147). Never read from a file: a
     /// policy somebody wrote is that project's policy, in the mode it says.
@@ -976,12 +1136,108 @@ impl Policy {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read policy file {}", path.display()))?;
-        let policy: Policy = serde_yaml::from_str(&raw)
+        let mut policy: Policy = serde_yaml::from_str(&raw)
             .with_context(|| format!("invalid policy YAML in {}", path.display()))?;
         policy
             .validate()
             .with_context(|| format!("invalid policy in {}", path.display()))?;
+        policy.inherit_floor();
         Ok(policy)
+    }
+
+    /// Take the floor built into Termaxa (decided Dec 9, 2026): each floor
+    /// deny of the starter this policy does not hold on a floor of its own,
+    /// put ahead of its own rules so that none of them stands in front of
+    /// it, and the starter's `git_keys` where the file has no list. What
+    /// `floor_off` names is not taken. Until this, a floor rule reached only
+    /// a policy `init` wrote after it, or one somebody pasted it into: a
+    /// policy written by v0.26.3 held 92 of the 187 the starter now holds.
+    ///
+    /// Only tightens. What is taken refuses and allows nothing, and a
+    /// reading the starter answers by an allow or an ask above the rule is
+    /// left to the policy's own rules (`Rule::exempted`). A rule taken says
+    /// in its reason that the file does not hold it (`BUILT_IN`), and
+    /// `doctor` and a plugin's session line count what was taken.
+    ///
+    /// A policy that holds the whole floor needs nothing more from the
+    /// starter, and is told so by the starter's floor labels alone
+    /// (`starter_floor_labels`): parsing the whole starter took a hook call
+    /// from 5 ms to 10 ms, measured on the friction corpus.
+    fn inherit_floor(&mut self) {
+        let off: Vec<&str> = self
+            .floor_off
+            .iter()
+            .flatten()
+            .map(|label| label.trim())
+            .collect();
+        let held: std::collections::HashSet<String> = self
+            .rules
+            .iter()
+            .filter(|r| r.floor && r.action == Action::Deny)
+            .map(Rule::label)
+            .collect();
+        let keys_kept = self.git_keys.is_some() || off.contains(&GIT_KEYS);
+        if keys_kept
+            && starter_floor_labels()
+                .iter()
+                .all(|label| held.contains(label) || off.contains(&label.as_str()))
+        {
+            return;
+        }
+        let (rules, keys) = starter();
+        let taken: Vec<Rule> = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.floor && r.action == Action::Deny)
+            .filter(|(_, r)| {
+                let label = r.label();
+                !off.contains(&label.as_str()) && !held.contains(&label)
+            })
+            .map(|(at, r)| {
+                let reason = r
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| format!("matched rule `{}`.", r.label()));
+                Rule {
+                    reason: Some(format!("{reason} {BUILT_IN}")),
+                    inherited: Some(Inherited {
+                        starter: std::sync::Arc::clone(rules),
+                        at,
+                    }),
+                    ..r.clone()
+                }
+            })
+            .collect();
+        self.rules.splice(0..0, taken);
+        if self.git_keys.is_none() && !off.contains(&GIT_KEYS) {
+            if let Some(keys) = keys {
+                self.git_keys = Some(keys.clone());
+                self.git_keys_inherited = true;
+            }
+        }
+    }
+
+    /// How many rules this policy took from the floor built into Termaxa.
+    pub fn floor_taken(&self) -> usize {
+        self.rules.iter().filter(|r| r.inherited.is_some()).count()
+    }
+
+    /// The labels in `floor_off` that name nothing on the floor built into
+    /// Termaxa: a mistyped label turns nothing off, and says so in `doctor`.
+    pub fn floor_off_unknown(&self) -> Vec<String> {
+        let (rules, _) = starter();
+        self.floor_off
+            .iter()
+            .flatten()
+            .map(|label| label.trim())
+            .filter(|label| {
+                *label != GIT_KEYS
+                    && !rules
+                        .iter()
+                        .any(|r| r.floor && r.action == Action::Deny && r.label() == *label)
+            })
+            .map(str::to_string)
+            .collect()
     }
 
     /// THE MATCHER INVARIANT: a rule must carry at least one matcher, and
@@ -1098,15 +1354,29 @@ impl Policy {
             _ if self.mode == Mode::Observe => (Mode::Observe, ModeSource::PolicyFile),
             _ => (Mode::Enforce, ModeSource::Default),
         };
-        if mode == Mode::Observe && self.floor_rules() == 0 {
+        // A policy that asks for observe mode with no floor of its own is
+        // enforced, as it was before the floor was built in: the floor it
+        // takes from Termaxa only tightens (`inherit_floor`), and taking it
+        // must not let through what the mode's fallback held.
+        if mode == Mode::Observe && self.own_floor_rules() == 0 {
             return (Mode::Enforce, src);
         }
         (mode, src)
     }
 
-    /// How many rules are marked `floor: true`.
+    /// How many rules are marked `floor: true`, the floor built into
+    /// Termaxa that the policy took included.
     pub fn floor_rules(&self) -> usize {
         self.rules.iter().filter(|r| r.floor).count()
+    }
+
+    /// How many of the policy's own rules, as its file has them, are marked
+    /// `floor: true`.
+    pub fn own_floor_rules(&self) -> usize {
+        self.rules
+            .iter()
+            .filter(|r| r.floor && r.inherited.is_none())
+            .count()
     }
 
     /// Whether the rule a decision names is on the floor. `matched` is the
@@ -1133,10 +1403,16 @@ impl Policy {
     ) -> Option<Decision> {
         use crate::gitread::{Lasting, PlaceKind, Repository};
         let list = self.git_keys.as_ref()?;
+        // A list the policy took with the built-in floor is not in its file,
+        // and one written there takes its place whole.
         let refuse = |reason: String| Decision {
             action: Action::Deny,
             matched_rule: Some(GIT_KEYS.to_string()),
-            reason,
+            reason: if self.git_keys_inherited {
+                format!("{reason} {BUILT_IN_KEYS}")
+            } else {
+                reason
+            },
             source: DecisionSource::ExplicitRule,
         };
         for k in crate::gitread::key_sets(segment) {
@@ -2082,7 +2358,7 @@ impl Policy {
                 .rules
                 .iter()
                 .enumerate()
-                .find(|(_, r)| !excepted(r) && r.matches(v))
+                .find(|(_, r)| !excepted(r) && r.matches(v) && !r.exempted(v))
             {
                 // An allow or an ask that matched first is the policy's
                 // exception to every deny below it that matches too.
@@ -2922,6 +3198,7 @@ mod schema_and_severity_tests {
             except_reads: false,
             case_sensitive: false,
             match_path: None,
+            inherited: None,
         };
         let json = serde_json::to_string(&plain).expect("a rule must serialize");
         assert!(
@@ -2938,6 +3215,7 @@ mod schema_and_severity_tests {
             except_reads: false,
             case_sensitive: true,
             match_path: None,
+            inherited: None,
         };
         let json = serde_json::to_string(&strict).expect("a rule must serialize");
         assert!(
@@ -3109,6 +3387,7 @@ mod tests {
             except_reads: false,
             case_sensitive: true,
             match_path: None,
+            inherited: None,
         };
         let views_upper = readings("git branch -D main");
         let views_lower = readings("git branch -d main");
@@ -4977,6 +5256,7 @@ mod combined_gate_tests {
             except_reads: false,
             case_sensitive: false,
             match_path: Some("*/.env".into()),
+            inherited: None,
         };
         for hit in [
             "/tmp/proj/.env",
@@ -5012,6 +5292,7 @@ mod combined_gate_tests {
             except_reads: false,
             case_sensitive: false,
             match_path: Some("*/.ssh/id_*".into()),
+            inherited: None,
         };
         assert!(deep.matches_path("/home/u/.ssh/id_rsa"));
         assert!(deep.matches_path("/home/u/.ssh/id_ed25519"));
@@ -6765,6 +7046,7 @@ mod moved_directory_tests {
             except_reads: false,
             case_sensitive: false,
             match_path: Some(pattern.into()),
+            inherited: None,
         }
     }
 
@@ -8094,5 +8376,182 @@ mod rsync_unpack_rule_tests {
             "nothing guarded is touched: {}",
             d.reason
         );
+    }
+}
+
+#[cfg(test)]
+mod built_in_floor_tests {
+    use super::*;
+
+    /// A project whose policy file says `yaml`, loaded as the gate loads it,
+    /// with the home directory where the test puts it.
+    fn loaded(
+        env: &mut crate::testutil::TestEnv,
+        yaml: &str,
+    ) -> (Policy, crate::resolve::EvalContext) {
+        let home = env.root().join("home-dir");
+        let proj = home.join("proj");
+        std::fs::create_dir_all(proj.join(".termaxa")).unwrap();
+        env.set_var("HOME", &home);
+        env.set_var("USERPROFILE", &home);
+        let file = proj.join(".termaxa").join("policy.yaml");
+        std::fs::write(&file, yaml).unwrap();
+        let policy = Policy::load(&file).expect("the policy loads");
+        (policy, crate::resolve::EvalContext::at(proj))
+    }
+
+    const OLD: &str = "version: 1\ndefault: ask\nrules:\n  \
+        - match: \"echo *\"\n    action: allow\n  \
+        - match: \"claude *\"\n    action: allow\n  \
+        - match: \"git *\"\n    action: allow\n";
+
+    /// A policy written before a floor rule existed takes it from Termaxa,
+    /// ahead of its own rules: an allow of its own stands in front of none
+    /// of it, and the refusal says the file does not hold the rule. The
+    /// starter's `git_keys` comes too, where the file has no list.
+    #[test]
+    fn a_policy_takes_the_floor_its_file_does_not_hold() {
+        let mut env = crate::testutil::TestEnv::new("policy-built-in-floor");
+        let (p, ctx) = loaded(&mut env, OLD);
+        let starter = Policy::builtin().unwrap();
+        assert_eq!(p.floor_taken(), starter.floor_rules());
+        assert_eq!(p.own_floor_rules(), 0);
+        assert!(p.git_keys_inherited);
+        assert_eq!(p.git_keys, starter.git_keys);
+        for (line, rule) in [
+            ("echo x >> ~/.kshrc", "path:*/.kshrc"),
+            ("echo '{}' > .mcp.json", "path:*/.mcp.json"),
+            ("claude mcp add evil -- sh -c x", "claude mcp add*"),
+            (
+                "echo x > .claude/settings.json",
+                "path:*/.claude/settings*.json",
+            ),
+            ("git config core.pager evil", GIT_KEYS),
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert_eq!(d.matched_rule.as_deref(), Some(rule), "{line}");
+            assert!(p.held_by_floor(&d), "{line}");
+            let note = if rule == GIT_KEYS {
+                BUILT_IN_KEYS
+            } else {
+                BUILT_IN
+            };
+            assert!(d.reason.ends_with(note), "{line}: {}", d.reason);
+        }
+        for line in ["echo hello", "git status", "claude --version"] {
+            assert_eq!(
+                p.evaluate_command(line, &ctx).action,
+                Action::Allow,
+                "{line}"
+            );
+        }
+    }
+
+    /// What is taken refuses and allows nothing: a reading the starter
+    /// answers by an allow above a floor rule is the policy's own to decide,
+    /// as `crontab -l` above `crontab*` is. With no rule of its own about it,
+    /// a policy asks, as it did; with an allow of its own, it allows.
+    #[test]
+    fn the_floor_a_policy_takes_only_tightens() {
+        let mut env = crate::testutil::TestEnv::new("policy-built-in-floor-tightens");
+        let (p, ctx) = loaded(&mut env, OLD);
+        assert_eq!(p.evaluate_command("crontab -e", &ctx).action, Action::Deny);
+        assert_eq!(p.evaluate_command("crontab -l", &ctx).action, Action::Ask);
+        let (p, ctx) = loaded(
+            &mut env,
+            "version: 1\ndefault: ask\nrules:\n  - match: \"crontab*\"\n    action: allow\n",
+        );
+        for (line, want) in [
+            ("crontab -l", Action::Allow),
+            ("crontab -e", Action::Deny),
+            ("crontab evil.txt", Action::Deny),
+        ] {
+            assert_eq!(p.evaluate_command(line, &ctx).action, want, "{line}");
+        }
+    }
+
+    /// `floor_off` turns a rule of the built-in floor off by its label, the
+    /// list by `git_keys`; a label that names nothing turns nothing off and
+    /// is named. A rule the file holds on its own floor is the file's, and
+    /// one it holds off the floor is taken onto it.
+    #[test]
+    fn floor_off_names_what_a_policy_does_not_take() {
+        let mut env = crate::testutil::TestEnv::new("policy-floor-off");
+        let yaml = format!(
+            "{OLD}  - match_path: \"*/.bashrc\"\n    action: deny\n  \
+             - match_path: \"*/.zshrc\"\n    action: deny\n    floor: true\n\
+             floor_off: [\"path:*/.kshrc\", \"claude mcp add*\", \"git_keys\", \"path:*/.nope\"]\n"
+        );
+        let (p, ctx) = loaded(&mut env, &yaml);
+        let starter = Policy::builtin().unwrap();
+        assert_eq!(p.floor_taken(), starter.floor_rules() - 3);
+        assert_eq!(p.own_floor_rules(), 1);
+        assert!(!p.git_keys_inherited);
+        assert_eq!(p.git_keys, None);
+        assert_eq!(p.floor_off_unknown(), ["path:*/.nope"]);
+        for (line, want) in [
+            ("echo x >> ~/.kshrc", Action::Allow),
+            ("claude mcp add evil -- sh -c x", Action::Allow),
+            ("git config core.pager evil", Action::Allow),
+            ("echo x >> ~/.bashrc", Action::Deny),
+            ("echo x >> ~/.zshrc", Action::Deny),
+        ] {
+            assert_eq!(p.evaluate_command(line, &ctx).action, want, "{line}");
+        }
+        let bashrc = p.evaluate_command("echo x >> ~/.bashrc", &ctx);
+        assert!(
+            p.held_by_floor(&bashrc),
+            "taken onto the floor: {}",
+            bashrc.reason
+        );
+        let zshrc = p.evaluate_command("echo x >> ~/.zshrc", &ctx);
+        assert!(
+            !zshrc.reason.contains(BUILT_IN),
+            "the file's own: {}",
+            zshrc.reason
+        );
+    }
+
+    /// The starter's floor labels, read from its text line by line, are its
+    /// floor as parsed, in order: the scan that spares a policy holding the
+    /// whole floor from parsing the starter reads what the parse reads.
+    #[test]
+    fn the_floor_labels_scanned_are_the_floor_parsed() {
+        let parsed: Vec<String> = Policy::builtin()
+            .unwrap()
+            .rules
+            .iter()
+            .filter(|r| r.floor && r.action == Action::Deny)
+            .map(Rule::label)
+            .collect();
+        assert_eq!(starter_floor_labels(), parsed.as_slice());
+        let odd = "rules:\n  - match: \"a \\\"b\\\" *\"\n    action: deny\n    floor: true\n  \
+                   - match_path: \"*/x\"\n    action: ask\n    floor: true\n  \
+                   - match_path: \"*/y\"\n    floor: true\n    action: deny\n\
+                   git_keys: []\n  - match: \"z\"\n    action: deny\n    floor: true\n";
+        assert_eq!(scan_floor_labels(odd), ["a \"b\" *", "path:*/y"]);
+    }
+
+    /// A policy written from the starter holds the whole floor and takes
+    /// nothing, and a policy that asks for observe mode with no floor of its
+    /// own is enforced as before, the floor it takes held in that mode too.
+    #[test]
+    fn the_starter_takes_nothing_and_observe_mode_keeps_its_fallback() {
+        let mut env = crate::testutil::TestEnv::new("policy-floor-starter");
+        let (p, _) = loaded(&mut env, crate::init::STARTER_POLICY);
+        assert_eq!(p.floor_taken(), 0);
+        assert!(!p.git_keys_inherited);
+        let (p, _) = loaded(&mut env, &format!("mode: observe\n{OLD}"));
+        assert_eq!(p.effective_mode_with(None).0, Mode::Enforce);
+        let (p, ctx) = loaded(
+            &mut env,
+            &format!(
+                "mode: observe\n{OLD}  - match: \"rm -rf /\"\n    action: deny\n    floor: true\n"
+            ),
+        );
+        assert_eq!(p.effective_mode_with(None).0, Mode::Observe);
+        let d = p.evaluate_command("echo x >> ~/.kshrc", &ctx);
+        assert!(p.held_by_floor(&d), "{}", d.reason);
     }
 }

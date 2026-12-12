@@ -1881,16 +1881,66 @@ pub(crate) fn plugin_answer(raw_payload: &str) -> Option<Outcome> {
     // project that has no policy, so nothing here is being watched.
     let source = json.get("source").and_then(|s| s.as_str()).unwrap_or("");
     if matches!(source, "clear" | "compact")
-        || crate::paths::resolve_readonly(&dir).is_ok()
         || crate::supervise::detect() == crate::supervise::Mode::Supervised
     {
         return Some(nothing);
     }
+    // A project with a policy is told only of the floor built into Termaxa
+    // that its file does not hold (decided Dec 10, 2026).
+    let said = match crate::paths::resolve_readonly(&dir) {
+        Ok(paths) => match Policy::load(&paths.policy_file())
+            .ok()
+            .and_then(|p| floor_notice(&p))
+        {
+            Some(notice) => notice,
+            None => return Some(nothing),
+        },
+        Err(_) => WATCH_NOTICE.to_string(),
+    };
     Some(Outcome {
-        rendered: Some(json!({ "systemMessage": WATCH_NOTICE }).to_string()),
+        rendered: Some(json!({ "systemMessage": said }).to_string()),
         exit_code: 0,
         audit_seq: None,
     })
+}
+
+/// What a session in a project with a policy is told at its start when
+/// Termaxa holds what the policy file does not: floor rules built into this
+/// version, and the starter's `git_keys` where the file has no list
+/// (`Policy::inherit_floor`). It counts them, names the rules the file turns
+/// off, and says where the list is. `None` when the file holds the whole
+/// floor (decided Dec 10, 2026: the line says what the file alone does
+/// not).
+fn floor_notice(policy: &Policy) -> Option<String> {
+    let taken = policy.floor_taken();
+    let mut held = Vec::new();
+    if taken > 0 {
+        held.push(format!(
+            "{taken} floor rule{}",
+            if taken == 1 { "" } else { "s" }
+        ));
+    }
+    if policy.git_keys_inherited {
+        held.push("the starter's `git_keys` list".to_string());
+    }
+    if held.is_empty() {
+        return None;
+    }
+    let mut notice = format!(
+        "Termaxa holds {} built into this version that .termaxa/policy.yaml does not: \
+         they refuse in every mode, and `termaxa doctor` lists them.",
+        held.join(" and ")
+    );
+    let off: Vec<String> = policy
+        .floor_off
+        .iter()
+        .flatten()
+        .map(|label| format!("`{}`", label.trim()))
+        .collect();
+    if !off.is_empty() {
+        notice.push_str(&format!(" The file turns off {}.", off.join(", ")));
+    }
+    Some(notice)
 }
 
 pub fn run(plugin: bool, hermes: bool) -> Result<()> {
@@ -4169,8 +4219,10 @@ mod tests {
 
     /// The one line a session is told (#147), at its start, to the person:
     /// a `systemMessage` and no decision. Not when the session is one the
-    /// person is already in, not where the project has a policy or a hook
-    /// of its own, and never from a hook that is not a plugin's.
+    /// person is already in, not where the project has a hook of its own,
+    /// and never from a hook that is not a plugin's. Where the project has
+    /// a policy, the line is the floor built into Termaxa that its file does
+    /// not hold, and there is none when the file holds all of it.
     #[test]
     fn a_watched_session_is_told_once_at_its_start() {
         let mut env = crate::testutil::TestEnv::new("hook-watch-notice");
@@ -4216,8 +4268,29 @@ mod tests {
         );
 
         let owned = env.project("owned");
+        let floor = Policy::builtin().unwrap().floor_rules();
+        let out = plugin_answer(&start(&owned, "startup")).expect("a session start is answered");
+        let said: serde_json::Value =
+            serde_json::from_str(&out.rendered.expect("the floor the file does not hold")).unwrap();
+        let line = said["systemMessage"].as_str().expect("a message");
+        assert!(line.contains(&format!("{floor} floor rules")), "{line}");
+        assert!(line.contains("`git_keys`"), "{line}");
+        assert!(line.contains("`termaxa doctor`"), "{line}");
+        for source in ["clear", "compact"] {
+            let out = plugin_answer(&start(&owned, source)).expect("answered with nothing");
+            assert_eq!(out.rendered.as_deref(), None, "{source}");
+        }
+        std::fs::write(
+            owned.join(".termaxa").join("policy.yaml"),
+            crate::init::STARTER_POLICY,
+        )
+        .unwrap();
         let out = plugin_answer(&start(&owned, "startup")).expect("answered with nothing");
-        assert_eq!((out.rendered.as_deref(), out.exit_code), (None, 0));
+        assert_eq!(
+            (out.rendered.as_deref(), out.exit_code),
+            (None, 0),
+            "a file that holds the whole floor is told nothing"
+        );
     }
 
     /// The witness is left where the record goes, so `replay

@@ -56,11 +56,13 @@ pub fn run(dir: &Path) -> Result<i32> {
             println!("{} {}", green("✓"), pf.display());
             match crate::policy::Policy::load(&pf) {
                 Ok(pol) => {
+                    let taken = pol.floor_taken();
                     println!(
                         "  {} rule(s), default {}",
-                        pol.rules.len(),
+                        pol.rules.len() - taken,
                         crate::ui::decision(&pol.default.to_string())
                     );
+                    report_floor(&pol);
                     // Observe mode (decision #108): say the mode and where it
                     // came from, and in observe mode say plainly that nothing
                     // outside the floor is blocked.
@@ -80,7 +82,7 @@ pub fn run(dir: &Path) -> Result<i32> {
                         );
                     } else {
                         let asked =
-                            pol.mode == crate::policy::Mode::Observe && pol.floor_rules() == 0;
+                            pol.mode == crate::policy::Mode::Observe && pol.own_floor_rules() == 0;
                         println!(
                             "  enforce mode ({}){}",
                             from,
@@ -653,6 +655,62 @@ fn report_on_path(on_path: &[PathBuf], exe: Option<&Path>) -> Option<String> {
         );
     }
     problem
+}
+
+/// The floor a policy holds beyond its file (decided Dec 9, 2026): the
+/// rules it took from the floor built into this version, the ones its
+/// `floor_off` turns off, a label there that names nothing, and the
+/// starter's `git_keys` where the file has no list.
+fn report_floor(pol: &crate::policy::Policy) {
+    let taken = pol.floor_taken();
+    if taken > 0 {
+        println!(
+            "  floor: {} rule(s) refuse in every mode, {} of them built into termaxa {} and not in the file:",
+            pol.floor_rules(),
+            taken,
+            env!("CARGO_PKG_VERSION")
+        );
+        let labels: Vec<String> = pol
+            .rules
+            .iter()
+            .filter(|r| r.inherited.is_some())
+            .map(|r| r.label())
+            .collect();
+        let mut line = String::new();
+        for label in labels {
+            if !line.is_empty() && line.len() + label.len() > 90 {
+                println!("    {}", crate::ui::dim(&line));
+                line.clear();
+            }
+            if !line.is_empty() {
+                line.push_str("  ");
+            }
+            line.push_str(&label);
+        }
+        if !line.is_empty() {
+            println!("    {}", crate::ui::dim(&line));
+        }
+    }
+    let off: Vec<String> = pol
+        .floor_off
+        .iter()
+        .flatten()
+        .map(|label| label.trim().to_string())
+        .collect();
+    if !off.is_empty() {
+        println!("  floor_off: {}", off.join(", "));
+    }
+    for label in pol.floor_off_unknown() {
+        println!(
+            "  {} floor_off names `{}`, which is on no floor built into termaxa {}: it turns nothing off",
+            crate::ui::amber("!"),
+            label,
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+    if pol.git_keys_inherited {
+        println!("  git_keys: the starter's list, built in (the file has none)");
+    }
 }
 
 fn report_fingerprint(

@@ -143,11 +143,12 @@ switch, a merge, a pull or `git stash pop` can replace a hook config, and
 the floor does not see it. SECURITY.md has both lists.
 
 Observe mode cannot relax any of them. Lowering the floor means editing the
-policy, which the fingerprint records. A policy that asks for observe but
-has no `floor: true` rule at all is enforced instead; `termaxa doctor`
-says why. Policies written before v0.20 have no markers: add `floor: true`
-to the rules you would never want relaxed, or take the 45 from
-`examples/policy.yaml`.
+policy, which the fingerprint records: a `floor_off` line for a rule of the
+floor built into Termaxa, or `floor: true` taken off a rule of the
+policy's own. A policy that does not hold a rule of the starter's floor
+takes it from Termaxa itself, one written before v0.20 included. A policy
+that asks for observe but has no `floor: true` rule of its own is enforced
+instead; `termaxa doctor` says why.
 
 ## Watching: a project that has no policy
 
