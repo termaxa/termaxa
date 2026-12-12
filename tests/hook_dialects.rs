@@ -2675,7 +2675,9 @@ fn a_plugins_hook_applies_a_policy_as_written_and_stands_down_for_a_projects_own
 
 /// The one line a watched session is told, at its start and to the person:
 /// a `systemMessage`, no decision and nothing for the model. A hook that is
-/// not a plugin's says nothing at a session's start, as before.
+/// not a plugin's says nothing at a session's start, as before. A project
+/// with a policy is told the floor built into Termaxa that its file does
+/// not hold, if any.
 #[test]
 fn a_watched_session_is_told_so_once_at_its_start() {
     let tmp = scratch("plugin-notice");
@@ -2704,12 +2706,28 @@ fn a_watched_session_is_told_so_once_at_its_start() {
 
     let out = plugin_hook(&home, &proj, &start(&proj, "compact"), &[]);
     assert_eq!((out.stdout.trim(), out.code), ("", 0), "the same sitting");
+    // A policy of its own: told of the floor built into Termaxa that its
+    // file does not hold, and of nothing once the file holds all of it.
     let owned = project(&tmp, DENIES);
     let out = plugin_hook(&home, &owned, &start(&owned, "startup"), &[]);
+    assert_eq!(out.code, 0);
+    let said: serde_json::Value = serde_json::from_str(out.stdout.trim()).expect("one JSON object");
+    let notice = said["systemMessage"].as_str().expect("a systemMessage");
+    assert!(notice.contains("floor rules"), "{notice}");
+    assert!(notice.contains("termaxa doctor"), "{notice}");
+    assert_eq!(said.as_object().map(|o| o.len()), Some(1), "{said}");
+    let starter = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join("policy.yaml"),
+    )
+    .expect("the starter init writes");
+    let whole = project(&tmp, &starter);
+    let out = plugin_hook(&home, &whole, &start(&whole, "startup"), &[]);
     assert_eq!(
         (out.stdout.trim(), out.code),
         ("", 0),
-        "a policy of its own"
+        "a policy that holds the whole floor"
     );
     assert!(
         !home.join("projects").exists(),
