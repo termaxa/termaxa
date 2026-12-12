@@ -49,21 +49,29 @@ verdicts send no notifications.
 
 Three things are enforced in both modes:
 
-1. Every rule marked `floor: true`. The starter marks 106 of its denies, in
-   three groups: the gate's own configuration and state (hook configs,
-   Claude Code's plugins since v0.23.0, `.termaxa/` policy, record,
-   backups, shims, `core.hooksPath`; since
-   v0.21.3 these are path rules as well as string rules, so a write into
-   one of those files is held however the command is spelled, and reading
-   them, `cat .claude/settings.json` or `git diff .termaxa/policy.yaml`,
-   is ordinary work); the machine and its recovery points (`rm -rf /`,
-   `--no-preserve-root`, `/etc`, SSH keys, shadow copies, WMI/CIM
-   deletion; since v0.26.2 `/etc`, `~/.ssh` and SSH private keys are
-   path rules as well, so a write or a delete there is held however it
-   is spelled); and commands whose own reason says there is no recovery path
-   (`mkfs`, `dd` to a device, `drop database`, `kubectl delete`, `docker
-   system prune`, `terraform` and `tofu destroy`, `find -delete`,
-   migration and schema resets).
+1. Every rule marked `floor: true`, and since v0.27.0 each floor rule of
+   the starter's that the policy does not hold, which it takes from
+   Termaxa itself unless its `floor_off` names it. The starter marks 195
+   of its denies, in four groups: the gate's own configuration and state
+   (hook configs, Claude Code's plugins since v0.23.0, `.termaxa/` policy,
+   record, backups, shims, `core.hooksPath`, and since v0.26.4 a file
+   named `termaxa`; since v0.21.3 these are path rules as well as string
+   rules, so a write into one of those files is held however the command
+   is spelled, and reading them, `cat .claude/settings.json` or `git diff
+   .termaxa/policy.yaml`, is ordinary work); the machine and its recovery
+   points (`rm -rf /`, `--no-preserve-root`, `/etc`, SSH keys, shadow
+   copies, WMI/CIM deletion; since v0.26.2 `/etc`, `~/.ssh` and SSH
+   private keys are path rules as well, so a write or a delete there is
+   held however it is spelled); files and jobs that something else runs
+   later, outside the gate (since v0.26.3 git's hooks and config and a
+   shell's startup files, and since v0.27.0 a hook where `core.hooksPath`
+   points, husky's and lefthook's own files, other shells', editors' and
+   terminals' configs, scheduled and login jobs, agent configs that start
+   commands, language start-up hooks and credential programs; reading them
+   is ordinary work); and commands whose own reason says there is no
+   recovery path (`mkfs`, `dd` to a device, `drop database`, `kubectl
+   delete`, `docker system prune`, `terraform` and `tofu destroy`, `find
+   -delete`, migration and schema resets).
 2. Any command whose insurance cannot be taken at the moment it runs: a
    delete past the copy budget, a push that deletes a ref it cannot pin, a
    `--prune` or `--mirror` that would remove refs, a drop with no dump. A
@@ -162,7 +170,7 @@ that flag a project with no policy is watched:
   observe mode, whatever `TERMAXA_MODE` says. Nobody chose that policy, so
   nothing on the machine turns it into one that asks and refuses.
 - The floor above is what is refused, all three parts of it, with the
-  starter's 92 rules as the first. A refusal ends by saying that the
+  starter's 195 rules as the first. A refusal ends by saying that the
   project is watched by the built-in starter and that `termaxa init` writes
   a policy. The gate's own files are on that floor, so a session cannot
   write the policy, or the hook registration, that would end the watching.

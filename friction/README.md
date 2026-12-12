@@ -81,7 +81,7 @@ breaker, but not when the line also carries a command that asks.
 ## The published advisories' lines
 
 `corpus/advisories.yaml` holds what each published advisory showed the gate let through,
-139 lines in 19 groups, one group per advisory, with the verdict its fix gives. It runs
+253 lines in 20 groups, one group per advisory, with the verdict its fix gives. It runs
 through the same harness, in enforce and in observe mode, with `--strict`, on every push,
 pull request and night: a line off its verdict fails the job, baseline or not. In observe
 mode the hook refuses what the floor holds and says nothing to the rest, which then runs,
@@ -96,7 +96,10 @@ and the ordinary one. The file's header names what is not replayed here (a path 
 `/mnt/<letter>`, a moved configuration directory with its variable set, the Windows-only
 readings, what a preview runs) and why.
 
-On the released 0.26.4 (at d262cc0), all 139 lines get their verdict in both modes.
+On the released 0.26.4, the 139 lines of the advisories published before it get their
+verdict in both modes; in GHSA-353r-f5p4-v292's group, the 81 lines its fix refuses are
+gaps, and `crontab -l`, which 0.27.0's starter allows, asks in enforce mode. On a static
+build of 0.27.0, all 253 lines get their verdict in both modes.
 
 ## Disagreeing with the gate, or with the corpus
 
@@ -117,7 +120,7 @@ leaves them out.
 | `bin/friction-replay.py` | a corpus through the real hook; `--corpus` names another; `--baseline` diffs and exits 1 on a regression or a verdict off its decision; `--write-baseline` writes a new one; `--policy` measures a project's own policy; `--one-session` lets the breaker trip; `--observe`, where a line's verdict is what the hook did; `--strict`; `--only` one group |
 | `baseline/starter-enforce.json` | the accepted run against the starter, enforce mode: the verdicts, one line per corpus line, without timings, paths or audit records; `REPORT-starter-enforce.md` beside it is that run's report |
 | `baseline/own-enforce.json` | the same against this repository's `.termaxa/policy.yaml`, with `REPORT-own-enforce.md` |
-| `corpus/advisories.yaml` | each published advisory's lines, 139 in 19 groups, with the verdict its fix gives in enforce mode (`expect`) and, where it differs from the default, in observe mode (`observe`), and the `setup:` steps its groups need |
+| `corpus/advisories.yaml` | each published advisory's lines, 253 in 20 groups, with the verdict its fix gives in enforce mode (`expect`) and, where it differs from the default, in observe mode (`observe`), and the `setup:` steps its groups need |
 | `baseline/advisories-enforce.json`, `baseline/advisories-observe.json` | the accepted runs of the advisories' lines in each mode, with `REPORT-advisories-enforce.md` and `REPORT-advisories-observe.md` |
 | `../.github/workflows/friction.yml` | push, pull request and nightly: build the gate, run the ordinary corpus against both policies and fail on a regression, run the advisories' lines in both modes and fail on any line off its verdict, put the reports in the job summary and an artifact |
 
