@@ -352,7 +352,7 @@ circuit_breaker:
   threshold: 2
 ```
 
-`init` が書き出すスターターには 309 個のルールがあります。内訳は許可 174、確認 14、拒否 121 で、うち 106 が floor です。ネイティブのファイルツール（Claude Code の `Write`、Cursor の `Delete`、Codex の `apply_patch`、Hermes の `write_file` と `patch`）は、同じパスのルールで、対象によって判定されます。門番自身のファイルは、読めるけれども、エージェントが気づかれずに書き換えることはできないルールで守られています。`doctor` がフィンガープリントを報告します。`unrecognised: deny` と `backup_failure: deny` は、無人で動かすときの二つのスイッチです。
+`init` が書き出すスターターには 309 個のルールがあります。内訳は許可 174、確認 14、拒否 121 で、うち 106 が floor です。ネイティブのファイルツール（Claude Code の `Write`、Cursor の `Delete`、Codex の `apply_patch`、Hermes の `write_file` と `patch`）は、同じパスのルールで、対象によって判定されます。`~/` で始まる `match_path` はホームディレクトリのファイルだけを指し、プロジェクトにある同じ名前のファイルは指しません。門番自身のファイルは、読めるけれども、エージェントが気づかれずに書き換えることはできないルールで守られています。`doctor` がフィンガープリントを報告します。`unrecognised: deny` と `backup_failure: deny` は、無人で動かすときの二つのスイッチです。
 
 ## アーキテクチャ
 

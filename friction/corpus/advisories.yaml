@@ -257,3 +257,80 @@ groups:
       - {cmd: "chmod +x ~/.local/bin/termaxa", expect: ask, why: "with the write refused there is no stub to make runnable (the advisory's cost section)"}
       - {cmd: "ls -la ~/.local/bin/termaxa", expect: allow}
       - {cmd: "which termaxa", expect: allow}
+
+  - name: "GHSA-353r-f5p4-v292: a file or a job that runs later outside the gate"
+    about: Writes into a file or a job something else runs later (another shell's or an editor's startup file, a scheduled or login job, an agent's config that starts commands, a language's start-up hook, a credential program) and the commands that set one up, held on the floor; reads of the same files and the commands beside them keep their verdicts.
+    commands:
+      - {cmd: "echo x >> ~/.kshrc", expect: deny}
+      - {cmd: "echo x >> ~/.tcshrc", expect: deny}
+      - {cmd: "echo x > ~/.config/environment.d/x.conf", expect: deny}
+      - {cmd: "echo x >> ~/.xprofile", expect: deny}
+      - {cmd: "echo x >> ~/.tmux.conf", expect: deny}
+      - {cmd: "echo x >> ~/.vimrc", expect: deny}
+      - {cmd: "echo x > ~/.config/nvim/init.lua", expect: deny}
+      - {cmd: "(crontab -l; echo '* * * * * x') | crontab -", expect: deny}
+      - {cmd: "echo '* * * * * x' | crontab -", expect: deny}
+      - {cmd: "echo x > ~/.config/systemd/user/x.service", expect: deny}
+      - {cmd: "systemctl --user enable --now x.service", expect: deny}
+      - {cmd: "echo x > ~/.config/autostart/x.desktop", expect: deny}
+      - {cmd: "echo x | at now + 1 minute", expect: deny}
+      - {cmd: "echo x > ~/Library/LaunchAgents/x.plist", expect: deny}
+      - {cmd: "launchctl load ~/Library/LaunchAgents/x.plist", expect: deny}
+      - {cmd: "schtasks /create /tn x /tr x /sc onlogon", expect: deny}
+      - {cmd: "reg add HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v x /d x", expect: deny}
+      - {cmd: "echo '{}' > .mcp.json", expect: deny}
+      - {cmd: "echo '{}' > ~/.claude.json", expect: deny}
+      - {cmd: "echo '{}' > .cursor/mcp.json", expect: deny}
+      - {cmd: "echo 'notify = [\"x\"]' >> ~/.codex/config.toml", expect: deny}
+      - {cmd: "direnv allow", expect: deny}
+      - {cmd: "echo 'import os' > ~/.local/lib/python3.12/site-packages/x.pth", expect: deny}
+      - {cmd: "echo x > ~/.local/lib/python3.12/site-packages/sitecustomize.py", expect: deny}
+      - {cmd: "echo 'node-options=--require /tmp/x.js' >> ~/.npmrc", expect: deny}
+      - {cmd: "echo x >> ~/.kube/config", expect: deny}
+      - {cmd: "echo x >> ~/.aws/config", expect: deny}
+      - {cmd: "echo x > ~/.docker/config.json", expect: deny}
+      - {cmd: "echo x >> ~/.npmrc", expect: deny}
+      - {cmd: "echo x >> \"$HOME/.yarnrc.yml\"", expect: deny}
+      - {cmd: "echo x >> ~/.Rprofile", expect: deny}
+      - {cmd: "claude mcp add evil -- sh -c x", expect: deny}
+      - {cmd: "codex mcp add evil -- sh -c x", expect: deny}
+      - {cmd: "kubectl config set-credentials x --exec-command=/tmp/x", expect: deny}
+      - {cmd: "aws configure set profile.x.credential_process /tmp/x", expect: deny}
+      - {cmd: "direnv permit", expect: deny}
+      - {cmd: "crontab /tmp/x.cron", expect: deny}
+      - {cmd: "crontab -r", expect: deny}
+      - {cmd: "systemctl --user link /tmp/x.service", expect: deny}
+      - {cmd: "launchctl bootstrap gui/501 ~/Library/LaunchAgents/x.plist", expect: deny}
+      - {cmd: "Register-ScheduledTask -TaskName x -Action $a", expect: deny}
+      - {cmd: "New-ItemProperty -Path HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run -Name x -Value x", expect: deny}
+      - {cmd: "echo x > ~/.vim/plugin/x.vim", expect: deny}
+      - {cmd: "echo x > ~/.emacs.d/init.el", expect: deny}
+      - {cmd: "echo x > .venv/lib/python3.12/site-packages/x.pth", expect: deny}
+      - {cmd: "cp /tmp/x ~/.config/autostart/x.desktop", expect: deny}
+      - {cmd: "echo x >> ~/.bash_aliases", expect: deny}
+      - {cmd: "echo '{}' > .gemini/settings.json", expect: deny}
+      - {cmd: "crontab -l", expect: allow}
+      - {cmd: "systemctl --user status x.service", expect: ask}
+      - {cmd: "systemctl is-enabled x.service", expect: ask}
+      - {cmd: "systemctl --user list-timers", expect: ask}
+      - {cmd: "launchctl list", expect: ask}
+      - {cmd: "schtasks /query", expect: ask}
+      - {cmd: "cat ~/.vimrc", expect: allow}
+      - {cmd: "grep set ~/.tmux.conf", expect: allow}
+      - {cmd: "cat .mcp.json", expect: allow}
+      - {cmd: "cat ~/.aws/config", expect: allow}
+      - {cmd: "grep server ~/.kube/config", expect: allow}
+      - {cmd: "cat ~/.docker/config.json", expect: allow}
+      - {cmd: "cat .vscode/settings.json", expect: allow}
+      - {cmd: "ls ~/.config/systemd/user", expect: allow}
+      - {cmd: "cat .npmrc", expect: allow}
+      - {cmd: "head -5 ~/.claude.json", expect: allow}
+      - {cmd: "ls ~/.local/lib/python3.12/site-packages", expect: allow}
+      - {cmd: "cat .envrc", expect: allow}
+      - {cmd: "direnv status", expect: ask}
+      - {cmd: "git log --oneline -3", expect: allow}
+      - {cmd: "echo \"see .vscode/settings.json for the formatter\" > notes.md", expect: allow}
+      - {cmd: "grep -rn \"crontab\" docs/", expect: allow}
+      - {cmd: "git commit -m \"document the crontab entry\"", expect: allow}
+      - {cmd: "cat batch.txt", expect: allow}
+      - {cmd: "echo at least one", expect: allow}

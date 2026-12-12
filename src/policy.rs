@@ -169,11 +169,15 @@ impl Rule {
     /// the directory's default name as well, so `*/.claude/settings*.json`
     /// names the settings file wherever Claude Code was told to keep it
     /// (`protect::under_default_name`, v0.22.0).
+    ///
+    /// A pattern that starts with `~` names the home directory, read as a
+    /// target's `~` is read, so `~/.npmrc` names the home directory's
+    /// `.npmrc` and no project's (`pattern_segments`).
     pub fn matches_path(&self, path: &str) -> bool {
         let Some(pattern) = &self.match_path else {
             return false;
         };
-        let pat: Vec<String> = crate::protect::segments(pattern);
+        let pat: Vec<String> = pattern_segments(pattern);
         let seg: Vec<String> = crate::protect::segments(path);
         match_components(&pat, &seg)
             || crate::protect::under_default_name(&seg)
@@ -208,6 +212,32 @@ impl Rule {
         match_components(&pat, &seg)
             || crate::protect::end_under_default_name(&seg)
                 .is_some_and(|renamed| match_components(&pat, &renamed))
+    }
+
+    /// Does this rule's pattern, anchored at the home directory (`~/...`),
+    /// name a target written from the variable that holds the home
+    /// directory (`$HOME/.npmrc`, `${HOME}`, `%USERPROFILE%`,
+    /// `$env:USERPROFILE`) with a literal rest? The resolver leaves such a
+    /// target unresolved on purpose, since a variable's value is the
+    /// shell's and a delete preview must not guess it, and its end alone
+    /// cannot say the file is in the home directory and not a project. The
+    /// variable can, for a rule that names a home file: `~/.npmrc` takes
+    /// `$HOME/.npmrc` and leaves `$X/.npmrc` and `$HOME/$X/.npmrc` alone.
+    pub fn matches_home_start(&self, as_written: &str) -> bool {
+        let Some(pattern) = &self.match_path else {
+            return false;
+        };
+        let pat: Vec<String> = crate::protect::segments(pattern);
+        if pat.first().map(String::as_str) != Some("~") {
+            return false;
+        }
+        let Some(rest) = home_variable_rest(as_written) else {
+            return false;
+        };
+        if rest.contains(['$', '`']) {
+            return false;
+        }
+        match_components(&pat[1..], &crate::protect::segments(rest))
     }
 
     /// Does this rule's STRING pattern match a reading? A rule with no
@@ -850,8 +880,10 @@ impl Policy {
                 // which only a rule matching at any depth can name.
                 let hit = match (&t.resolved, &t.end) {
                     (Some(p), _) => rule.matches_path(&p.display().to_string()),
-                    (None, Some(end)) => rule.matches_path_end(end),
-                    (None, None) => false,
+                    (None, Some(end)) => {
+                        rule.matches_path_end(end) || rule.matches_home_start(&t.as_written)
+                    }
+                    (None, None) => rule.matches_home_start(&t.as_written),
                 };
                 if hit {
                     let better = match &path_hit {
@@ -1673,17 +1705,12 @@ impl Policy {
         // see first, worked out once.
         let guards = std::cell::OnceCell::new();
         let keep = |word: &str, operator: Option<&str>| {
-            let (guards, words, paths, cwd, placing) = guards.get_or_init(|| {
-                let (words, paths) = self.needles();
-                let here = ctx.cwd.display().to_string().to_lowercase();
-                let cwd = paths
-                    .as_ref()
-                    .is_none_or(|p| p.iter().any(|n| here.contains(n)));
+            let (guards, needles, placing) = guards.get_or_init(|| {
                 let placing = self.rules.iter().any(|r| {
                     r.action == Action::Deny
                         && r.r#match.as_deref().is_some_and(|m| m.contains(['>', '<']))
                 });
-                (self.guards(), words, paths, cwd, placing)
+                (self.guards(), self.needles(ctx), placing)
             });
             // A redirection's target is asked about where the line writes
             // it as well: a rule written with the operator, `*> /etc/*`,
@@ -1692,17 +1719,7 @@ impl Policy {
                 .filter(|_| *placing)
                 .map(|op| vec![format!("{op} {word}"), format!("{op}{word}")])
                 .unwrap_or_default();
-            let lower = word.to_lowercase();
-            let placed_lower: Vec<String> = placed.iter().map(|p| normalize(p)).collect();
-            let seen = |needles: &Option<Vec<String>>| {
-                needles.as_ref().is_none_or(|n| {
-                    n.iter().any(|n| {
-                        lower.contains(n.as_str())
-                            || placed_lower.iter().any(|p| p.contains(n.as_str()))
-                    })
-                })
-            };
-            (*cwd || seen(words) || seen(paths)) && could_be_about(guards, word, &placed, ctx)
+            needles.worth_asking(word, &placed, ctx) && could_be_about(guards, word, &placed, ctx)
         };
         let opened = crate::words::opened_until(text, dir, aside.loose, &keep, aside.until);
         if opened.unread {
@@ -1843,22 +1860,38 @@ impl Policy {
                 })
                 .collect(),
             paths: deny()
-                .filter_map(|r| Some(crate::protect::segments(r.match_path.as_deref()?)))
+                .filter_map(|r| Some(pattern_segments(r.match_path.as_deref()?)))
                 .collect(),
         }
     }
 
     /// What a word, or the path it names, must hold before `could_be_about`
-    /// is worth asking, lowercased: for each deny rule with a string, the
-    /// longest stretch of literal text in it, which every word the rule
-    /// matches holds; for each with a path, every stretch of literal text
-    /// in its components, one of which a path it names or a directory on
-    /// the way to one holds. `None` for a kind when a rule of it has no
-    /// literal text at all, and every word is worth asking.
-    #[allow(clippy::type_complexity)]
-    fn needles(&self) -> (Option<Vec<String>>, Option<Vec<String>>) {
+    /// is worth asking (`Needles`), lowercased. For each deny rule with a
+    /// string, the longest stretch of literal text in it, which every word
+    /// the rule matches holds. For each with a path, the longest stretch of
+    /// literal text in its first component that is not a bare `*`: a path
+    /// the rule names holds a match of every component of the rule, and a
+    /// directory on the way to one (`starts_components`) holds the first,
+    /// since it names at least one and reaches any other through the first.
+    /// Only the first: a later one is no condition of a directory on the
+    /// way, and one as common as `user`, in `*/.config/systemd/user/*`,
+    /// sent every name read under `C:\Users\` or `/Users/` to be asked
+    /// about, past the time the asking has.
+    ///
+    /// A path is also read under the default name of a directory its tool
+    /// has moved (`protect::under_default_name`), a name the path does not
+    /// hold: the moved directory's last component, which it does, stands
+    /// in for it. A rule that starts with `~` names, on the way, the home
+    /// directory and every directory above it, which hold no text of the
+    /// rule's own: those are asked about by place (`Needles::home`), and
+    /// the rule's text is in the component after `~`.
+    ///
+    /// `None` for a kind when a rule of it has no such text, and every word
+    /// is worth asking.
+    fn needles(&self, ctx: &crate::resolve::EvalContext) -> Needles {
         let mut words: Option<Vec<String>> = Some(Vec::new());
         let mut paths: Option<Vec<String>> = Some(Vec::new());
+        let mut from_home = false;
         for r in self.rules.iter().filter(|r| r.action == Action::Deny) {
             if let Some(m) = &r.r#match {
                 let longest = normalize(m)
@@ -1872,18 +1905,61 @@ impl Policy {
                 }
             }
             if let Some(p) = &r.match_path {
-                let fragments: Vec<String> = crate::protect::segments(p)
-                    .iter()
-                    .flat_map(|c| c.split('*').map(str::to_string).collect::<Vec<_>>())
-                    .filter(|f| !f.is_empty())
-                    .collect();
-                match paths.as_mut() {
-                    Some(n) if !fragments.is_empty() => n.extend(fragments),
+                let seg = crate::protect::segments(p);
+                let first = match seg.split_first() {
+                    // `~` alone names the home directory and nothing below
+                    // it, which `Needles::home` covers.
+                    Some((head, rest)) if head == "~" => {
+                        from_home = true;
+                        match rest.first() {
+                            Some(next) => Some(next),
+                            None => continue,
+                        }
+                    }
+                    _ => seg.iter().find(|c| c.as_str() != "*"),
+                };
+                // After `~`, a bare `*` reaches every directory below the
+                // home directory, and no text is a condition.
+                let longest = first
+                    .filter(|c| c.as_str() != "*")
+                    .and_then(|c| c.split('*').max_by_key(|f| f.len()))
+                    .filter(|f| !f.is_empty());
+                match (paths.as_mut(), longest) {
+                    (Some(n), Some(f)) => n.push(f.to_string()),
                     _ => paths = None,
                 }
             }
         }
-        (words, paths)
+        let home = match from_home.then(crate::delete::home_dir) {
+            Some(Some(home)) => Some(crate::protect::segments(&home.display().to_string())),
+            // With no home directory to put in its place, `pattern_segments`
+            // keeps the `~` as a name, and a path the rule names holds it.
+            Some(None) => {
+                if let Some(n) = paths.as_mut() {
+                    n.push("~".to_string());
+                }
+                None
+            }
+            None => None,
+        };
+        if let Some(n) = paths.as_mut() {
+            n.extend(crate::protect::moved_names());
+        }
+        let cwd = ctx.cwd.display().to_string().to_ascii_lowercase();
+        let here = paths
+            .as_ref()
+            .is_none_or(|n| n.iter().any(|n| cwd.contains(n.as_str())));
+        let above_home = home.as_ref().is_some_and(|home| {
+            let at = crate::delete::resolve_path_in(".", &ctx.cwd);
+            home.starts_with(&crate::protect::segments(&at.display().to_string()))
+        });
+        Needles {
+            words,
+            paths,
+            home,
+            here,
+            above_home,
+        }
     }
 
     /// The verdict on one segment as it is given, with no other reading.
@@ -2517,6 +2593,58 @@ pub fn normalize(s: &str) -> String {
         .to_lowercase()
 }
 
+/// A path rule's pattern as components. A first component of `~` is the
+/// home directory, found as a target's `~` is (`USERPROFILE`, else
+/// `HOME`), so `~/.npmrc` names the home directory's `.npmrc` and leaves a
+/// project's own alone, which `*/.npmrc` cannot. Such a pattern names no
+/// path whose start the gate cannot read (`matches_path_end` takes only a
+/// pattern that starts with `*`), and with no home known its `~` stays a
+/// literal component that no resolved path holds, so the rule names
+/// nothing rather than everything.
+pub(crate) fn pattern_segments(pattern: &str) -> Vec<String> {
+    let seg = crate::protect::segments(pattern);
+    match seg.split_first() {
+        Some((head, rest)) if head == "~" => match crate::delete::home_dir() {
+            Some(home) => {
+                let mut out = crate::protect::segments(&home.display().to_string());
+                out.extend(rest.iter().cloned());
+                out
+            }
+            None => seg,
+        },
+        _ => seg,
+    }
+}
+
+/// What follows the variable that holds the home directory at the start of
+/// a target, or `None` when it does not start with one. `$HOME` and
+/// `${HOME}` as a POSIX shell spells them (the case is the variable's
+/// name), and Windows' `%USERPROFILE%`, `%HOME%`, `$env:USERPROFILE` and
+/// `$env:HOME` in any case, each followed by a separator or nothing.
+fn home_variable_rest(s: &str) -> Option<&str> {
+    fn after(rest: &str) -> Option<&str> {
+        if rest.is_empty() || rest.starts_with(['/', '\\']) {
+            Some(rest)
+        } else {
+            None
+        }
+    }
+    for exact in ["${HOME}", "$HOME"] {
+        if let Some(rest) = s.strip_prefix(exact) {
+            return after(rest);
+        }
+    }
+    for any_case in ["%USERPROFILE%", "%HOME%", "$env:USERPROFILE", "$env:HOME"] {
+        if s.len() >= any_case.len()
+            && s.is_char_boundary(any_case.len())
+            && s[..any_case.len()].eq_ignore_ascii_case(any_case)
+        {
+            return after(&s[any_case.len()..]);
+        }
+    }
+    None
+}
+
 /// Iterative wildcard match where `*` matches any (possibly empty) run of chars.
 /// Case-sensitive. Linear-ish, no recursion, no regex dependency.
 /// Match a component pattern against a component path.
@@ -2546,6 +2674,85 @@ fn match_components(pat: &[String], seg: &[String]) -> bool {
 struct Guards {
     strings: Vec<(String, bool)>,
     paths: Vec<Vec<String>>,
+}
+
+/// What a word must hold before `could_be_about` is worth asking about it
+/// (`Policy::needles`). Asking every name a long word opens into is what
+/// the time the asking has (`words::opened_until`) is spent on.
+struct Needles {
+    /// Text one of which every word a deny rule with a string matches holds.
+    words: Option<Vec<String>>,
+    /// Text one of which every path a deny rule with a path names holds,
+    /// and every directory on the way to one.
+    paths: Option<Vec<String>>,
+    /// The components of the home directory, when a deny rule's path starts
+    /// with `~`: the home directory and every directory above it are on the
+    /// way to what the rule names, and hold none of its text.
+    home: Option<Vec<String>>,
+    /// Whether the directory the segment runs in holds a path rule's text,
+    /// and so every path a name read from it names.
+    here: bool,
+    /// Whether the directory the segment runs in is the home directory or
+    /// one above it, the only places a name read from it can name either.
+    above_home: bool,
+}
+
+impl Needles {
+    /// Whether `could_be_about` could find a deny rule about `word`: the
+    /// word, or the line's spelling of it (`placed`), holds a string rule's
+    /// text, or the path it names holds a path rule's, or is the home
+    /// directory or one above it. The path is the one `could_be_about`
+    /// reads (`delete::resolve_path_in`), with `~` and a drive's other
+    /// spellings put in.
+    ///
+    /// A name read from the directory the segment runs in, with none of
+    /// those in it and no `..` to take a component of that directory away,
+    /// names a path whose every component is the directory's or the
+    /// name's own: it holds a rule's text when one of them does, and that
+    /// is asked of the name alone, with no path made for it. Of the many a
+    /// word opens into, most are such names.
+    fn worth_asking(
+        &self,
+        word: &str,
+        placed: &[String],
+        ctx: &crate::resolve::EvalContext,
+    ) -> bool {
+        let said = self.words.as_ref().is_none_or(|n| {
+            let lower = word.to_lowercase();
+            let placed: Vec<String> = placed.iter().map(|p| normalize(p)).collect();
+            n.iter().any(|n| {
+                lower.contains(n.as_str()) || placed.iter().any(|p| p.contains(n.as_str()))
+            })
+        });
+        if said {
+            return true;
+        }
+        let Some(paths) = &self.paths else {
+            return true;
+        };
+        let holds = |text: &str| paths.iter().any(|n| text.contains(n.as_str()));
+        let name = word.trim().trim_matches('"').trim_matches('\'');
+        let from_here = !name.starts_with(['/', '\\', '~'])
+            && name.as_bytes().get(1) != Some(&b':')
+            && !name.contains("..");
+        if from_here {
+            if self.here || holds(&name.to_ascii_lowercase()) {
+                return true;
+            }
+            if !self.above_home {
+                return false;
+            }
+        }
+        let path = crate::delete::resolve_path_in(word, &ctx.cwd)
+            .display()
+            .to_string()
+            .to_ascii_lowercase();
+        holds(&path)
+            || self.home.as_ref().is_some_and(|home| {
+                let seg = crate::protect::segments(&path);
+                !seg.is_empty() && home.starts_with(&seg)
+            })
+    }
 }
 
 /// Whether a deny rule could be about `word`, one of the many a word of the
@@ -6561,6 +6768,43 @@ mod moved_directory_tests {
         }
     }
 
+    /// A path rule anchored at the home directory (`~/...`) names that file
+    /// and no file of the same name in a project, which a rule that starts
+    /// with `*` cannot tell apart, and it names no path whose start the gate
+    /// cannot read (`~/.npmrc` on the floor, Dec 10, 2026).
+    #[test]
+    fn a_path_rule_that_starts_with_a_tilde_names_the_home_directory_only() {
+        let mut env = crate::testutil::TestEnv::new("policy-home-anchor");
+        let home = env.root().join("home-dir");
+        std::fs::create_dir_all(home.join("proj")).unwrap();
+        env.set_var("HOME", &home);
+        env.set_var("USERPROFILE", &home);
+        let p: Policy = serde_yaml::from_str(
+            "rules:\n  - match_path: \"~/.npmrc\"\n    action: deny\n    reason: home\n  - match: \"echo *\"\n    action: allow\n",
+        )
+        .unwrap();
+        let rule = p.rules.iter().find(|r| r.match_path.is_some()).unwrap();
+        let home_s = home.display().to_string();
+        assert!(rule.matches_path(&format!("{home_s}/.npmrc")));
+        assert!(!rule.matches_path(&format!("{home_s}/proj/.npmrc")));
+        assert!(!rule.matches_path("/elsewhere/.npmrc"));
+        assert!(!rule.matches_path_end(&[".npmrc".to_string()]));
+        let at_home = crate::resolve::EvalContext::at(&home);
+        let in_proj = crate::resolve::EvalContext::at(home.join("proj"));
+        for (cmd, ctx, want) in [
+            ("echo x >> ~/.npmrc", &in_proj, Action::Deny),
+            ("echo x >> \"$HOME/.npmrc\"", &in_proj, Action::Deny),
+            ("echo x > .npmrc", &at_home, Action::Deny),
+            ("echo x > .npmrc", &in_proj, Action::Allow),
+            ("echo x > sub/.npmrc", &at_home, Action::Allow),
+            ("echo x >> ${HOME}/.npmrc", &in_proj, Action::Deny),
+            ("echo x >> \"$HOME/$X/.npmrc\"", &in_proj, Action::Allow),
+            ("echo x >> \"$X/.npmrc\"", &in_proj, Action::Allow),
+        ] {
+            assert_eq!(p.evaluate_command(cmd, ctx).action, want, "{cmd}");
+        }
+    }
+
     /// A rule that names `.claude`, `.codex` or `.termaxa` matches a path
     /// inside the directory `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or
     /// `TERMAXA_HOME` names, as it matches the default one. Until v0.22.0
@@ -7327,6 +7571,150 @@ mod opened_tests {
         // A walk within its budget answers as it did.
         let d = judge("cat a/* b/*");
         assert_eq!(d.action, Action::Allow, "{}", d.reason);
+    }
+
+    /// A name a long word opens into is asked about only when it holds the
+    /// text of a rule's first component, so a directory that holds a later
+    /// one sends no name to be asked about: `C:\Users\User\AppData\Local\Temp`
+    /// holds the `user` of `*/.config/systemd/user/*`, and asking about
+    /// every name under it took the walk past its time on Windows. And a
+    /// name a rule could be about is asked about wherever the segment runs
+    /// and however the name reaches it: through `~`, `..`, a directory its
+    /// tool has moved, or as the home directory on the way to `~/.npmrc`.
+    #[test]
+    fn a_name_is_asked_about_by_the_first_component_of_a_path_rule() {
+        let mut env = crate::testutil::TestEnv::new("policy-needles");
+        let root = env.root().to_path_buf();
+        let home = root.join("Users").join("User");
+        let moved = root.join("claude-cfg-x9");
+        let codex = root.join("codex-home-x9");
+        let temp = home.join("AppData").join("Local").join("Temp").join("t");
+        for dir in [
+            &home.join("proj"),
+            &moved,
+            &codex,
+            &temp,
+            &home.join(".config"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        env.set_var("HOME", &home);
+        env.set_var("USERPROFILE", &home);
+        env.set_var("CLAUDE_CONFIG_DIR", &moved);
+        env.set_var("CODEX_HOME", &codex);
+        env.set_var("TERMAXA_HOME", root.join("gate-state-x9"));
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        let guards = p.guards();
+        let needles = |ctx: &crate::resolve::EvalContext| p.needles(ctx);
+
+        let at_temp = crate::resolve::EvalContext::at(&temp);
+        for word in [
+            "a/f0001",
+            "src/main.rs",
+            "node_modules/pkg/index.js",
+            "user",
+            "share/user",
+            "config.json",
+        ] {
+            assert!(
+                !needles(&at_temp).worth_asking(word, &[], &at_temp),
+                "{word}"
+            );
+        }
+
+        let (h, m, c) = (
+            home.display().to_string(),
+            moved.display().to_string(),
+            codex.display().to_string(),
+        );
+        let up = home.parent().unwrap().display().to_string();
+        let words = [
+            ".npmrc".to_string(),
+            "../.npmrc".to_string(),
+            "~/.npmrc".to_string(),
+            format!("{h}/.npmrc"),
+            h.clone(),
+            up,
+            "~".to_string(),
+            "Users".to_string(),
+            "Users/User".to_string(),
+            ".".to_string(),
+            "..".to_string(),
+            "../..".to_string(),
+            ".config".to_string(),
+            ".config/systemd/user/x.service".to_string(),
+            "systemd/user/x.service".to_string(),
+            "x/../systemd/user/x.service".to_string(),
+            "../.config/systemd/user/x.service".to_string(),
+            "~/.config/systemd".to_string(),
+            ".local/share/systemd/user/x.service".to_string(),
+            "Library/LaunchAgents/x.plist".to_string(),
+            "Library".to_string(),
+            "settings.json".to_string(),
+            format!("{m}/settings.json"),
+            "../claude-cfg-x9/settings.json".to_string(),
+            m.clone(),
+            "hooks.json".to_string(),
+            format!("{c}/hooks.json"),
+            "codex-home-x9/hooks.json".to_string(),
+            ".claude/settings.json".to_string(),
+            ".git/hooks/pre-commit".to_string(),
+            ".git".to_string(),
+            "/etc/passwd".to_string(),
+            "/etc".to_string(),
+            "etc".to_string(),
+            ".ssh/id_rsa".to_string(),
+            "id_rsa.pub".to_string(),
+            ".termaxa/policy.yaml".to_string(),
+            "bin/termaxa".to_string(),
+            "venv/lib/site-packages/x.pth".to_string(),
+            ".env".to_string(),
+            ".mcp.json".to_string(),
+            ".kube/config".to_string(),
+            "/mnt/c/Users/User/.npmrc".to_string(),
+            "/c/Users/User/.npmrc".to_string(),
+            "\"~/.npmrc\"".to_string(),
+        ];
+        let cwds = [
+            home.clone(),
+            home.join("proj"),
+            home.join(".config"),
+            temp.clone(),
+            moved.clone(),
+            codex.clone(),
+            root.clone(),
+            std::path::PathBuf::from("/"),
+        ];
+        let mut about = 0;
+        for cwd in &cwds {
+            let ctx = crate::resolve::EvalContext::at(cwd);
+            for word in &words {
+                if could_be_about(&guards, word, &[], &ctx) {
+                    about += 1;
+                    assert!(
+                        needles(&ctx).worth_asking(word, &[], &ctx),
+                        "{word} from {}",
+                        cwd.display()
+                    );
+                }
+            }
+        }
+        assert!(about > 100, "{about}");
+        // The home directory, on the way to `~/.npmrc` and holding none of
+        // its text, and a hook file read under the name of the directory
+        // its tool moved, which no string rule's text finds either.
+        let at_home = crate::resolve::EvalContext::at(&home);
+        let at_codex = crate::resolve::EvalContext::at(&codex);
+        let at_root = crate::resolve::EvalContext::at(&root);
+        for (word, ctx) in [
+            (".", &at_home),
+            (h.as_str(), &at_root),
+            ("hooks.json", &at_codex),
+            ("codex-home-x9/hooks.json", &at_root),
+        ] {
+            assert!(could_be_about(&guards, word, &[], ctx), "{word}");
+            assert!(needles(ctx).worth_asking(word, &[], ctx), "{word}");
+        }
     }
 
     /// The opening of a line ends at `until`, across every reading and the
