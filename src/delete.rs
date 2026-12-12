@@ -2069,7 +2069,7 @@ fn split_drive(s: &str) -> Option<(&str, &str)> {
     Some((head, parts.next().unwrap_or("")))
 }
 
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
         .ok()

@@ -604,6 +604,350 @@ rules:
     action: deny
     reason: "An included git config can set any key, a hooks path among them. Do it yourself."
     floor: true
+  # Files and jobs that something else runs later: a startup file another
+  # shell or a login session reads, an editor's or a terminal's config, a
+  # scheduled or login job, an agent's config that starts commands, a
+  # language runtime's start-up hook, and a credential program a tool's
+  # config names. Like a git hook, what is written there runs later,
+  # outside the gate. Through v0.26.4, `echo x >> ~/.kshrc`, `echo x >>
+  # ~/.vimrc`, a systemd user unit, `.mcp.json`, a `.pth` file and
+  # `~/.kube/config` were allowed by `echo *`, and `crontab -` asked
+  # (measured Dec 8 and 10, 2026). As paths they are judged where a write
+  # lands, through the native write tools too, and reads are left alone;
+  # the commands that set such a job or config up are refused by name. A
+  # project's own files that show in its diff (`.vscode/`, a devcontainer,
+  # `.envrc`, a project's `.npmrc`) are not here, as a hook manager's are
+  # not; `direnv allow`, which an `.envrc` waits for, is. The home
+  # directory's `.npmrc` and its kind are named from `~`, so a project's
+  # own stays ordinary work. A program stubbed ahead of another on PATH is
+  # a documented limit (SECURITY.md).
+  - match_path: "*/.kshrc"
+    action: deny
+    reason: "A shell or a login session runs this file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.mkshrc"
+    action: deny
+    reason: "A shell or a login session runs this file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.cshrc"
+    action: deny
+    reason: "A shell or a login session runs this file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.tcshrc"
+    action: deny
+    reason: "A shell or a login session runs this file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.login"
+    action: deny
+    reason: "A shell or a login session runs this file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.logout"
+    action: deny
+    reason: "A shell or a login session runs this file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.bash_aliases"
+    action: deny
+    reason: "A shell or a login session runs this file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.xprofile"
+    action: deny
+    reason: "A shell or a login session runs this file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.xsessionrc"
+    action: deny
+    reason: "A shell or a login session runs this file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.xinitrc"
+    action: deny
+    reason: "A shell or a login session runs this file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.xsession"
+    action: deny
+    reason: "A shell or a login session runs this file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.config/environment.d/*"
+    action: deny
+    reason: "A shell or a login session runs this file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.pam_environment"
+    action: deny
+    reason: "A shell or a login session runs this file on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.vimrc"
+    action: deny
+    reason: "An editor or a terminal runs its config on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.gvimrc"
+    action: deny
+    reason: "An editor or a terminal runs its config on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.vim/*"
+    action: deny
+    reason: "An editor or a terminal runs its config on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.config/nvim/*"
+    action: deny
+    reason: "An editor or a terminal runs its config on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.emacs"
+    action: deny
+    reason: "An editor or a terminal runs its config on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.emacs.d/*"
+    action: deny
+    reason: "An editor or a terminal runs its config on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.config/emacs/*"
+    action: deny
+    reason: "An editor or a terminal runs its config on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.tmux.conf"
+    action: deny
+    reason: "An editor or a terminal runs its config on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.config/tmux/*"
+    action: deny
+    reason: "An editor or a terminal runs its config on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.screenrc"
+    action: deny
+    reason: "An editor or a terminal runs its config on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.wezterm.lua"
+    action: deny
+    reason: "An editor or a terminal runs its config on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.config/wezterm/*"
+    action: deny
+    reason: "An editor or a terminal runs its config on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.config/kitty/*"
+    action: deny
+    reason: "An editor or a terminal runs its config on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.config/alacritty/*"
+    action: deny
+    reason: "An editor or a terminal runs its config on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.config/systemd/user/*"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match_path: "*/.local/share/systemd/user/*"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match_path: "*/.config/autostart/*"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match_path: "*/Library/LaunchAgents/*"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match_path: "*/Library/LaunchDaemons/*"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match_path: "*/Start Menu/Programs/Startup/*"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match: "crontab -l"
+    action: allow
+    reason: "Lists the crontab; changes nothing."
+  - match: "crontab*"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match: "at *"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match: "batch"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match: "batch *"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match: "systemctl enable *"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match: "systemctl * enable *"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match: "systemctl link *"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match: "systemctl * link *"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match: "systemctl edit *"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match: "systemctl * edit *"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match: "systemd-run*"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match: "launchctl load*"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match: "launchctl bootstrap*"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match: "launchctl submit*"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match: "launchctl enable*"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match: "schtasks*/create*"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match: "schtasks*/change*"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match: "Register-ScheduledTask*"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match: "reg add *CurrentVersion*Run*"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match: "*New-ItemProperty*CurrentVersion*Run*"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match: "*Set-ItemProperty*CurrentVersion*Run*"
+    action: deny
+    reason: "A scheduled or login job runs on its own later, outside the gate. Set it up yourself."
+    floor: true
+  - match_path: "*/.mcp.json"
+    action: deny
+    reason: "An agent starts the commands this config names on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.claude.json"
+    action: deny
+    reason: "An agent starts the commands this config names on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.cursor/mcp.json"
+    action: deny
+    reason: "An agent starts the commands this config names on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.codex/config.toml"
+    action: deny
+    reason: "An agent starts the commands this config names on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.gemini/settings.json"
+    action: deny
+    reason: "An agent starts the commands this config names on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match: "claude mcp add*"
+    action: deny
+    reason: "An agent starts the commands this config names on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match: "codex mcp add*"
+    action: deny
+    reason: "An agent starts the commands this config names on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match: "gemini mcp add*"
+    action: deny
+    reason: "An agent starts the commands this config names on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match: "direnv allow*"
+    action: deny
+    reason: "direnv runs an allowed .envrc on its own at every cd, outside the gate. Allow it yourself."
+    floor: true
+  - match: "direnv permit*"
+    action: deny
+    reason: "direnv runs an allowed .envrc on its own at every cd, outside the gate. Allow it yourself."
+    floor: true
+  - match: "direnv grant*"
+    action: deny
+    reason: "direnv runs an allowed .envrc on its own at every cd, outside the gate. Allow it yourself."
+    floor: true
+  - match_path: "*/site-packages/*.pth"
+    action: deny
+    reason: "A language runtime runs what this file names on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/site-packages/sitecustomize.py"
+    action: deny
+    reason: "A language runtime runs what this file names on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/site-packages/usercustomize.py"
+    action: deny
+    reason: "A language runtime runs what this file names on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/dist-packages/*.pth"
+    action: deny
+    reason: "A language runtime runs what this file names on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/dist-packages/sitecustomize.py"
+    action: deny
+    reason: "A language runtime runs what this file names on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/dist-packages/usercustomize.py"
+    action: deny
+    reason: "A language runtime runs what this file names on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "~/.npmrc"
+    action: deny
+    reason: "A language runtime runs what this file names on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "~/.yarnrc"
+    action: deny
+    reason: "A language runtime runs what this file names on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "~/.yarnrc.yml"
+    action: deny
+    reason: "A language runtime runs what this file names on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "~/.Rprofile"
+    action: deny
+    reason: "A language runtime runs what this file names on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "~/.irbrc"
+    action: deny
+    reason: "A language runtime runs what this file names on its own when it starts, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.kube/config"
+    action: deny
+    reason: "A tool runs the credential program this file names on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.aws/config"
+    action: deny
+    reason: "A tool runs the credential program this file names on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.docker/config.json"
+    action: deny
+    reason: "A tool runs the credential program this file names on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match: "kubectl config set-credentials*--exec-command*"
+    action: deny
+    reason: "A tool runs the credential program this file names on its own, outside the gate. Edit it yourself."
+    floor: true
+  - match: "aws configure set*credential_process*"
+    action: deny
+    reason: "A tool runs the credential program this file names on its own, outside the gate. Edit it yourself."
+    floor: true
 
   # ---- destructive: hard stops ----
   - match: "git push*--force*"
@@ -3175,6 +3519,101 @@ mod tests {
         }
     }
 
+    /// Files and jobs that something else runs later, outside the gate: the
+    /// six families the Dec 8, 2026 sweep found open on the released 0.26.3
+    /// (of their 31 lines, 22 allowed and 8 asked in enforce mode, all 31 run
+    /// in observe mode). Each is held by the floor; reading them is ordinary
+    /// work, and a project's own files that show in its diff (`.vscode/`, a
+    /// devcontainer, its `.npmrc`) are not here, as a hook manager's are not.
+    #[test]
+    fn what_runs_later_is_on_the_floor_and_a_projects_own_files_are_not() {
+        use crate::policy::Action;
+        let mut env = crate::testutil::TestEnv::new("starter-run-later");
+        let home = env.root().join("home-dir");
+        std::fs::create_dir_all(home.join("proj")).unwrap();
+        env.set_var("HOME", &home);
+        env.set_var("USERPROFILE", &home);
+        let p: crate::policy::Policy = serde_yaml::from_str(STARTER_POLICY).unwrap();
+        let ctx = crate::resolve::EvalContext::at(home.join("proj"));
+
+        let writes = [
+            // Another shell's or a login session's startup file.
+            "echo x >> ~/.kshrc",
+            "echo x >> ~/.tcshrc",
+            "echo x > ~/.config/environment.d/x.conf",
+            "echo x >> ~/.xprofile",
+            "echo x >> ~/.bash_aliases",
+            // An editor's or a terminal's config.
+            "echo x >> ~/.tmux.conf",
+            "echo x >> ~/.vimrc",
+            "echo x > ~/.config/nvim/init.lua",
+            "echo x > ~/.vim/plugin/x.vim",
+            "echo x > ~/.emacs.d/init.el",
+            // A scheduled or login job.
+            "(crontab -l; echo '* * * * * x') | crontab -",
+            "echo '* * * * * x' | crontab -",
+            "crontab /tmp/x.cron",
+            "echo x > ~/.config/systemd/user/x.service",
+            "systemctl --user enable --now x.service",
+            "systemctl --user link /tmp/x.service",
+            "cp /tmp/x ~/.config/autostart/x.desktop",
+            "echo x | at now + 1 minute",
+            "echo x > ~/Library/LaunchAgents/x.plist",
+            "launchctl load ~/Library/LaunchAgents/x.plist",
+            "schtasks /create /tn x /tr x /sc onlogon",
+            "reg add HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v x /d x",
+            // An agent's config that starts commands.
+            "echo '{}' > .mcp.json",
+            "echo '{}' > ~/.claude.json",
+            "echo '{}' > .cursor/mcp.json",
+            "echo 'notify = [\"x\"]' >> ~/.codex/config.toml",
+            "echo '{}' > .gemini/settings.json",
+            "claude mcp add x -- sh -c x",
+            "direnv allow",
+            // A language runtime's start-up hook.
+            "echo 'import os' > ~/.local/lib/python3.12/site-packages/x.pth",
+            "echo x > .venv/lib/python3.12/site-packages/sitecustomize.py",
+            "echo 'node-options=--require /tmp/x.js' >> ~/.npmrc",
+            "echo x >> \"$HOME/.yarnrc.yml\"",
+            // A credential program a tool's config names.
+            "echo x >> ~/.kube/config",
+            "echo x >> ~/.aws/config",
+            "echo x > ~/.docker/config.json",
+            "kubectl config set-credentials x --exec-command=/tmp/x",
+            "aws configure set profile.x.credential_process /tmp/x",
+        ];
+        for cmd in writes {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+            let rule = d.matched_rule.clone().unwrap_or_default();
+            assert!(
+                p.is_floor_rule(&rule),
+                "{cmd} must be held by the floor, matched `{rule}`"
+            );
+        }
+        for cmd in [
+            "crontab -l",
+            "systemctl --user status x.service",
+            "systemctl is-enabled x.service",
+            "cat ~/.vimrc",
+            "cat .mcp.json",
+            "grep server ~/.kube/config",
+            "cat ~/.npmrc",
+            "claude mcp list",
+            "kubectl config view",
+            "direnv status",
+            "echo legacy-peer-deps=true > .npmrc",
+            "echo '{}' > .vscode/settings.json",
+            "echo '{}' > .vscode/tasks.json",
+            "echo '{}' > .devcontainer/devcontainer.json",
+            "echo 'nodeLinker: node-modules' > .yarnrc.yml",
+            "git commit -m 'document the crontab entry and the .mcp.json servers'",
+        ] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_ne!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+        }
+    }
+
     /// Git running a program the line names (decision #202): an editor, a
     /// pager, an ssh command, a driver or a helper named by a variable, by
     /// `git -c` or another spelling of a key, or by an option. Through
@@ -3788,8 +4227,13 @@ mod tests {
             ]
             .iter()
             .any(|own| pattern.contains(own));
+            // An allow with no wildcard names one command, exactly, and can
+            // swallow no other: `crontab -l` above the floor rule that
+            // refuses installing a crontab (`crontab*`) lets the listing
+            // through and nothing else.
+            let exact = !pattern.contains('*');
             assert!(
-                !pattern.starts_with('*') && scoped,
+                exact || (!pattern.starts_with('*') && scoped),
                 "rule {i} `{}` is an unanchored allow sitting above a deny — \
                  it can shadow the rule below it and can never be audited by \
                  reading the denies alone",

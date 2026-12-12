@@ -257,6 +257,16 @@ fn moved_dirs() -> std::borrow::Cow<'static, [(Vec<String>, &'static str)]> {
     }
 }
 
+/// The last component of every directory read under a default name
+/// (`under_default_name`), lowercased: a path inside one holds it, where
+/// the default name it is also read under is nowhere in the path.
+pub(crate) fn moved_names() -> Vec<String> {
+    moved_dirs()
+        .iter()
+        .filter_map(|(dir, _)| dir.last().cloned())
+        .collect()
+}
+
 fn read_moved_dirs() -> Vec<(Vec<String>, &'static str)> {
     let mut out = Vec::new();
     for (dir, name) in moved_paths() {
