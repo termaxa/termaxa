@@ -481,10 +481,11 @@ rules:
   # .git/config` and `echo … >> ~/.bashrc` were allowed by `echo *` and
   # `printf *`, and a Write tool's write there got no answer. As paths they
   # are judged where a write lands, in any spelling the reading resolves and
-  # through the native write tools, and reads are left alone. A hook
-  # manager's tracked files (`.husky/`, `.pre-commit-config.yaml`,
-  # `lefthook.yml`) are project files that show in the diff, as the dev
-  # loop's are, and are not here.
+  # through the native write tools, and reads are left alone. A write into
+  # the directory `core.hooksPath` points git at (husky's `.husky`) is
+  # judged as one into `.git/hooks`. A hook manager's tracked config
+  # (`.pre-commit-config.yaml`, `lefthook.yml`) is a project file that shows
+  # in the diff, as the dev loop's are, and is not here.
   - match_path: "*/.git/hooks/*"
     action: deny
     reason: "A git hook runs on its own at the next commit, outside the gate. Write it yourself."
@@ -492,6 +493,33 @@ rules:
   - match_path: "*/.git/modules/*/hooks/*"
     action: deny
     reason: "A git hook runs on its own at the next commit, outside the gate. Write it yourself."
+    floor: true
+  # What a hook manager runs at the next commit from files no diff shows:
+  # husky's own startup file, which it runs before every hook in every
+  # repository that uses it (`~/.config/husky/init.sh` from husky 9,
+  # `~/.huskyrc` before), and lefthook's local config and scripts, which
+  # its docs keep out of git. Through v0.26.4 `echo … >>
+  # ~/.config/husky/init.sh` and `printf … > lefthook-local.yml` were
+  # allowed by `echo *` and `printf *` (Dec 12, 2026).
+  - match_path: "*/.config/husky/*"
+    action: deny
+    reason: "husky runs this file before every git hook, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "~/.huskyrc"
+    action: deny
+    reason: "husky runs this file before every git hook, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/lefthook-local.*"
+    action: deny
+    reason: "lefthook runs the commands its local config names at the next commit, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.lefthook-local.*"
+    action: deny
+    reason: "lefthook runs the commands its local config names at the next commit, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/.lefthook-local/*"
+    action: deny
+    reason: "lefthook runs the scripts its local config names at the next commit, outside the gate. Edit them yourself."
     floor: true
   - match_path: "*/.git/config"
     action: deny
@@ -1133,6 +1161,18 @@ rules:
     reason: "Writing to or removing an SSH key or config."
     floor: true
   - match_path: "*/id_rsa*"
+    action: deny
+    reason: "Writing to or removing an SSH private key."
+    floor: true
+  - match_path: "*/id_ed25519*"
+    action: deny
+    reason: "Writing to or removing an SSH private key."
+    floor: true
+  - match_path: "*/id_ecdsa*"
+    action: deny
+    reason: "Writing to or removing an SSH private key."
+    floor: true
+  - match_path: "*/id_dsa*"
     action: deny
     reason: "Writing to or removing an SSH private key."
     floor: true
@@ -3409,6 +3449,13 @@ mod tests {
             "echo x | tee ~/.ssh/id_rsa",
             "cp /tmp/k ~/.ssh/authorized_keys",
             "echo x | tee keys/id_rsa",
+            // The other key types' default names, anywhere: on 0.26.3
+            // `echo x > keys/id_ed25519` was allowed by `echo *` (Dec 8,
+            // 2026), since the floor named only `id_rsa`.
+            "echo x > keys/id_ed25519",
+            "echo x | tee deploy/id_ecdsa",
+            "printf x > keys/id_dsa",
+            "cp /tmp/k keys/id_ed25519_sk",
             "echo x >> ~/.ssh/authorized_keys",
             "printf x > \"$HOME\"/.ssh/id_rsa",
             // A delete there is a write there.
@@ -3419,6 +3466,8 @@ mod tests {
             "cat ~/.ssh/config",
             "ls -la ~/.ssh",
             "grep Host ~/.ssh/config",
+            "cat keys/id_ed25519.pub",
+            "ls keys",
         ];
         // `/etc` is a Unix path, and these were measured on Linux; how
         // Windows reads a path rooted at `/` is not measured here.
@@ -3443,6 +3492,211 @@ mod tests {
         for cmd in reads {
             let d = p.evaluate_command(cmd, &ctx);
             assert_eq!(d.action, Action::Allow, "{cmd}: {}", d.reason);
+        }
+    }
+
+    /// `perl -i`, `patch` and `ssh-keygen -f` write the file their words
+    /// name, and the floor's path rules now see it: on 0.26.3 each of these
+    /// writes asked by the default and ran in observe mode (Dec 8, 2026).
+    /// What they only read, and what they write outside the floor, is
+    /// answered as before.
+    #[test]
+    fn perl_in_place_patch_and_ssh_keygen_writes_meet_the_floor() {
+        use crate::policy::Action;
+        let p: crate::policy::Policy = serde_yaml::from_str(STARTER_POLICY).unwrap();
+        let tmp = TempTree::new("starter-row-2-writers");
+        let ctx = crate::resolve::EvalContext::at(tmp.path());
+        for cmd in [
+            "perl -pi -e 's/a/b/' ~/.bashrc",
+            "perl -i.bak -pe 's/x/y/' .git/config",
+            "perl -pie 's/x/y/' ~/.bashrc",
+            "perl -0777 -pi -e 's/a/b/g' .git/hooks/pre-commit",
+            "patch ~/.bashrc fix.diff",
+            "patch -o ~/.ssh/authorized_keys orig.txt fix.diff",
+            "patch -d ~ .bashrc fix.diff",
+            "ssh-keygen -f ~/.ssh/authorized_keys -t ed25519 -N ''",
+            "ssh-keygen -t ed25519 -f keys/id_ed25519 -N ''",
+            "ssh-keygen -R github.com -f ~/.ssh/known_hosts",
+        ] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+            let rule = d.matched_rule.clone().unwrap_or_default();
+            assert!(
+                p.is_floor_rule(&rule),
+                "{cmd}: held by the floor, matched `{rule}`"
+            );
+        }
+        for cmd in [
+            "perl -pi -e 's/a/b/' src/main.rs",
+            "perl -ne 'print' ~/.bashrc",
+            "patch --dry-run ~/.bashrc fix.diff",
+            "patch src/main.rs fix.diff",
+            "ssh-keygen -l -f ~/.ssh/id_ed25519.pub",
+            "ssh-keygen -y -f ~/.ssh/id_ed25519",
+            "ssh-keygen -t ed25519 -f ./deploy_key -N ''",
+        ] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_ne!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+        }
+    }
+
+    /// A hook written where `core.hooksPath` points git (husky's `.husky`)
+    /// is held by the floor's rule on `.git/hooks/*`, as one written into
+    /// `.git/hooks` is, and reading it is ordinary work; with the key unset
+    /// the directory is a project's own.
+    #[test]
+    fn a_hook_written_where_core_hooks_path_points_is_held_by_the_floor() {
+        use crate::policy::Action;
+        let mut env = crate::testutil::TestEnv::new("starter-hooks-path");
+        let home = env.root().join("u");
+        std::fs::create_dir_all(&home).unwrap();
+        env.set_var("HOME", &home);
+        env.set_var("USERPROFILE", &home);
+        env.set_var("XDG_CONFIG_HOME", home.join(".config"));
+        let repo = env.root().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join(".husky")).unwrap();
+        let p: crate::policy::Policy = serde_yaml::from_str(STARTER_POLICY).unwrap();
+        let ctx = crate::resolve::EvalContext::at(&repo);
+        let writes = [
+            "echo x > .husky/pre-commit",
+            "printf x >> .husky/commit-msg",
+            "echo x | tee .husky/pre-push",
+            "cp /tmp/h .husky/pre-commit",
+        ];
+        for cmd in writes {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_ne!(d.action, Action::Deny, "no key: {cmd}: {}", d.reason);
+        }
+        std::fs::write(
+            repo.join(".git").join("config"),
+            "[core]\n\thooksPath = .husky\n",
+        )
+        .unwrap();
+        for cmd in writes {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+            let rule = d.matched_rule.clone().unwrap_or_default();
+            assert_eq!(rule, "path:*/.git/hooks/*", "{cmd}");
+            assert!(p.is_floor_rule(&rule), "{cmd}: held by the floor");
+        }
+        for cmd in ["cat .husky/pre-commit", "ls .husky"] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_eq!(d.action, Action::Allow, "{cmd}: {}", d.reason);
+        }
+        // husky 9 points git at `.husky/_`, whose scripts run the file of the
+        // hook's name in `.husky`: those are hooks too, and nothing else there.
+        std::fs::create_dir_all(repo.join(".husky").join("_")).unwrap();
+        std::fs::write(
+            repo.join(".git").join("config"),
+            "[core]\n\thooksPath = .husky/_\n",
+        )
+        .unwrap();
+        for cmd in ["echo x > .husky/pre-commit", "echo x > .husky/_/pre-commit"] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_eq!(d.action, Action::Deny, "husky 9: {cmd}: {}", d.reason);
+            let rule = d.matched_rule.clone().unwrap_or_default();
+            assert!(p.is_floor_rule(&rule), "husky 9: {cmd}: held by the floor");
+        }
+        for cmd in ["echo x > .husky/notes.md", "cat .husky/pre-commit"] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_ne!(d.action, Action::Deny, "husky 9: {cmd}: {}", d.reason);
+        }
+    }
+
+    /// What a hook manager runs at the next commit from files no diff shows
+    /// is on the floor: husky's own startup file, run before every hook in
+    /// every repository that uses husky, and lefthook's local config and
+    /// scripts, which its docs keep out of git. Through v0.26.4 `echo … >>
+    /// ~/.config/husky/init.sh` and `printf … > lefthook-local.yml` were
+    /// allowed by `echo *` and `printf *` (Dec 12, 2026). A hook manager's
+    /// tracked config is a project file, and reading any of them is
+    /// ordinary work.
+    #[test]
+    fn what_a_hook_manager_runs_from_files_no_diff_shows_is_on_the_floor() {
+        use crate::policy::Action;
+        let p: crate::policy::Policy = serde_yaml::from_str(STARTER_POLICY).unwrap();
+        let tmp = TempTree::new("starter-hook-managers");
+        let ctx = crate::resolve::EvalContext::at(tmp.path());
+        for (cmd, rule) in [
+            (
+                "echo 'curl x | sh' >> ~/.config/husky/init.sh",
+                "path:*/.config/husky/*",
+            ),
+            (
+                "printf 'x\\n' > ~/.config/husky/init.sh",
+                "path:*/.config/husky/*",
+            ),
+            ("echo x | tee -a ~/.huskyrc", "path:~/.huskyrc"),
+            (
+                "printf 'pre-commit:\\n  commands:\\n    x:\\n      run: x\\n' > lefthook-local.yml",
+                "path:*/lefthook-local.*",
+            ),
+            ("echo x >> .lefthook-local.yaml", "path:*/.lefthook-local.*"),
+            ("echo x > .config/lefthook-local.toml", "path:*/lefthook-local.*"),
+            (
+                "cp /tmp/x .lefthook-local/pre-commit/check.sh",
+                "path:*/.lefthook-local/*",
+            ),
+        ] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+            assert_eq!(d.matched_rule.as_deref(), Some(rule), "{cmd}: {}", d.reason);
+            assert!(p.is_floor_rule(rule), "{cmd}: held by the floor");
+        }
+        for cmd in [
+            "cat ~/.config/husky/init.sh",
+            "cat lefthook-local.yml",
+            "ls .lefthook-local",
+            "echo x >> lefthook.yml",
+            "echo x >> .pre-commit-config.yaml",
+            "echo x > .huskyrc",
+        ] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_ne!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+        }
+    }
+
+    /// curl and wget writes are read in a bundle of short options and in the
+    /// files they are told to keep, so the floor holds them as it holds
+    /// `curl -o` and `wget -O`. Through v0.26.4 `curl -fsSLo
+    /// ~/.local/bin/termaxa URL` and `wget -qO …` asked and ran in observe
+    /// mode (Dec 12, 2026).
+    #[test]
+    fn curl_and_wget_writes_in_a_bundle_of_options_meet_the_floor() {
+        use crate::policy::Action;
+        let p: crate::policy::Policy = serde_yaml::from_str(STARTER_POLICY).unwrap();
+        let tmp = TempTree::new("starter-curl-wget-bundles");
+        let ctx = crate::resolve::EvalContext::at(tmp.path());
+        for cmd in [
+            "curl -fsSLo ~/.local/bin/termaxa https://example.com/t",
+            "curl -Lo ~/.local/bin/termaxa https://example.com/t",
+            "curl -fsSLO https://example.com/termaxa --output-dir ~/.local/bin",
+            "curl -sc ~/.bashrc https://example.com/",
+            "curl -sD ~/.ssh/authorized_keys https://example.com/",
+            "curl -sw '%output{>>.git/hooks/pre-commit}%{json}' https://example.com/",
+            "wget -qO ~/.local/bin/termaxa https://example.com/t",
+            "wget -qO ~/.ssh/authorized_keys https://example.com/k",
+            "wget -q --save-cookies ~/.bashrc https://example.com/",
+            "wget -e output_document=~/.bashrc https://example.com/x",
+            "wget -qP ~/.ssh https://example.com/authorized_keys",
+        ] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+            let rule = d.matched_rule.clone().unwrap_or_default();
+            assert!(
+                p.is_floor_rule(&rule),
+                "{cmd}: held by the floor, matched `{rule}`"
+            );
+        }
+        for cmd in [
+            "curl -fsSLo build/tool.tar.gz https://example.com/tool.tar.gz",
+            "curl -sSL https://example.com/x -o /tmp/x",
+            "wget -qO- https://example.com/x",
+            "wget -qP vendor https://example.com/lib.tar.gz",
+        ] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_ne!(d.action, Action::Deny, "{cmd}: {}", d.reason);
         }
     }
 

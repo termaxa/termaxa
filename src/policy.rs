@@ -1012,11 +1012,23 @@ impl Policy {
         targets: &[crate::resolve::ResolvedTarget],
     ) -> Option<(usize, &Rule, String, crate::resolve::TargetRole)> {
         let mut path_hit: Option<(usize, &Rule, String, crate::resolve::TargetRole)> = None;
+        // A target in the directory `core.hooksPath` points git at is also
+        // read where it would be in `.git/hooks` (`gitread::hooks_view`).
+        let hooks_views: Vec<Option<String>> = targets
+            .iter()
+            .map(|t| {
+                t.resolved
+                    .as_deref()
+                    .filter(|_| t.role.is_destructive())
+                    .and_then(crate::gitread::hooks_view)
+                    .map(|v| v.display().to_string())
+            })
+            .collect();
         for (idx, rule) in self.rules.iter().enumerate() {
             if rule.match_path.is_none() {
                 continue;
             }
-            for t in targets {
+            for (t, hooks_view) in targets.iter().zip(&hooks_views) {
                 // A path rule protects a file from being CHANGED, so it looks
                 // only at roles that change one. `cp .env backup.txt` reads
                 // .env and leaves it exactly as it was; denying that is the
@@ -1039,7 +1051,10 @@ impl Policy {
                 // gate could read only the end of, by the end of its path,
                 // which only a rule matching at any depth can name.
                 let hit = match (&t.resolved, &t.end) {
-                    (Some(p), _) => rule.matches_path(&p.display().to_string()),
+                    (Some(p), _) => {
+                        rule.matches_path(&p.display().to_string())
+                            || hooks_view.as_deref().is_some_and(|v| rule.matches_path(v))
+                    }
                     (None, Some(end)) => {
                         rule.matches_path_end(end) || rule.matches_home_start(&t.as_written)
                     }
