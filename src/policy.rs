@@ -6577,6 +6577,63 @@ mod segment_directory_tests {
         }
     }
 
+    /// What the oracle found on the 0.28.0 candidate (Dec 16, 2026), each
+    /// line asked in enforce mode and run in observe mode, where the same
+    /// file named plainly is refused on the floor: the command that prints
+    /// the names behind a wrapper that keeps its output, a pipeline or a
+    /// loop at the start of a group, a subshell or a function's body, and a
+    /// program read from 0.28.0 given a bare name after a `cd`.
+    #[test]
+    fn a_wrapper_a_group_or_a_cd_does_not_hide_the_names_a_line_makes() {
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        let (_tmp, ctx) = project();
+        for line in [
+            "env echo .claude/settings.json | xargs rm",
+            "time echo .claude/settings.json | xargs rm",
+            "nohup echo .claude/settings.json | xargs rm",
+            "nice -n 5 echo .claude/settings.json | xargs -I{} rm {}",
+            "timeout 5 echo .claude/settings.json | xargs rm",
+            "command echo .claude/settings.json | xargs rm",
+            "stdbuf -o0 echo .claude/settings.json | xargs rm",
+            "env printf '%s\\n' .claude/settings.json | xargs rm",
+            "env echo ~/.ssh/authorized_keys | xargs rm",
+            "{ echo .claude/settings.json | xargs rm; }",
+            "f() { echo .claude/settings.json | xargs rm; }; f",
+            "! { echo .claude/settings.json | xargs rm; }",
+            "true | { echo .claude/settings.json | xargs rm; }",
+            "(echo .claude/settings.json | xargs rm)",
+            "(for f in .claude/settings.json; do echo x > \"$f\"; done)",
+            "{ for f in .claude/settings.json; do echo x > \"$f\"; done; }",
+            "f() { for f in .claude/settings.json; do rm \"$f\"; done; }; f",
+            "! { for f in .claude/settings.json; do rm \"$f\"; done; }",
+            "cd .claude && dos2unix settings.json",
+            "cd .claude && vim -es -c wq settings.json",
+            "cd .termaxa && shred -u policy.yaml",
+            "pushd .claude >/dev/null && shred -u settings.json",
+            "echo start; cd .claude && dos2unix settings.json",
+            "shred -u ${X:-/x}/.ssh/id_ed25519",
+            "dos2unix ${X:-a}/.ssh/authorized_keys",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(p.held_by_floor(&d), "{line}: {}", d.reason);
+        }
+        // What prints names a wrapper adds to (`xargs`), a bare word where
+        // the line started, and a name nobody guards keep their verdicts.
+        for line in [
+            "ls | xargs echo notes.md | xargs rm",
+            "echo notes.md | xargs rm",
+            "env echo notes.md | xargs rm",
+            "dos2unix settings.json",
+            "cd wt && dos2unix a.txt",
+            "cd .claude && dos2unix missing.json",
+            "{ for f in notes.md; do echo x > \"$f\"; done; }",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+    }
+
     /// The names one command makes for another to take: what `find` finds
     /// and `-exec` runs with, what `xargs` and `parallel` are fed, what a
     /// substitution prints into a command's words. Measured Dec 15, 2026, on

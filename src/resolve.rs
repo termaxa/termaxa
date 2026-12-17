@@ -67,6 +67,11 @@ pub struct EvalContext {
     /// relative target after either has a known end, this and then its own
     /// path, which a path rule matching at any depth can name.
     pub cwd_end: Vec<String>,
+    /// Whether a `cd` earlier on the line moved the shell to `cwd`, which is
+    /// then not where the line started: there a bare name (`authorized_keys`
+    /// after `cd ~/.ssh`) names a file in that directory as surely as
+    /// `./authorized_keys` does (`unread_writes`).
+    pub moved: bool,
 }
 
 impl EvalContext {
@@ -78,6 +83,7 @@ impl EvalContext {
             root: root.into(),
             cwd_known: true,
             cwd_end: Vec::new(),
+            moved: false,
         }
     }
 
@@ -91,6 +97,7 @@ impl EvalContext {
             root: d,
             cwd_known: true,
             cwd_end: Vec::new(),
+            moved: false,
         }
     }
 
@@ -109,6 +116,7 @@ impl EvalContext {
             root,
             cwd_known: true,
             cwd_end: Vec::new(),
+            moved: false,
         }
     }
 
@@ -119,6 +127,7 @@ impl EvalContext {
     fn in_dir(&self, dir: Option<PathBuf>, end: Option<Vec<String>>) -> Self {
         match dir {
             Some(d) if self.cwd_known => Self {
+                moved: self.moved || d != self.cwd,
                 cwd: d,
                 root: self.root.clone(),
                 cwd_known: true,
@@ -129,6 +138,7 @@ impl EvalContext {
                 root: self.root.clone(),
                 cwd_known: false,
                 cwd_end: end.unwrap_or_default(),
+                moved: self.moved,
             },
         }
     }
@@ -2453,18 +2463,57 @@ fn guarded_files(
     // A tree that lands above them, or in the home directory: what lands
     // in one of them, or at the top of the home directory (0.28.0: `cp -r
     // x/. ~/` with a `.bashrc` in it). A tree taken whole is read for what
-    // it holds of them where they lie (`taken_with`).
-    let lands_above = tree != place
+    // it holds of them where they lie (`taken_with`). And a file named as
+    // the gate is, landed in the home directory or on PATH, where it can
+    // stand in front of the gate (`lands_gate_name`). A tree removed or
+    // taken whole lands nowhere (`tree == place`): it is read for the
+    // gate's own files only (`delete::gate_files`), not for its name.
+    let lands = tree != place;
+    let lands_above = lands
         && (guarded.iter().any(|g| delete::is_inside(g, place))
             || delete::home_dir().is_some_and(|h| delete::is_inside(&h, place)));
-    if !lands_above {
+    let gate_named = lands && may_land_gate_name(place);
+    if !lands_above && !gate_named {
         return Vec::new();
     }
     delete::files_under(tree, budget)
         .into_iter()
         .map(|rel| place.join(rel))
-        .filter(|p| guarded.iter().any(|g| delete::is_inside(p, g)) || delete::in_home_top(p))
+        .filter(|p| {
+            (lands_above
+                && (guarded.iter().any(|g| delete::is_inside(p, g)) || delete::in_home_top(p)))
+                || (gate_named && lands_gate_name(p))
+        })
         .collect()
+}
+
+/// Whether a file landed at `path` is named as the gate is (`termaxa`,
+/// `termaxa.exe`, `termaxa.cmd` and the other names the starter's floor
+/// holds, `termaxa.` and any extension here, for the rules to judge) and
+/// lies where it can be run in the gate's place: in the home directory or
+/// in a directory on PATH. Until 0.28.0 a tree or an archive that landed
+/// `~/.local/bin/termaxa` was read only where the gate's own files are,
+/// and `tar -xf x.tar -C ~` was asked, and ran in observe mode, where `cp
+/// x ~/.local/bin/termaxa` is refused on the floor.
+fn lands_gate_name(path: &std::path::Path) -> bool {
+    let named = path.file_name().is_some_and(|n| {
+        let n = n.to_string_lossy().to_ascii_lowercase();
+        n == "termaxa" || n.starts_with("termaxa.")
+    });
+    named && path.parent().is_some_and(may_land_gate_name)
+}
+
+/// Whether `dir` is in the home directory or in (or above) a directory on
+/// PATH (`lands_gate_name`).
+fn may_land_gate_name(dir: &std::path::Path) -> bool {
+    if delete::home_dir().is_some_and(|h| delete::is_inside(dir, &h)) {
+        return true;
+    }
+    std::env::var_os("PATH").is_some_and(|p| {
+        std::env::split_paths(&p)
+            .filter(|d| d.is_absolute())
+            .any(|d| delete::is_inside(dir, &d) || delete::is_inside(&d, dir))
+    })
 }
 
 /// What a tree the gate cannot read may land at `place` (`landed`): each
@@ -3637,13 +3686,15 @@ fn unpacked_for_rules(ex: &Extract, ctx: &EvalContext, out: &mut Vec<ResolvedTar
     let inside_one = guarded.iter().any(|g| delete::is_inside(&destination, g));
     let above_one = guarded.iter().any(|g| delete::is_inside(g, &destination))
         || delete::home_dir().is_some_and(|h| delete::is_inside(&h, &destination));
-    if !inside_one && !above_one {
+    if !inside_one && !above_one && !may_land_gate_name(&destination) {
         return;
     }
     for land in member_landings(ex, &destination, &names) {
         if inside_one
-            || guarded.iter().any(|g| delete::is_inside(&land, g))
-            || delete::in_home_top(&land)
+            || ((above_one
+                && (guarded.iter().any(|g| delete::is_inside(&land, g))
+                    || delete::in_home_top(&land)))
+                || lands_gate_name(&land))
         {
             out.push(inside(land, TargetRole::Destination));
         }
@@ -3729,7 +3780,21 @@ fn unread_writes(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
                 }
             }
         } else if writes_what_it_names(&head, args) {
-            for w in paths_named(args).iter().filter(|w| file(w)) {
+            // After a `cd`, a bare name that is a file there is a path too:
+            // until 0.28.0 `cd ~/.ssh && dos2unix authorized_keys` and `cd
+            // .termaxa && shred -u policy.yaml` were asked, and ran in
+            // observe mode, where `dos2unix ./authorized_keys` was refused.
+            // Where the line started a bare word stays a word (`cargo
+            // install termaxa` names no file).
+            let mut named = paths_named(args);
+            if here.moved && here.cwd_known {
+                for w in bare_words(args) {
+                    if !named.contains(&w) && here.cwd.join(&w).is_file() {
+                        named.push(w);
+                    }
+                }
+            }
+            for w in named.iter().filter(|w| file(w)) {
                 let t = target(w, TargetRole::Presumed, &here);
                 if is_dir(&t) {
                     into(w, &mut out);
@@ -4343,7 +4408,24 @@ fn remote_spec(w: &str) -> bool {
     if w.contains("://") {
         return true;
     }
-    let Some(colon) = w.find(':') else {
+    // A colon inside `${ … }` is the expansion's, not a host's: until
+    // 0.28.0 `shred -u ${X:-/x}/.ssh/id_ed25519` was read as a remote file
+    // and asked, where `shred -u $X/.ssh/id_ed25519` is refused.
+    let mut depth = 0usize;
+    let mut colon = None;
+    let chars: Vec<(usize, char)> = w.char_indices().collect();
+    for (k, &(at, c)) in chars.iter().enumerate() {
+        match c {
+            '$' if chars.get(k + 1).is_some_and(|&(_, n)| n == '{') => depth += 1,
+            '}' if depth > 0 => depth -= 1,
+            ':' if depth == 0 => {
+                colon = Some(at);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(colon) = colon else {
         return false;
     };
     let before = &w[..colon];
@@ -5296,6 +5378,29 @@ fn writes_what_it_names(head: &str, args: &[String]) -> bool {
 /// space, which leaves a message's text alone (`gh pr create --body "edit
 /// ~/.bashrc"`); and it is not a place elsewhere or a URL. A bare word is a
 /// name, not a path: `cargo run --bin termaxa` names a program.
+/// The operands `paths_named` leaves out as words: no separator, not
+/// starting like a path, not an option or an assignment.
+fn bare_words(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut ended = false;
+    for a in args {
+        if !ended && a == "--" {
+            ended = true;
+            continue;
+        }
+        if (!ended && a.starts_with('-'))
+            || a.is_empty()
+            || a.contains(['/', '\\', '=', '$', '*', '?', '['])
+            || a.contains(char::is_whitespace)
+            || a.starts_with(['.', '~'])
+        {
+            continue;
+        }
+        out.push(a.clone());
+    }
+    out
+}
+
 fn paths_named(args: &[String]) -> Vec<String> {
     let mut words: Vec<&str> = Vec::new();
     let mut ended = false;
@@ -8357,6 +8462,49 @@ mod through_directory_tests {
             &format!("unzip -o {s}/a.zip -d ~/.ssh"),
             TargetRole::Destination,
             &home.join(".ssh"),
+        );
+
+        // A file named as the gate is, landed by a tree or an archive in
+        // the home directory, where it can stand in front of the gate on
+        // PATH: refused on the floor as `cp x ~/.local/bin/termaxa` is.
+        let gate = env.root().join("gate");
+        std::fs::create_dir_all(gate.join(".local").join("bin")).unwrap();
+        std::fs::write(gate.join(".local").join("bin").join("termaxa"), "x").unwrap();
+        let members = [(".local/bin/termaxa", "x")];
+        std::fs::write(
+            gate.join("g.tar"),
+            crate::archive::testing::tar_of(&members),
+        )
+        .unwrap();
+        std::fs::write(
+            gate.join("g.zip"),
+            crate::archive::testing::zip_of(&members),
+        )
+        .unwrap();
+        let g = gate.display().to_string();
+        let landed = home.join(".local").join("bin").join("termaxa");
+        for line in [
+            format!("cp -r {g}/. ~/"),
+            format!("cp -r {g}/.local ~/"),
+            format!("cp -r {g}/.local/bin/. ~/.local/bin/"),
+            format!("tar -xf {g}/g.tar -C ~"),
+            format!("unzip -o {g}/g.zip -d ~"),
+        ] {
+            read(&line, TargetRole::Destination, &landed);
+        }
+
+        // A tree removed in the home lands nowhere: a file in it named as
+        // the gate is, but not the gate, is not read for its name (on
+        // Windows the temporary directory is in the home).
+        std::fs::create_dir_all(home.join("old")).unwrap();
+        std::fs::write(home.join("old").join("termaxa"), "x").unwrap();
+        let old = home.join("old").join("termaxa");
+        let found = command_contents("rm -rf ~/old", &ctx);
+        assert!(
+            !found
+                .iter()
+                .any(|t| t.resolved.as_deref() == Some(old.as_path())),
+            "rm -rf ~/old: {found:?}"
         );
 
         // What holds nothing the floor names, away from the places it

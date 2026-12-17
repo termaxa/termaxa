@@ -911,7 +911,7 @@ const UNPRIVILEGED_WRAPPERS: [&str; 6] = ["env", "command", "nohup", "nice", "xa
 /// the first command of its body the way a wrapper does: `f()`, `f ()`,
 /// `function f` and `function f()`. The `{` after it is a wrapper of its
 /// own. `0` when there is no header there.
-fn function_header_len(tokens: &[String], i: usize) -> usize {
+pub(crate) fn function_header_len(tokens: &[String], i: usize) -> usize {
     fn name(t: &str) -> bool {
         !t.is_empty()
             && t.chars()
@@ -1827,6 +1827,37 @@ pub fn resolve_head(tokens: &[String]) -> Option<(String, usize)> {
         // the option takes one), its operands, and `KEY=VALUE` environment
         // assignments, which `env` and `sudo` both accept before the command
         // name (`after_runner`).
+        i = after_runner(&key, tokens, i + 1)?;
+    }
+}
+
+/// The wrappers a command's output passes through as the command wrote it:
+/// what `echo` prints behind `env`, `time` or `nohup` is what it prints
+/// alone. Not `xargs`, `parallel` or `watch`, which add to it or repeat it,
+/// and not `coproc`, whose output goes to the coprocess's pipe.
+const OUTPUT_KEEPING_WRAPPERS: [&str; 16] = [
+    "env", "command", "builtin", "nohup", "nice", "timeout", "time", "exec", "setsid", "stdbuf",
+    "sudo", "doas", "ionice", "chrt", "!", "{",
+];
+
+/// `resolve_head`, stepping over only the wrappers that keep a command's
+/// output as the command wrote it (`OUTPUT_KEEPING_WRAPPERS`), with the
+/// assignments and a function's header in front: the command whose output
+/// a pipeline passes on. A wrapper of any other kind is the head.
+pub(crate) fn output_head(tokens: &[String]) -> Option<(String, usize)> {
+    let mut i = tokens.iter().take_while(|t| is_env_assignment(t)).count();
+    loop {
+        let header = function_header_len(tokens, i);
+        if header > 0 && tokens.get(i + header).map(String::as_str) == Some("{") {
+            i += header;
+            continue;
+        }
+        let head = command_head(tokens.get(i)?);
+        let Some(key) =
+            runner_key(tokens, i).filter(|k| OUTPUT_KEEPING_WRAPPERS.contains(&k.as_str()))
+        else {
+            return Some((head, i));
+        };
         i = after_runner(&key, tokens, i + 1)?;
     }
 }

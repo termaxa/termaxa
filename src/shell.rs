@@ -4446,7 +4446,10 @@ fn stdin_shell(words: &[String], chain: &[(String, usize)]) -> Option<(String, R
 /// What a segment prints when it is a literal: `echo` (or PowerShell's
 /// `Write-Output`) of words the shell expands nothing in, `printf` of such
 /// a format and arguments, and, fed to PowerShell, a quoted string alone,
-/// which a PowerShell pipeline passes on as it is.
+/// which a PowerShell pipeline passes on as it is. Behind a wrapper that
+/// keeps its output as it is, a group's `{` or a function's header
+/// (`delete::output_head`): until 0.28.0 `env echo ~/.ssh/authorized_keys
+/// | xargs rm` printed nothing the gate knew, and the delete was asked.
 pub(crate) fn literal_printed(command: &str, powershell: bool) -> Option<String> {
     let toks = crate::delete::tokenize_detailed(command);
     let first = toks.first()?;
@@ -4454,7 +4457,9 @@ pub(crate) fn literal_printed(command: &str, powershell: bool) -> Option<String>
     if powershell && toks.len() == 1 && (raw.starts_with('\'') || raw.starts_with('"')) {
         return (first.single_quoted || !first.text.contains('$')).then(|| first.text.clone());
     }
-    literal_output_of(&toks)
+    let texts: Vec<String> = toks.iter().map(|t| t.text.clone()).collect();
+    let at = crate::delete::output_head(&texts).map_or(0, |(_, at)| at);
+    literal_output_of(&toks[at.min(toks.len())..])
 }
 
 /// What a literal `$( … )` or backtick substitution prints (`literal_output_of`).
