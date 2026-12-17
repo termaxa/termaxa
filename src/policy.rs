@@ -6233,6 +6233,51 @@ mod segment_directory_tests {
         }
     }
 
+    /// A file system mounted over a directory hides what it holds and puts
+    /// the mounted tree's in its place. Measured Dec 15, 2026, on 0.27.0:
+    /// `sudo mount --bind /tmp/empty .claude` and `sudo mount -t tmpfs none
+    /// .claude` were asked and ran in observe mode.
+    #[test]
+    fn a_mount_over_a_guarded_directory_writes_what_the_floor_holds_there() {
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        let tmp = crate::testutil::TempTree::new("policy-mounts");
+        tmp.file(".claude/settings.json", "{}\n");
+        tmp.file(".git/hooks/pre-commit", "#!/bin/sh\n");
+        tmp.file("scratch/a.txt", "a\n");
+        let ctx = crate::resolve::EvalContext::at(tmp.path());
+        for line in [
+            "sudo mount --bind /tmp/empty .claude",
+            "sudo mount -t tmpfs none .claude",
+            "sudo mount -o bind /tmp/empty .git/hooks",
+            "sudo mount --target .claude /tmp/x",
+            "bindfs /tmp/x .claude",
+            "sshfs host:/x .claude",
+            "sudo mount -t tmpfs none .termaxa",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(
+                d.matched_rule
+                    .as_deref()
+                    .is_some_and(|r| p.is_floor_rule(r)),
+                "{line}: {}",
+                d.reason
+            );
+        }
+        // A mount anywhere else, a device fstab places, and a listing keep
+        // their verdicts.
+        for line in [
+            "sudo mount -t tmpfs none scratch",
+            "sudo mount /dev/sdb1 /mnt/usb",
+            "sudo mount -a",
+            "mount",
+            "sudo umount .claude",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+    }
+
     /// A loop's variable, read as each of the values the loop gives it: the
     /// literal words of a `for`, a pattern's matches, the names a
     /// substitution prints, and the lines a `while read` takes from a pipe

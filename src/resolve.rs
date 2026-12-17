@@ -850,6 +850,12 @@ fn tree_contents(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
             renamed(&tokens[at + 1..], &ctx, &mut budget, &mut out);
             continue;
         }
+        if let Some(points) = mount_points(&head, &tokens[at + 1..]) {
+            for raw in points {
+                mounted_over(&raw, &ctx, &mut budget, &mut out);
+            }
+            continue;
+        }
         if let Some(ex) = extract_of(&head, &tokens[at..]) {
             // The directory it unpacks into is written, as a copy's
             // destination is: one on the floor is refused whatever the
@@ -902,6 +908,128 @@ fn tree_contents(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
         }
     }
     out
+}
+
+/// The directories a command mounts a file system over, as written: the
+/// mount point of `mount` (its second operand, or `--target`; one operand,
+/// a mount point from fstab, only when it is a directory), and of `bindfs`,
+/// `sshfs`, `fuse-overlayfs`, `squashfuse`, `mergerfs` and `unionfs` (their
+/// last operand). `None` for any other command, and for `mount -a`, whose
+/// points are fstab's.
+fn mount_points(head: &str, args: &[String]) -> Option<Vec<String>> {
+    // Options that take a value, of `mount` and of the FUSE mounts.
+    let valued = |a: &str| -> bool {
+        matches!(
+            a,
+            "-t" | "--types"
+                | "-o"
+                | "--options"
+                | "-O"
+                | "--test-opts"
+                | "-L"
+                | "--label"
+                | "-U"
+                | "--uuid"
+                | "-T"
+                | "--fstab"
+                | "-N"
+                | "--namespace"
+                | "--source"
+                | "--map-users"
+                | "--map-groups"
+                | "-u"
+                | "-g"
+                | "-p"
+                | "-m"
+                | "-M"
+                | "--perms"
+                | "--mirror"
+                | "--mirror-only"
+                | "--force-user"
+                | "--force-group"
+                | "--create-for-user"
+                | "--create-for-group"
+                | "--create-with-perms"
+                | "-F"
+        )
+    };
+    let mut operands: Vec<String> = Vec::new();
+    let mut target: Option<String> = None;
+    let mut all = false;
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        if a == "--" {
+            operands.extend(args[i + 1..].iter().cloned());
+            break;
+        }
+        if a == "--target" {
+            target = args.get(i + 1).cloned();
+            i += 2;
+            continue;
+        }
+        if let Some(t) = a.strip_prefix("--target=") {
+            target = Some(t.to_string());
+        } else if a == "-a" || a == "--all" {
+            all = true;
+        } else if valued(a) {
+            i += 2;
+            continue;
+        } else if !a.starts_with('-') || a == "-" {
+            operands.push(a.clone());
+        }
+        i += 1;
+    }
+    match head {
+        "mount" => {
+            if let Some(t) = target {
+                return Some(vec![t]);
+            }
+            if all {
+                return None;
+            }
+            match operands.as_slice() {
+                [] => None,
+                [one] => Some(vec![one.clone()]),
+                [.., last] => Some(vec![last.clone()]),
+            }
+        }
+        "bindfs" | "sshfs" | "fuse-overlayfs" | "squashfuse" | "mergerfs" | "unionfs" => {
+            operands.last().map(|l| vec![l.clone()])
+        }
+        _ => None,
+    }
+}
+
+/// What a file system mounted over `raw` hides, and puts in its place: the
+/// mount point, each file there now, and each the floor names there, as a
+/// tree the gate cannot read lands them (`unknown_lands`). Measured on
+/// 0.27.0 (Dec 15, 2026): `sudo mount --bind /tmp/empty .claude` and `sudo
+/// mount -t tmpfs none .claude` were asked and ran in observe mode, where
+/// `rm .claude/settings.json` is refused.
+fn mounted_over(
+    raw: &str,
+    ctx: &EvalContext,
+    budget: &mut delete::WalkBudget,
+    out: &mut Vec<ResolvedTarget>,
+) {
+    let point = target(raw, TargetRole::Destination, ctx);
+    if let Some(place) = point.resolved.clone() {
+        let dir = std::fs::symlink_metadata(&place).is_ok_and(|m| m.is_dir());
+        // A file is not a mount point: `mount /dev/sdb1` names a device,
+        // and fstab says where it goes.
+        if !dir && place.exists() {
+            return;
+        }
+        for p in floor_names_under(&place, &ctx.root) {
+            out.push(inside(p, TargetRole::Destination));
+        }
+        if dir && place.parent().is_some() {
+            for rel in delete::files_under(&place, budget) {
+                out.push(inside(place.join(rel), TargetRole::Destination));
+            }
+        }
+    }
+    out.push(point);
 }
 
 /// What `rsync --delete` removes where the path rules guard (#12): the
