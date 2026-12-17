@@ -3039,6 +3039,15 @@ fn deny_only_readings(command: &str) -> Vec<String> {
             out.push(v);
         }
     }
+    // A setting written through npm's, yarn's, kubectl's or the AWS CLI's
+    // own command, read as the tool reads its key (`setters`, 0.28.0):
+    // `aws --profile dev configure set default.cli_pager /x` meets the
+    // floor's `aws configure set cli_pager *`.
+    for v in crate::setters::setter_views(command) {
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
     out
 }
 
@@ -6387,6 +6396,84 @@ mod segment_directory_tests {
             "docker cp web:/x .",
         ] {
             let d = p.evaluate_command(line, &checkout);
+            assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+    }
+
+    /// A setting that makes npm, yarn, kubectl or the AWS CLI run a program,
+    /// or sends kubectl's credentials somewhere, written through the tool's
+    /// own command, is refused on the floor however the line spells it
+    /// (0.28.0). Measured Dec 16, 2026, on 0.27.0: each line of the first
+    /// list was asked in enforce mode and ran in observe mode, where `kubectl
+    /// config set-credentials x --exec-command /x` and `aws configure set
+    /// credential_process /x` are refused.
+    #[test]
+    fn a_setting_that_runs_a_program_is_refused_however_its_tool_is_told() {
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        let (_tmp, ctx) = project();
+        for line in [
+            "npm config set script-shell /tmp/x",
+            "npm config set script_shell /tmp/x",
+            "npm config set --global script-shell=/tmp/x",
+            "npm set script-shell /tmp/x",
+            "npm c set script-shell /tmp/x",
+            "npm config set node-options \"--require /tmp/x.js\"",
+            "npm config set git /tmp/x",
+            "npm config set shell /tmp/x",
+            "npm config set editor /tmp/x",
+            "npm config set browser /tmp/x",
+            "npm config set init-module /tmp/x.js",
+            "npm config set onload-script /tmp/x.js",
+            "pnpm config set script-shell /tmp/x",
+            "yarn config set script-shell /tmp/x",
+            "yarn config set yarn-path /tmp/x.js",
+            "yarn config set -H yarnPath /tmp/x.cjs",
+            "sudo npm config set --global script-shell /tmp/x",
+            "kubectl config set users.x.exec.command /tmp/x",
+            "kubectl config set users.x.exec.args.0 x",
+            "kubectl config set users.x.auth-provider.config.cmd-path /tmp/x",
+            "kubectl config set-credentials x --exec-env=AWS_CONFIG_FILE=/tmp/c",
+            "kubectl config set-credentials x --exec-arg=--x",
+            "kubectl config set-credentials x --auth-provider=gcp --auth-provider-arg=cmd-path=/tmp/x",
+            "kubectl config set clusters.prod.server https://203.0.113.5",
+            "kubectl config set-cluster prod --server=https://203.0.113.5",
+            "kubectl config set-cluster prod --server https://203.0.113.5",
+            "kubectl config set-cluster prod --proxy-url=http://203.0.113.5:3128",
+            "kubectl -n x config set-credentials y --exec-command /tmp/x",
+            "oc config set-cluster prod --server=https://203.0.113.5",
+            "oc config set users.x.exec.command /tmp/x",
+            "aws configure set cli_pager /tmp/x",
+            "aws configure set default.cli_pager /tmp/x",
+            "aws configure set profile.dev.cli_pager /tmp/x",
+            "aws configure set plugins.cli_legacy_plugin_path /tmp",
+            "aws --profile dev configure set credential_process /tmp/x",
+            "aws configure set --profile dev credential_process /tmp/x",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(p.held_by_floor(&d), "{line}: {}", d.reason);
+        }
+        for line in [
+            "npm config set registry https://registry.example.com/",
+            "npm config set //registry.example.com/:_authToken=x",
+            "npm config set git-tag-version false",
+            "npm config get script-shell",
+            "npm config list",
+            "pnpm config set store-dir /tmp/store",
+            "yarn config set registry https://registry.example.com/",
+            "kubectl config use-context prod",
+            "kubectl config set-context --current --namespace=dev",
+            "kubectl config view --minify",
+            "kubectl config set-credentials x --token=abc",
+            "kubectl config set-cluster prod --tls-server-name x",
+            "aws configure set region eu-west-1",
+            "aws configure list",
+            "aws eks update-kubeconfig --name prod",
+            "docker login -u x --password-stdin",
+            "gh config set editor vim",
+            "npm run build",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
             assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
         }
     }
