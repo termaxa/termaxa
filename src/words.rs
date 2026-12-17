@@ -310,6 +310,31 @@ pub fn directory(word: &str, dir: &Path) -> Goes {
     }
 }
 
+/// The names `word`, a token with its quotes off, opens into from `dir`, as
+/// the shell opens a word it was given unquoted: each brace list's words,
+/// each pattern's matches on the disk in order, and a pattern that matches
+/// nothing as written. `None` when there are more than the reading keeps.
+pub fn opened_names(word: &str, dir: &Path) -> Option<Vec<String>> {
+    let pieces: Vec<Piece> = word.chars().map(|c| Piece::Ch(c, false)).collect();
+    let words = braces(&pieces, MOST_KEPT).ok()?;
+    let mut budget = Budget::new(None);
+    let mut out: Vec<String> = Vec::new();
+    for w in &words {
+        if !has_pattern(w) {
+            out.push(text_of(w));
+            continue;
+        }
+        match matches(w, dir, Loose::default(), &mut budget)? {
+            found if found.is_empty() => out.push(text_of(w)),
+            found => out.extend(found),
+        }
+        if out.len() > MOST_KEPT {
+            return None;
+        }
+    }
+    Some(out)
+}
+
 /// Whether `word`, a token with its quotes off, holds anything `directory`
 /// opens: a pattern or a brace list.
 pub fn is_opened(word: &str) -> bool {

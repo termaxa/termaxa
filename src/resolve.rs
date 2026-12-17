@@ -1713,7 +1713,7 @@ fn brought_by_git(
 /// The file a segment's standard input is read from (`< file`), as written:
 /// what `git am` and `git apply` read a patch from when they are given none.
 /// A heredoc, a here-string and a descriptor are not files.
-fn input_file(seg: &crate::shell::Segment) -> Option<String> {
+pub(crate) fn input_file(seg: &crate::shell::Segment) -> Option<String> {
     let words = delete::tokenize_public(seg);
     words.iter().enumerate().find_map(|(i, w)| {
         let rest = w.strip_prefix('<')?;
@@ -2032,7 +2032,15 @@ fn guarded_files(
 /// lands a `settings.json` when X holds one, and `cp -r X/dist .` lands
 /// none of them.
 fn unknown_lands(place: &std::path::Path, ctx: &EvalContext) -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = vec![ctx.root.clone()];
+    floor_names_under(place, &ctx.root)
+}
+
+/// Each file the floor's path rules name where the project at `root` or the
+/// home directory keeps it, and each of the gate's own files, that is at or
+/// below `place`: what may be there when what is there was not read
+/// (`unknown_lands`, `names::printed`).
+pub fn floor_names_under(place: &std::path::Path, root: &std::path::Path) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = vec![root.to_path_buf()];
     let home = delete::home_dir();
     roots.extend(home.clone());
     let mut out: Vec<PathBuf> = Vec::new();

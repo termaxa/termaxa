@@ -1128,6 +1128,15 @@ pub fn reading_as<T>(reading: Reading, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Is the line being judged read as bash reads it (`reading_as`): as typed,
+/// or respelled for a POSIX shell, and not for cmd or PowerShell?
+pub(crate) fn read_as_bash() -> bool {
+    !matches!(
+        READING.with(|r| r.get()),
+        Reading::Cmd | Reading::PowerShell
+    )
+}
+
 /// The other readings `line` has among `shells`, each as the line to judge
 /// in its place: respelled the way that shell reads it, or the line as it
 /// is when only a string it hands to another shell can read differently
@@ -1963,6 +1972,10 @@ fn expand_into(
     // What each segment's own words are, for a literal piped into a shell
     // (`runner_lines`).
     let commands: Vec<String> = inner.iter().map(|s| s.command.clone()).collect();
+    // What each segment says as written, and how it ends, for the stages
+    // of a pipeline before each one (`Segment::upstream`).
+    let texts: Vec<String> = inner.iter().map(|s| s.text.clone()).collect();
+    let joiners: Vec<Joiner> = inner.iter().map(|s| s.joiner).collect();
     // The aliases set earlier on the line, in order (`alias_definitions`).
     let mut aliases: Vec<(String, String)> = Vec::new();
     for (i, mut seg) in inner.into_iter().enumerate() {
@@ -1981,6 +1994,11 @@ fn expand_into(
         // A segment piped from or into another, or sent to the background,
         // runs in a subshell: a `cd` there moves nothing after it.
         let piped_in = prev_joiner == Some(Joiner::Pipe);
+        seg.upstream = (0..i)
+            .rev()
+            .take_while(|&k| joiners[k] == Joiner::Pipe)
+            .map(|k| texts[k].clone())
+            .collect();
         let own_shell = !piped_in && !matches!(seg.joiner, Joiner::Pipe | Joiner::Background);
         let gated_and = prev_joiner == Some(Joiner::And);
         let gated_or = prev_joiner == Some(Joiner::Or);
@@ -4423,7 +4441,7 @@ fn stdin_shell(words: &[String], chain: &[(String, usize)]) -> Option<(String, R
 /// `Write-Output`) of words the shell expands nothing in, `printf` of such
 /// a format and arguments, and, fed to PowerShell, a quoted string alone,
 /// which a PowerShell pipeline passes on as it is.
-fn literal_printed(command: &str, powershell: bool) -> Option<String> {
+pub(crate) fn literal_printed(command: &str, powershell: bool) -> Option<String> {
     let toks = crate::delete::tokenize_detailed(command);
     let first = toks.first()?;
     let raw = command.trim_start();
@@ -4553,15 +4571,25 @@ fn printf_literal(format: &str, args: &[&str]) -> Option<String> {
 /// cannot know leaves the words as written. What is printed is word-split
 /// as the shell splits it, so a newline in it stands as a space.
 fn fold_literal_substitutions(text: &str) -> Option<String> {
+    fold_substitutions_with(text, &mut |inner, _| {
+        let o = literal_output(inner)?;
+        Some(o.trim_end_matches('\n').replace('\n', " "))
+    })
+}
+
+/// `text` with every `$( … )` and backtick substitution in it read as what
+/// `printed` says it prints, given its inner command and whether double
+/// quotes hold it: `None` when there is none, or `printed` does not know
+/// one of them.
+pub(crate) fn fold_substitutions_with(
+    text: &str,
+    printed: &mut dyn FnMut(&str, bool) -> Option<String>,
+) -> Option<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::new();
     let mut folded = false;
     let (mut single, mut double) = (false, false);
     let mut i = 0;
-    let printed = |inner: &str| -> Option<String> {
-        let o = literal_output(inner)?;
-        Some(o.trim_end_matches('\n').replace('\n', " "))
-    };
     while i < chars.len() {
         let c = chars[i];
         match c {
@@ -4594,7 +4622,7 @@ fn fold_literal_substitutions(text: &str) -> Option<String> {
                     return None;
                 }
                 let inner: String = chars[i + 1..j].iter().collect();
-                out.push_str(&printed(&inner)?);
+                out.push_str(&printed(&inner, double)?);
                 folded = true;
                 i = j + 1;
             }
@@ -4623,7 +4651,7 @@ fn fold_literal_substitutions(text: &str) -> Option<String> {
                     return None;
                 }
                 let inner: String = chars[start..j].iter().collect();
-                out.push_str(&printed(&inner)?);
+                out.push_str(&printed(&inner, double)?);
                 folded = true;
                 i = j + 1;
             }
@@ -4924,6 +4952,12 @@ pub struct Segment {
     /// in it carries over to the next one: through `&&`, `;` and a newline
     /// it does; through `|` and `&` it ran in a subshell and does not.
     pub(crate) joiner: Joiner,
+    /// The stages of the pipeline before this segment, as written, nearest
+    /// first: `find . -name x` and then nothing for the `xargs rm` of
+    /// `find . -name x | xargs rm`. Empty when nothing is piped into it.
+    /// What the stages print is what a command that reads its input as
+    /// words takes as its words (`names::fed_segments`).
+    pub upstream: Vec<String>,
     /// The directory this segment runs in, relative to the one the command
     /// line starts in: every `cd` before it on the same line, in order.
     /// `split_segments_deep` fills it; read it with `run_dir`.
@@ -5176,6 +5210,7 @@ fn flush(
             elsewhere: false,
             unread: false,
             joiner,
+            upstream: Vec::new(),
             dir: RunDir::Start,
         });
     } else {
@@ -5186,6 +5221,31 @@ fn flush(
     }
     spans.clear();
     cur.clear();
+}
+
+/// The segments `line` reads into when `parent` runs it with the names
+/// another command makes (`names::fed_segments`): read as a runner's line
+/// is (`runner_lines`), where `parent` runs, and each one `inside`, so that
+/// only a deny is taken from it. `label` is how a reason names it.
+pub(crate) fn segments_run_by(parent: &Segment, line: &str, label: &str) -> Vec<Segment> {
+    let reading = READING.with(|r| r.get());
+    let mut out: Vec<Segment> = Vec::new();
+    let mut read = 0usize;
+    expand_into(
+        &mut out,
+        split_with(line, false),
+        Some(label),
+        1,
+        parent.dir.clone(),
+        false,
+        &mut read,
+        reading,
+    );
+    for s in &mut out {
+        s.inside = true;
+        s.elsewhere |= parent.elsewhere;
+    }
+    out
 }
 
 /// How a segment read out of another's words is labelled where a reason
