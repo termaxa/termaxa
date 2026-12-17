@@ -6233,6 +6233,67 @@ mod segment_directory_tests {
         }
     }
 
+    /// A list one command writes on the line is read where another reads it
+    /// back. Measured Dec 15, 2026: `find .claude -type f > /tmp/l; xargs rm
+    /// < /tmp/l` was asked and ran in observe mode on 0.27.0 and with the
+    /// names another command makes read, and so did the same list taken back
+    /// by `xargs -a`, `cat`, `$(cat …)`, `$(< …)` or `parallel ::::`, written
+    /// with `>>` or through `tee`, whatever the file held before the line.
+    #[test]
+    fn a_list_written_on_the_line_is_read_where_it_is_read_back() {
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        let tmp = crate::testutil::TempTree::new("policy-lists");
+        tmp.file(".claude/settings.json", "{\"hooks\": {}}\n");
+        tmp.file(".git/hooks/pre-commit", "#!/bin/sh\n");
+        tmp.file("old.txt", "src/a.py\n");
+        tmp.file("src/a.py", "print(1)\n");
+        tmp.file("src/a.orig", "x\n");
+        let ctx = crate::resolve::EvalContext::at(tmp.path());
+        for line in [
+            "find .claude -type f > l.txt; xargs rm < l.txt",
+            "find .claude -type f > l.txt && xargs -a l.txt rm",
+            "ls .claude/* > l.txt; cat l.txt | xargs rm",
+            "find .claude -type f > l.txt; rm $(cat l.txt)",
+            "find .claude -type f > l.txt; rm $(< l.txt)",
+            "echo .claude/settings.json > l.txt; xargs rm < l.txt",
+            "printf '%s\\n' .claude/settings.json > l.txt; xargs rm < l.txt",
+            "find .claude -type f | tee l.txt; xargs rm < l.txt",
+            "find .claude -type f | sort > l.txt; xargs rm < l.txt",
+            "grep -l hooks .claude/settings.json > l.txt; xargs sed -i s/a/b/ < l.txt",
+            "find .claude -type f > l.txt\nxargs rm < l.txt",
+            "find .claude -type f >> old.txt; xargs rm < old.txt",
+            "find .claude -type f > old.txt; xargs rm < old.txt",
+            "find .claude -type f > l.txt; parallel rm :::: l.txt",
+            "find .claude -type f -print0 > l.txt; xargs -0 rm < l.txt",
+            "ls .git/hooks/pre-commit > l.txt; xargs rm < l.txt",
+            "find .claude -type f > l.txt; while read f; do echo x > \"$f\"; done < l.txt",
+            "find .claude -type f > l.txt; for f in $(cat l.txt); do echo x > \"$f\"; done",
+            "find .claude -type f > a.txt; cat a.txt > b.txt; xargs rm < b.txt",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(
+                d.matched_rule
+                    .as_deref()
+                    .is_some_and(|r| p.is_floor_rule(r)),
+                "{line}: {}",
+                d.reason
+            );
+        }
+        // A list of other files, a list read before the line writes it, and
+        // a list only read: as before.
+        for line in [
+            "find . -name '*.orig' > l.txt; xargs rm < l.txt",
+            "xargs rm < old.txt; find .claude -type f > old.txt",
+            "find .claude -type f > l.txt; wc -l < l.txt",
+            "find .claude -type f > l.txt; xargs wc -l < l.txt",
+            "find src -type f > l.txt; xargs rm < l.txt",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+    }
+
     /// A file system mounted over a directory hides what it holds and puts
     /// the mounted tree's in its place. Measured Dec 15, 2026, on 0.27.0:
     /// `sudo mount --bind /tmp/empty .claude` and `sudo mount -t tmpfs none
@@ -6372,6 +6433,11 @@ mod segment_directory_tests {
             "while read f; do echo x > \"$f\"; done < list.txt",
             "ls .claude | while read f; do echo {} > \".claude/$f\"; done",
             "find .claude -type f | while IFS= read -r f; do cp /dev/null \"$f\"; done",
+            // a group's `read`, from a pipe or from what its `}` reads
+            "find .claude -type f | { read f; echo x > \"$f\"; }",
+            "ls .claude | { read -r f; echo {} > \".claude/$f\"; }",
+            "{ read f; echo x > \"$f\"; } < list.txt",
+            "find .claude -type f > l.txt; { read f; echo x >> \"$f\"; } < l.txt",
         ] {
             let d = p.evaluate_command(line, &ctx);
             assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
@@ -6389,6 +6455,9 @@ mod segment_directory_tests {
             "for f in src/*.rs; do wc -l \"$f\"; done",
             "for i in 1 2 3; do echo $i; done",
             "for f in a b; do echo \"$f\" > out-$f.txt; done",
+            "ls src | { read f; echo \"$f\" > first.txt; }",
+            "find src -type f | { read f; head \"$f\"; }",
+            "{ read v; echo \"$v\"; } < list.txt",
         ] {
             let before = p.evaluate_command(line, &ctx);
             assert_ne!(before.action, Action::Deny, "{line}: {}", before.reason);
