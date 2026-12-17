@@ -101,6 +101,12 @@ enum Cmd {
         )]
         hermes: bool,
     },
+    /// Show what this project's policy does, and put it in force on this machine
+    Accept {
+        /// Hermes Agent's one policy, in termaxa's home
+        #[arg(long = "hermes")]
+        hermes: bool,
+    },
     /// Check whether Termaxa is actually wired up and able to see commands
     Doctor,
     /// Evaluate a command against policy without running it
@@ -330,6 +336,10 @@ fn dispatch(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
+        Cmd::Accept { hermes } => {
+            let dir = std::env::current_dir()?;
+            init::accept(&dir, hermes)
+        }
         Cmd::Doctor => {
             let dir = std::env::current_dir()?;
             doctor::run(&dir)
@@ -345,7 +355,15 @@ fn dispatch(cli: Cli) -> Result<i32> {
             // project policy (decision #19).
             let resolved = paths::resolve().ok();
             let (policy, state_dir) = match &resolved {
-                Some(p) => (Policy::load(&p.policy_file())?, p.state_dir.clone()),
+                // What the hook would judge by: the file once this machine
+                // has accepted it, the starter until then.
+                Some(p) => {
+                    let policy = Policy::load_accepted(&p.policy_file(), &p.state_dir)?;
+                    if let Some(note) = policy.unaccepted_note() {
+                        eprintln!("{}\n", ui::dim(&format!("ℹ{note}")));
+                    }
+                    (policy, p.state_dir.clone())
+                }
                 None => {
                     eprintln!("{}", ui::dim("ℹ Demo mode — no project policy found."));
                     eprintln!(
@@ -760,10 +778,12 @@ Resume with: termaxa breaker resume --reason \"…\""
             if prune {
                 // A watched project keeps the starter's retention: there is
                 // no policy file to read another from.
+                // The retention of a policy this machine has accepted: a file
+                // nobody here read does not decide what is pruned.
                 let policy = if p.watched {
                     Policy::watching()?
                 } else {
-                    Policy::load(&p.policy_file())?
+                    Policy::load_accepted(&p.policy_file(), &p.state_dir)?
                 };
                 let done = backup::prune(&p.state_dir, policy.retention, None)?;
                 if done.removed.is_empty() {

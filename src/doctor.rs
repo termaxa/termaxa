@@ -504,11 +504,14 @@ pub fn run(dir: &Path) -> Result<i32> {
     }
 }
 
-/// Compare the policy on disk against the baseline `termaxa init` recorded.
+/// Compare the policy on disk against the baseline recorded when it was
+/// accepted, which is what puts it in force (`Policy::load_accepted`): a
+/// policy with no baseline, or changed since, is not what judges, and the
+/// built-in starter is.
 ///
 /// Read-only, like everything else in `doctor`: it never records a baseline,
 /// because a diagnostic that writes the value it is checking always reports
-/// "unchanged". Re-recording is `termaxa init`'s job.
+/// "unchanged". Accepting is `termaxa accept`'s job, and the person's.
 ///
 /// What this can and cannot say, stated plainly because the distinction is
 /// the whole feature: it can say the bytes differ from the ones last
@@ -524,7 +527,7 @@ struct PolicyNames<'a> {
 }
 
 const PROJECT_POLICY: PolicyNames = PolicyNames {
-    fix: "termaxa init",
+    fix: "termaxa accept",
     shown: ".termaxa/policy.yaml",
     indent: "  ",
 };
@@ -725,29 +728,37 @@ fn report_fingerprint(
     match fingerprint::read_baseline(state_dir) {
         None => {
             println!(
-                "{indent}{} no baseline recorded — a change to this file would be invisible",
+                "{indent}{} not accepted on this machine: the built-in starter judges in its place",
                 amber("!")
             );
+            println!(
+                "{indent}  {}",
+                dim("read it, then accept it if it is the policy you mean:")
+            );
             println!("{indent}  {}", cyan(fix));
-            problems.push(format!("record a policy baseline — `{fix}`"));
+            problems.push(format!(
+                "{shown} is not accepted on this machine — read it, then `{fix}`"
+            ));
         }
         Some(base) if base.sha256 == current => {
             println!(
-                "{indent}{} unchanged since {}",
+                "{indent}{} accepted on this machine, unchanged since {}",
                 green("✓"),
                 dim(&base.recorded)
             );
         }
         Some(base) => {
             println!(
-                "{indent}{} CHANGED since {} (was {})",
+                "{indent}{} CHANGED since it was accepted on {} (was {}): the built-in starter judges until it is accepted again",
                 amber("!"),
                 base.recorded,
                 fingerprint::short(&base.sha256)
             );
             println!(
                 "{indent}  {}",
-                dim(&format!("if you made this change, re-record it: `{fix}`"))
+                dim(&format!(
+                    "if you made this change, read it and accept it: `{fix}`"
+                ))
             );
             println!(
                 "{indent}  {}",
@@ -758,7 +769,7 @@ fn report_fingerprint(
                 dim("a hook wired by hand may be missing the write-tool matcher")
             );
             problems.push(format!(
-                "review {shown} — it changed since the last baseline"
+                "review {shown} — it changed since it was accepted, and the starter judges until it is accepted again"
             ));
         }
     }
@@ -970,7 +981,7 @@ fn report_hermes(dir: &Path, problems: &mut Vec<String>) -> bool {
         if policy.is_file() {
             println!("    {}", dim(&format!("judged by {}", policy.display())));
             let names = PolicyNames {
-                fix: FIX,
+                fix: "termaxa accept --hermes",
                 shown: "the Hermes policy",
                 indent: "    ",
             };

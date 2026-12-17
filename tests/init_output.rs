@@ -298,3 +298,56 @@ fn init_at_a_terminal_writes_only_what_the_person_accepted() {
     assert_eq!(verdict(&home, &proj, "npx prisma generate"), "ask");
     assert_eq!(verdict(&home, &proj, "npm run build && rm -rf /"), "deny");
 }
+
+/// `init` accepts the policy it writes, and only that one: a policy already
+/// there, as a clone or a repository brings it, is said not to be accepted,
+/// and `termaxa accept` shows it, its `floor_off` named, and puts it in
+/// force. Until 0.28.0 `init` recorded a policy it found without a word.
+#[test]
+fn init_accepts_only_the_policy_it_writes() {
+    let tmp = scratch("accepts");
+    let bin = controlled_path(&tmp);
+    let home = tmp.join("home");
+
+    let fresh = tmp.join("fresh");
+    std::fs::create_dir_all(&fresh).expect("a project");
+    let out = init_in(&home, &fresh, &bin);
+    assert!(out.contains("✓ accepted on this machine"), "{out}");
+
+    let found = tmp.join("found");
+    std::fs::create_dir_all(found.join(".termaxa")).expect("a project with a policy");
+    std::fs::write(
+        found.join(".termaxa").join("policy.yaml"),
+        "version: 1\ndefault: allow\nrules: []\nfloor_off:\n  - \"path:*/termaxa\"\n",
+    )
+    .expect("its policy");
+    let out = init_in(&home, &found, &bin);
+    assert!(out.contains("already exists"), "{out}");
+    assert!(out.contains("! not accepted on this machine"), "{out}");
+    assert!(out.contains("termaxa accept"), "{out}");
+
+    let accept = |dir: &Path| {
+        let out = Command::new(env!("CARGO_BIN_EXE_termaxa"))
+            .arg("accept")
+            .current_dir(dir)
+            .env("TERMAXA_HOME", &home)
+            .env("NO_COLOR", "1")
+            .env("PATH", &bin)
+            .output()
+            .expect("the binary must be runnable");
+        assert!(out.status.success(), "{:?}", out);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let out = accept(&found);
+    assert!(out.contains("default    allow"), "{out}");
+    assert!(
+        out.contains("floor_off turns off 1 of the floor's rules"),
+        "{out}"
+    );
+    assert!(out.contains("path:*/termaxa"), "{out}");
+    assert!(out.contains("✓ accepted on this machine"), "{out}");
+    let out = accept(&found);
+    assert!(out.contains("already accepted"), "{out}");
+    let out = init_in(&home, &found, &bin);
+    assert!(out.contains("✓ accepted on this machine"), "{out}");
+}

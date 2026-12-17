@@ -894,9 +894,9 @@ fn section(chosen: &[&Proposal], watched: &Watched, accepted: bool) -> String {
         s.push_str(
             "  # ---- proposed from this project's watch record: nothing here is active ----\n\
              \x20 # `termaxa init` had no terminal to ask at, so its proposals are comments.\n\
-             \x20 # Take the `# ` off the rules you want, then run `termaxa init` again so the\n\
-             \x20 # policy you mean is the one recorded. Each asked while a plugin's hook\n\
-             \x20 # watched this project.\n",
+             \x20 # Take the `# ` off the rules you want, then run `termaxa accept`, which shows\n\
+             \x20 # the policy and puts the one you mean in force. Each asked while a plugin's\n\
+             \x20 # hook watched this project.\n",
         );
     }
     s.push_str(&format!(
@@ -1111,7 +1111,7 @@ pub fn policy_for_init(
                     out,
                     "\nNo terminal to ask at, so these are written as comments at the end of the\n\
                      policy's rules, and none of them is active. Take the `# ` off the ones you want,\n\
-                     then run `termaxa init` again."
+                     then run `termaxa accept`."
                 )?;
                 text = t;
                 commented = all.iter().map(|p| p.rules.len()).sum();

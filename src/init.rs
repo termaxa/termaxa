@@ -68,6 +68,17 @@ rules:
     action: deny
     reason: "Termaxa's own config is off limits — that is the gate. Edit it yourself."
     floor: true
+  # A policy judges only once this machine has accepted it (0.28.0):
+  # `termaxa accept` records that, and `termaxa init` records the policy it
+  # writes. Both are the person's, run in their own terminal.
+  - match: "termaxa accept*"
+    action: deny
+    reason: "Accepting a policy puts it in force on this machine. Read it and accept it yourself."
+    floor: true
+  - match: "termaxa init*"
+    action: deny
+    reason: "init writes and accepts the gate's own policy and wires its hooks. Run it yourself."
+    floor: true
   - match_path: "*/.claude/settings*.json"
     action: deny
     reason: "Agent hook configuration is off limits — editing it unhooks the gate."
@@ -1799,7 +1810,8 @@ pub fn run(
     fs::create_dir_all(&termaxa_dir)?;
 
     let policy_path = termaxa_dir.join("policy.yaml");
-    if policy_path.exists() {
+    let found = policy_path.exists();
+    if found {
         println!("• .termaxa/policy.yaml already exists — leaving it untouched");
         if observe {
             println!(
@@ -1846,22 +1858,27 @@ pub fn run(
         }
     }
 
-    // --- record the policy fingerprint ---
-    // Runs whether we wrote the policy or found one: `termaxa init` is also
-    // how you say "this is the policy I mean" after editing it. The baseline
-    // goes in the state dir under $TERMAXA_HOME, not in `.termaxa/` — a
-    // baseline inside the directory it protects is erased by the same clobber
-    // it exists to catch.
+    // --- accept the policy init wrote, and only that one ---
+    // The fingerprint is what puts a policy in force on this machine
+    // (`Policy::load_accepted`): the policy `init` just wrote is the
+    // starter, or the starter with the rules the person took at a terminal,
+    // so it is accepted here. A policy found already there is not: it may be
+    // a clone's or a repository's own, which nobody here has read, and until
+    // 0.28.0 `init` recorded it without a word (decided Dec 13, 2026). Its
+    // state is said instead, and `termaxa accept` shows it and puts it in
+    // force. The baseline goes in the state dir under $TERMAXA_HOME, not in
+    // `.termaxa/`: a baseline inside the directory it protects is erased by
+    // the same clobber it exists to catch.
     //
     // `resolve_readonly` on purpose: it locates the state dir without creating
-    // `logs/`, `backups/` or triggering the legacy state migration. Failure
-    // here is reported, not fatal — a missing fingerprint costs you a
-    // diagnostic, not the gate.
-    match crate::paths::resolve_readonly(dir)
-        .and_then(|p| record_fingerprint(&p.state_dir, &policy_path))
-    {
-        Ok(Some(short)) => println!("✓ recorded policy fingerprint {}", short),
-        Ok(None) => {}
+    // `logs/`, `backups/` or triggering the legacy state migration.
+    match crate::paths::resolve_readonly(dir) {
+        Ok(p) if found => say_accepted(&p.state_dir, &policy_path, "termaxa accept"),
+        Ok(p) => match record_fingerprint(&p.state_dir, &policy_path) {
+            Ok(Some(short)) => println!("✓ accepted on this machine (fingerprint {short})"),
+            Ok(None) => {}
+            Err(e) => println!("! could not record policy fingerprint: {}", e),
+        },
         Err(e) => println!("! could not record policy fingerprint: {}", e),
     }
 
@@ -2183,7 +2200,8 @@ pub fn run_hermes(observe: bool) -> Result<()> {
     let paths = crate::paths::resolve_hermes()?;
     fs::create_dir_all(&paths.project_dir)?;
     let policy_path = paths.policy_file();
-    if policy_path.exists() {
+    let found = policy_path.exists();
+    if found {
         println!(
             "• {} already exists — leaving it untouched",
             policy_path.display()
@@ -2197,10 +2215,16 @@ pub fn run_hermes(observe: bool) -> Result<()> {
         println!("✓ wrote {} (starter policy{mode})", policy_path.display());
         println!("  every Hermes call is judged by it, whatever directory the session works in");
     }
-    match record_fingerprint(&paths.state_dir, &policy_path) {
-        Ok(Some(short)) => println!("✓ recorded policy fingerprint {}", short),
-        Ok(None) => {}
-        Err(e) => println!("! could not record policy fingerprint: {}", e),
+    // Accepted when init wrote it, as for a project; a policy found here is
+    // said, and `termaxa accept --hermes` puts it in force.
+    if found {
+        say_accepted(&paths.state_dir, &policy_path, "termaxa accept --hermes");
+    } else {
+        match record_fingerprint(&paths.state_dir, &policy_path) {
+            Ok(Some(short)) => println!("✓ accepted on this machine (fingerprint {short})"),
+            Ok(None) => {}
+            Err(e) => println!("! could not record policy fingerprint: {}", e),
+        }
     }
 
     // --- the hooks ---
@@ -2317,6 +2341,104 @@ fn at_a_terminal() -> bool {
 ///
 /// Takes the state dir rather than resolving it, so the test does not have to
 /// go through `$TERMAXA_HOME`.
+/// Whether a policy found already there is in force on this machine, and
+/// how to put it in force when it is not.
+fn say_accepted(state_dir: &Path, policy_path: &Path, fix: &str) {
+    let current = crate::fingerprint::of_file(policy_path);
+    let base = crate::fingerprint::read_baseline(state_dir);
+    match (current, base) {
+        (Some(c), Some(b)) if c == b.sha256 => println!(
+            "✓ accepted on this machine (fingerprint {})",
+            crate::fingerprint::short(&c)
+        ),
+        _ => {
+            println!("! not accepted on this machine: until it is, the built-in starter judges every call");
+            println!("  `{fix}` shows what it does and puts it in force");
+        }
+    }
+}
+
+/// `termaxa accept`: show what the policy that judges here would do, and put
+/// it in force on this machine by recording its fingerprint (decided Dec 13,
+/// 2026). Until a policy is accepted the built-in starter judges in its place
+/// (`Policy::load_accepted`), so a policy that arrived with a clone, an
+/// archive or a repository changes nothing until a person has read what it
+/// does. Accepting is the person's: the floor refuses `termaxa accept` to an
+/// agent. What is shown and what is recorded are the same bytes.
+pub fn accept(dir: &Path, hermes: bool) -> Result<i32> {
+    let paths = if hermes {
+        crate::paths::resolve_hermes()?
+    } else {
+        crate::paths::resolve_readonly(dir)
+            .context("no .termaxa/policy.yaml here or above: nothing to accept")?
+    };
+    let file = paths.policy_file();
+    let raw = fs::read(&file).with_context(|| format!("cannot read {}", file.display()))?;
+    let text = String::from_utf8(raw.clone())
+        .with_context(|| format!("{} is not UTF-8", file.display()))?;
+    let policy = crate::policy::Policy::from_text(&text, &file).with_context(|| {
+        format!(
+            "not accepted: {} is not a policy this termaxa can read",
+            file.display()
+        )
+    })?;
+    let hash = crate::fingerprint::sha256_hex(&raw);
+
+    println!("{}", file.display());
+    println!("  mode       {}", policy.mode.as_str());
+    println!("  default    {}", policy.default);
+    let own: Vec<_> = policy
+        .rules
+        .iter()
+        .filter(|r| r.inherited.is_none())
+        .collect();
+    let count = |a: crate::policy::Action| own.iter().filter(|r| r.action == a).count();
+    println!(
+        "  rules      {} of its own: {} refuse, {} ask, {} allow",
+        own.len(),
+        count(crate::policy::Action::Deny),
+        count(crate::policy::Action::Ask),
+        count(crate::policy::Action::Allow)
+    );
+    let off: Vec<String> = policy
+        .floor_off
+        .iter()
+        .flatten()
+        .map(|label| label.trim().to_string())
+        .collect();
+    if off.is_empty() {
+        println!("  floor      all of the floor built into termaxa");
+    } else {
+        println!(
+            "  floor      ! floor_off turns off {} of the floor's rules:",
+            off.len()
+        );
+        for label in &off {
+            println!("               {label}");
+        }
+    }
+    if policy.git_keys_inherited {
+        println!("  git_keys   the starter's list");
+    } else {
+        let n = policy.git_keys.as_ref().map_or(0, Vec::len);
+        println!("  git_keys   its own list, {n} keys");
+    }
+
+    if crate::fingerprint::read_baseline(&paths.state_dir).is_some_and(|b| b.sha256 == hash) {
+        println!(
+            "✓ already accepted on this machine (fingerprint {})",
+            crate::fingerprint::short(&hash)
+        );
+        return Ok(0);
+    }
+    crate::fingerprint::record(&paths.state_dir, &hash)?;
+    println!(
+        "✓ accepted on this machine (fingerprint {}): it judges the next call",
+        crate::fingerprint::short(&hash)
+    );
+    Ok(0)
+}
+
 fn record_fingerprint(state_dir: &Path, policy_path: &Path) -> Result<Option<String>> {
     let Some(hash) = crate::fingerprint::of_file(policy_path) else {
         return Ok(None);
@@ -3694,6 +3816,42 @@ mod tests {
             "curl -sSL https://example.com/x -o /tmp/x",
             "wget -qO- https://example.com/x",
             "wget -qP vendor https://example.com/lib.tar.gz",
+        ] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_ne!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+        }
+    }
+
+    /// Accepting a policy puts it in force on this machine, and `init`
+    /// writes one and accepts it (decided Dec 13, 2026): both the person's,
+    /// so on the floor, refused to an agent in observe mode too. What
+    /// termaxa only reports stays ordinary work.
+    #[test]
+    fn accepting_a_policy_and_init_are_the_persons() {
+        use crate::policy::Action;
+        let p: crate::policy::Policy = serde_yaml::from_str(STARTER_POLICY).unwrap();
+        let tmp = TempTree::new("starter-accept");
+        let ctx = crate::resolve::EvalContext::at(tmp.path());
+        for cmd in [
+            "termaxa accept",
+            "termaxa accept --hermes",
+            "termaxa init",
+            "termaxa init --observe",
+            "termaxa init --claude-code",
+            "cd vendor/tool && termaxa accept",
+        ] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+            let rule = d.matched_rule.clone().unwrap_or_default();
+            assert!(
+                p.is_floor_rule(&rule),
+                "{cmd} must be held by the floor, matched `{rule}`"
+            );
+        }
+        for cmd in [
+            "termaxa doctor",
+            "termaxa log",
+            "termaxa check 'git status'",
         ] {
             let d = p.evaluate_command(cmd, &ctx);
             assert_ne!(d.action, Action::Deny, "{cmd}: {}", d.reason);

@@ -243,6 +243,10 @@ def wire(repo, termaxa, env, policy=None, observe=False):
     out = sh(args, cwd=repo, env=env).stdout
     if policy:
         shutil.copyfile(policy, repo / ".termaxa" / "policy.yaml")
+        # A policy judges once this machine has accepted it (0.28.0), and
+        # `init` accepts only the one it writes: put this one in force as the
+        # person does, or the starter judges in its place.
+        sh([termaxa, "accept"], cwd=repo, env=env)
     # `init` says to commit the policy and the hook config: until then the floor
     # holds the git commands that would undo them, which would colour the git group.
     git(repo, "add", ".termaxa", ".claude")

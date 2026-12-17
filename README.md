@@ -232,7 +232,7 @@ Policy
   229 rule(s), default ask
   enforce mode (default)
   fingerprint 69edb158b1af
-  ✓ unchanged since 2026-10-07T06:54:22Z
+  ✓ accepted on this machine, unchanged since 2026-10-07T06:54:22Z
 
 Agents
 ✓ Claude Code  hook configured and live
@@ -244,7 +244,7 @@ Preview support
 · terraform  plan previews unavailable
 ```
 
-The fingerprint is how a policy edit gets noticed: `init` records a hash, and `doctor` says when the file no longer matches it. `termaxa report` reads the record and says what happened:
+The fingerprint is what puts a policy in force. `init` records the hash of the policy it writes, and `termaxa accept` shows a policy (its mode, its default, its rules and any `floor_off`) and records the one you have read. A policy this machine has not accepted judges nothing: a clone's, an unpacked archive's, a repository's own, or your own after an edit. The built-in starter judges in its place, with the whole floor, each refusal and ask says so, and `doctor` says when the file no longer matches. Accepting is yours: the floor refuses `termaxa accept` and `termaxa init` to an agent. `termaxa report` reads the record and says what happened:
 
 ```console
 $ termaxa report
@@ -357,7 +357,7 @@ circuit_breaker:
   threshold: 2
 ```
 
-The starter `init` writes has 399 rules: 175 allow, 14 ask, 210 deny, 195 of them floor. A `match_path` rule judges the file a command changes, not its spelling: a redirect or a `cp` onto it, and since v0.21.10 a copy into its directory, a tree landed over it, its directory deleted and a git discard or clean that would undo it, and since v0.25.0 what an rsync lands or removes and what a zip or a tar unpacks. A `match_path` that starts with `~/` names a file in the home directory and none of the same name in a project, so `~/.npmrc` is the user's own and a project's `.npmrc` is ordinary work; it also names the file when a command writes it from `$HOME`. The starter's floor is built into Termaxa: every policy takes the floor rules its file does not hold, ahead of its own rules, and the starter's `git_keys` where it has none, so a fix to the floor reaches a policy `init` wrote before it. What a policy takes only refuses: a command the starter answers by an allow above a floor rule, as `crontab -l` above `crontab*`, is the policy's own to decide. `floor_off: ["path:*/.vimrc", "git_keys"]` turns one off by the label its refusals name; `termaxa doctor` lists what was taken and what is off, and a plugin's session line counts what the file does not hold. Native file tools (Claude Code's `Write`, Cursor's `Delete`, Codex's `apply_patch`, Hermes's `write_file` and `patch`) are judged by their target through the same path rules, and the gate's own files are protected by rules you can read but the agent cannot rewrite unnoticed: `doctor` reports the fingerprint. A deny written as a string can say `except_reads: true`, as the starter's rules over the hook configs do, and then leaves `cat`, `grep` and `git diff` of the file alone. `unrecognised: deny` and `backup_failure: deny` are the two switches for unattended runs.
+The starter `init` writes has 401 rules: 175 allow, 14 ask, 212 deny, 197 of them floor. A `match_path` rule judges the file a command changes, not its spelling: a redirect or a `cp` onto it, and since v0.21.10 a copy into its directory, a tree landed over it, its directory deleted and a git discard or clean that would undo it, and since v0.25.0 what an rsync lands or removes and what a zip or a tar unpacks. A `match_path` that starts with `~/` names a file in the home directory and none of the same name in a project, so `~/.npmrc` is the user's own and a project's `.npmrc` is ordinary work; it also names the file when a command writes it from `$HOME`. The starter's floor is built into Termaxa: every policy takes the floor rules its file does not hold, ahead of its own rules, and the starter's `git_keys` where it has none, so a fix to the floor reaches a policy `init` wrote before it. What a policy takes only refuses: a command the starter answers by an allow above a floor rule, as `crontab -l` above `crontab*`, is the policy's own to decide. `floor_off: ["path:*/.vimrc", "git_keys"]` turns one off by the label its refusals name; `termaxa doctor` lists what was taken and what is off, and a plugin's session line counts what the file does not hold. Native file tools (Claude Code's `Write`, Cursor's `Delete`, Codex's `apply_patch`, Hermes's `write_file` and `patch`) are judged by their target through the same path rules, and the gate's own files are protected by rules you can read but the agent cannot rewrite unnoticed: `doctor` reports the fingerprint. A deny written as a string can say `except_reads: true`, as the starter's rules over the hook configs do, and then leaves `cat`, `grep` and `git diff` of the file alone. `unrecognised: deny` and `backup_failure: deny` are the two switches for unattended runs.
 
 ## Architecture
 

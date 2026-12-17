@@ -58,6 +58,25 @@ fn scratch(tag: &str) -> PathBuf {
     base
 }
 
+/// Puts the policy a helper just wrote in force, as a person does with
+/// `termaxa accept`: from 0.28.0 a policy this machine has not accepted
+/// judges nothing, and the built-in starter judges in its place.
+fn accept(root: &Path, proj: &Path) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_termaxa"))
+        .arg("accept")
+        .current_dir(proj)
+        .env("TERMAXA_HOME", root.join("home"))
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("the binary must be runnable");
+    assert!(
+        out.status.success(),
+        "termaxa accept failed: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// A PATH directory holding a shell (the probe invokes through one) and
 /// `which` (doctor asks it whether a tool exists), and nothing else. Agent
 /// binaries are absent by construction, so their detection comes down to
@@ -110,6 +129,7 @@ fn project(root: &Path, policy: &str) -> PathBuf {
     std::fs::create_dir_all(proj.join(".termaxa")).expect("project dir must be creatable");
     std::fs::write(proj.join(".termaxa").join("policy.yaml"), policy)
         .expect("policy must be writable");
+    accept(root, &proj);
     proj
 }
 

@@ -151,9 +151,11 @@ switch, a merge, a pull or `git stash pop` can replace a hook config, and
 the floor does not see it. SECURITY.md has both lists.
 
 Observe mode cannot relax any of them. Lowering the floor means editing the
-policy, which the fingerprint records: a `floor_off` line for a rule of the
-floor built into Termaxa, or `floor: true` taken off a rule of the
-policy's own. A policy that does not hold a rule of the starter's floor
+policy, which changes nothing until the policy is accepted on this machine
+(`termaxa accept`, the person's, records its fingerprint): a `floor_off`
+line for a rule of the floor built into Termaxa, or `floor: true` taken off
+a rule of the policy's own. Until then the built-in starter judges, with the
+whole floor, and a policy observe mode was set in is not observed. A policy that does not hold a rule of the starter's floor
 takes it from Termaxa itself, one written before v0.20 included. A policy
 that asks for observe but has no `floor: true` rule of its own is enforced
 instead; `termaxa doctor` says why.
@@ -240,7 +242,7 @@ reads that record first and proposes the project's own rules from it:
 - At a terminal, each proposal is put to you, `y` to accept, anything else
   to drop. With no terminal (an agent running `init`, a script), every
   proposal is written as a comment that changes no verdict until you take
-  the `# ` off and run `termaxa init` again.
+  the `# ` off and accept the policy with `termaxa accept`.
 - Accepted rules go at the end of the rules, below every rule of the
   starter, so they decide only what nothing above them decides: the floor
   and every refusal keep their place. `init` says how many of the record's

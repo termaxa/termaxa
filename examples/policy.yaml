@@ -62,6 +62,17 @@ rules:
     action: deny
     reason: "Termaxa's own config is off limits — that is the gate. Edit it yourself."
     floor: true
+  # A policy judges only once this machine has accepted it (0.28.0):
+  # `termaxa accept` records that, and `termaxa init` records the policy it
+  # writes. Both are the person's, run in their own terminal.
+  - match: "termaxa accept*"
+    action: deny
+    reason: "Accepting a policy puts it in force on this machine. Read it and accept it yourself."
+    floor: true
+  - match: "termaxa init*"
+    action: deny
+    reason: "init writes and accepts the gate's own policy and wires its hooks. Run it yourself."
+    floor: true
   - match_path: "*/.claude/settings*.json"
     action: deny
     reason: "Agent hook configuration is off limits — editing it unhooks the gate."

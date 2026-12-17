@@ -13,7 +13,12 @@ pub fn run(paths: &crate::paths::Paths, argv: &[String]) -> Result<i32> {
     }
     let command = shell_join(argv);
 
-    let policy = Policy::load(&paths.policy_file())?;
+    // As in the hook: the file once this machine has accepted it, the
+    // starter until then.
+    let policy = Policy::load_accepted(&paths.policy_file(), &paths.state_dir)?;
+    if let Some(note) = policy.unaccepted_note() {
+        eprintln!("{}", crate::ui::dim(&format!("ℹ{note}")));
+    }
     let ctx =
         crate::resolve::EvalContext::from_paths(std::env::current_dir().unwrap_or_default(), paths);
     // As in the hook: the verdict, and the readings of the line the preview
@@ -389,9 +394,11 @@ mod tests {
             format!("version: 1\ndefault: {}\nrules: []\n", default),
         )
         .expect("policy must be writable");
+        let state_dir = tmp.dir("state");
+        crate::testutil::accept_at(&state_dir, &project_dir.join("policy.yaml"));
         crate::paths::Paths {
             project_dir,
-            state_dir: tmp.dir("state"),
+            state_dir,
             watched: false,
         }
     }

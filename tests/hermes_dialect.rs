@@ -309,6 +309,9 @@ fn the_policy_in_termaxas_home_judges_every_hermes_call() {
         "version: 1\ndefault: ask\nrules:\n  - match: \"git status*\"\n    action: deny\n    reason: \"the Hermes policy refuses git status\"\n",
     )
     .expect("policy file");
+    // Put in force as a person does: from 0.28.0 a policy this machine has
+    // not accepted judges nothing, and the starter judges in its place.
+    assert_eq!(s.hook(&["accept", "--hermes"], "").code, 0, "accept");
     let status = s.payload(
         "pre_tool_call",
         "terminal",
@@ -617,6 +620,9 @@ fn a_hermes_write_ask_names_its_path() {
         "version: 1\ndefault: allow\nrules:\n  - match_path: \"*/notes/*\"\n    action: ask\n    reason: \"notes are read before they change\"\n",
     )
     .expect("policy file");
+    // Put in force as a person does: from 0.28.0 a policy this machine has
+    // not accepted judges nothing, and the starter judges in its place.
+    assert_eq!(s.hook(&["accept", "--hermes"], "").code, 0, "accept");
     let path = s.proj.join("notes").join("plan.md").display().to_string();
     let out = s.hook(
         &["hook", "--hermes"],

@@ -36,6 +36,25 @@ fn scratch(tag: &str) -> std::path::PathBuf {
     base
 }
 
+/// Puts the policy a helper just wrote in force, as a person does with
+/// `termaxa accept`: from 0.28.0 a policy this machine has not accepted
+/// judges nothing, and the built-in starter judges in its place.
+fn accept(root: &Path, proj: &Path) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_termaxa"))
+        .arg("accept")
+        .current_dir(proj)
+        .env("TERMAXA_HOME", root.join("home"))
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("the binary must be runnable");
+    assert!(
+        out.status.success(),
+        "termaxa accept failed: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// A project the gate will accept, plus a home for its state.
 fn project(root: &Path) -> std::path::PathBuf {
     let proj = root.join("proj");
@@ -45,6 +64,7 @@ fn project(root: &Path) -> std::path::PathBuf {
         "version: 1\ndefault: ask\nrules:\n  - match: \"rm -rf /*\"\n    action: deny\n  - match: \"ls*\"\n    action: allow\n",
     )
     .expect("policy must be writable");
+    accept(root, &proj);
     proj
 }
 
@@ -129,6 +149,7 @@ fn project_with_a_hair_trigger(root: &Path) -> std::path::PathBuf {
         "version: 1\ndefault: ask\nrules: []\ncircuit_breaker:\n  enabled: true\n  threshold: 1\n",
     )
     .expect("policy must be writable");
+    accept(root, &proj);
     proj
 }
 

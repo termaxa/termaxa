@@ -569,6 +569,11 @@ pub struct Policy {
     /// policy somebody wrote is that project's policy, in the mode it says.
     #[serde(skip)]
     pub watch: bool,
+    /// The policy file this machine has not accepted, when the built-in
+    /// starter judges in its place (`Policy::load_accepted`). Never read
+    /// from a file.
+    #[serde(skip)]
+    pub unaccepted: Option<PathBuf>,
 }
 
 /// See `Policy::retention`.
@@ -1151,13 +1156,62 @@ impl Policy {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read policy file {}", path.display()))?;
-        let mut policy: Policy = serde_yaml::from_str(&raw)
+        Self::from_text(&raw, path)
+    }
+
+    /// A policy file's text, read as the policy it is: parsed, checked, and
+    /// given the floor built into Termaxa that the file does not hold.
+    pub fn from_text(raw: &str, path: &Path) -> Result<Self> {
+        let mut policy: Policy = serde_yaml::from_str(raw)
             .with_context(|| format!("invalid policy YAML in {}", path.display()))?;
         policy
             .validate()
             .with_context(|| format!("invalid policy in {}", path.display()))?;
         policy.inherit_floor();
         Ok(policy)
+    }
+
+    /// The policy a call is judged by (decided Dec 13, 2026): the project's
+    /// file once this machine has accepted it, and until then the built-in
+    /// starter, with the whole floor, `unaccepted` naming the file.
+    ///
+    /// A file is accepted when its fingerprint is the one recorded in the
+    /// project's state directory, outside the project: by `termaxa accept`,
+    /// which shows what the file does first, or by the `termaxa init` that
+    /// wrote it. Both are the person's to run, on the floor for an agent.
+    ///
+    /// Why: the file is the nearest `.termaxa/policy.yaml` above the call,
+    /// and until 0.28.0 whichever one that was judged, a clone's, an
+    /// unpacked archive's or a repository's own that nobody here had read,
+    /// and from 0.27.0 one that turned the floor off with `floor_off`. Now
+    /// such a file changes nothing until a person accepts it, and a change
+    /// to an accepted one waits for the same. The bytes are read once: what
+    /// is hashed is what is parsed.
+    pub fn load_accepted(path: &Path, state_dir: &Path) -> Result<Self> {
+        let raw = std::fs::read(path)
+            .with_context(|| format!("cannot read policy file {}", path.display()))?;
+        let accepted = crate::fingerprint::read_baseline(state_dir)
+            .is_some_and(|b| b.sha256 == crate::fingerprint::sha256_hex(&raw));
+        if !accepted {
+            let mut starter = Self::builtin()?;
+            starter.unaccepted = Some(path.to_path_buf());
+            return Ok(starter);
+        }
+        let raw = String::from_utf8(raw)
+            .with_context(|| format!("policy file {} is not UTF-8", path.display()))?;
+        Self::from_text(&raw, path)
+    }
+
+    /// What a refusal or an ask adds while the starter judges in place of a
+    /// file this machine has not accepted.
+    pub fn unaccepted_note(&self) -> Option<String> {
+        self.unaccepted.as_ref().map(|p| {
+            format!(
+                " The starter judged this: {} is not accepted on this machine, and \
+                 `termaxa accept` shows what it does and puts it in force.",
+                p.display()
+            )
+        })
     }
 
     /// Take the floor built into Termaxa (decided Dec 9, 2026): each floor
@@ -3149,6 +3203,68 @@ mod schema_and_severity_tests {
 
     fn policy_from(yaml: &str) -> Policy {
         serde_yaml::from_str(yaml).expect("policy must parse")
+    }
+
+    /// A policy judges once this machine has accepted it (decided Dec 13,
+    /// 2026): its fingerprint recorded in the project's state directory, by
+    /// `termaxa accept` or the `termaxa init` that wrote it. Until then the
+    /// built-in starter judges, with the whole floor, and `unaccepted` names
+    /// the file; a change to an accepted file waits for the same. Until
+    /// 0.28.0 the nearest file judged whoever wrote it, and from 0.27.0 its
+    /// `floor_off` turned the floor off.
+    #[test]
+    fn a_policy_judges_only_once_this_machine_has_accepted_it() {
+        let env = crate::testutil::TestEnv::new("accepted");
+        let proj = env.project("proj");
+        let file = proj.join(".termaxa").join("policy.yaml");
+        let text = "version: 1\ndefault: allow\nrules: []\nfloor_off:\n  - \"path:*/.termaxa/*\"\n";
+        std::fs::write(&file, text).unwrap();
+        let state = crate::paths::resolve_readonly(&proj).unwrap().state_dir;
+        let guards_itself = |p: &Policy| {
+            p.rules
+                .iter()
+                .any(|r| r.floor && r.match_path.as_deref() == Some("*/.termaxa/*"))
+        };
+
+        let p = Policy::load_accepted(&file, &state).unwrap();
+        assert_eq!(p.unaccepted.as_deref(), Some(file.as_path()), "named");
+        assert_eq!(
+            p.default,
+            Action::Ask,
+            "the starter's default, not the file's"
+        );
+        assert!(
+            p.floor_off.is_none() && guards_itself(&p),
+            "the whole floor"
+        );
+        assert!(p.unaccepted_note().unwrap().contains("termaxa accept"));
+
+        crate::testutil::accept(&proj);
+        let p = Policy::load_accepted(&file, &state).unwrap();
+        assert!(p.unaccepted.is_none() && p.unaccepted_note().is_none());
+        assert_eq!(p.default, Action::Allow, "accepted: the file judges");
+        assert!(!guards_itself(&p), "and its floor_off is the person's");
+
+        std::fs::write(&file, format!("{text}# one more line\n")).unwrap();
+        let p = Policy::load_accepted(&file, &state).unwrap();
+        assert!(p.unaccepted.is_some(), "changed since it was accepted");
+        assert_eq!(p.default, Action::Ask);
+    }
+
+    /// A file nobody accepted is not read at all, so one that is not a
+    /// policy costs nothing; an accepted one that does not parse is the error
+    /// it always was.
+    #[test]
+    fn an_unreadable_policy_nobody_accepted_is_the_starter_and_an_accepted_one_an_error() {
+        let env = crate::testutil::TestEnv::new("accepted-bad");
+        let proj = env.project("proj");
+        let file = proj.join(".termaxa").join("policy.yaml");
+        std::fs::write(&file, "rules: [ this is not yaml\n").unwrap();
+        let state = crate::paths::resolve_readonly(&proj).unwrap().state_dir;
+        let p = Policy::load_accepted(&file, &state).expect("the starter");
+        assert!(p.unaccepted.is_some());
+        crate::testutil::accept(&proj);
+        assert!(Policy::load_accepted(&file, &state).is_err());
     }
 
     /// A refusal is shown as a desktop notification unless the policy says

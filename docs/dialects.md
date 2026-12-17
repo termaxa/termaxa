@@ -321,7 +321,9 @@ unapproved hook with a line in `agent.log` and nothing else. `init` writes
 the approvals that `hermes --accept-hooks` would, without the binary's
 modification time, which every upgrade changes. `termaxa doctor` reads all of
 it back: the entry, its matcher, the approval, the command's answer to a test
-call, and the policy's fingerprint. `hermes hooks list` shows the hooks as
+call, and the policy's fingerprint. A policy `init --hermes` did not write
+judges once `termaxa accept --hermes` has shown it and put it in force; until
+then the built-in starter judges every Hermes call. `hermes hooks list` shows the hooks as
 Hermes sees them; `hermes hooks doctor` looks for a bare `termaxa` as a file
 in Hermes's own directory, so it reports one that PATH finds as missing.
 
