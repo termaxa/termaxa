@@ -2804,9 +2804,29 @@ pub(crate) fn merge_substitutions(toks: Vec<Tok>) -> Vec<Tok> {
 /// of every token is byte-identical to what `tokenize` returns — consumers
 /// like `resolve_head` see exactly the strings they always did.
 pub(crate) fn tokenize_detailed(s: &str) -> Vec<Tok> {
+    tokenize_inner(s, false)
+}
+
+/// The words as the shell hands them to the program, an empty quoted word
+/// (`''`, `""`) among them. The readings that parse a program's own options
+/// count it: in `ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519` the
+/// empty word is `-N`'s value and `-f` names the key, where without it
+/// `-N` took `-f` and the key was read as nothing (Dec 2026: asked, and
+/// run in observe mode, where `-N secret` was refused). Rule matching
+/// reads `tokenize`, which leaves the empty words out.
+pub fn tokenize_words(s: &str) -> Vec<String> {
+    tokenize_inner(s, true)
+        .into_iter()
+        .map(|t| t.text)
+        .collect()
+}
+
+fn tokenize_inner(s: &str, keep_empty: bool) -> Vec<Tok> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
+    // A quote opened in this word: `''` is a word of its own, empty.
+    let mut quoted_here = false;
     // True until the first character arrives from outside single quotes.
     // An empty token never gets pushed, so the initial value only ever
     // reaches `out` alongside at least one single-quoted character.
@@ -2862,7 +2882,10 @@ pub(crate) fn tokenize_detailed(s: &str) -> Vec<Tok> {
                 }
                 cur.push(ch);
             }
-            (None, '"') | (None, '\'') => quote = Some(c),
+            (None, '"') | (None, '\'') => {
+                quote = Some(c);
+                quoted_here = true;
+            }
             (None, '$') if chars.peek() == Some(&'(') => {
                 all_single = false;
                 depth += 1;
@@ -2887,7 +2910,7 @@ pub(crate) fn tokenize_detailed(s: &str) -> Vec<Tok> {
                 cur.push(ch);
             }
             (None, ch) if ch.is_whitespace() => {
-                if !cur.is_empty() {
+                if !cur.is_empty() || (keep_empty && quoted_here) {
                     out.push(Tok {
                         text: std::mem::take(&mut cur),
                         single_quoted: all_single,
@@ -2895,6 +2918,7 @@ pub(crate) fn tokenize_detailed(s: &str) -> Vec<Tok> {
                     });
                 }
                 all_single = true;
+                quoted_here = false;
             }
             (None, ch) => {
                 all_single = false;
@@ -2902,7 +2926,7 @@ pub(crate) fn tokenize_detailed(s: &str) -> Vec<Tok> {
             }
         }
     }
-    if !cur.is_empty() {
+    if !cur.is_empty() || (keep_empty && quoted_here) {
         out.push(Tok {
             text: cur,
             single_quoted: all_single,
@@ -5369,6 +5393,26 @@ mod tests {
         );
         assert_eq!(targets("ls | xargs -I{} rm {} log.txt"), ["log.txt"]);
         assert_eq!(targets("rm {}"), ["{}"]);
+    }
+
+    /// The program's words keep an empty one (`''`, `""`), as the shell
+    /// passes it; the words the rules read leave it out, as before.
+    #[test]
+    fn an_empty_quoted_word_is_one_of_the_programs_words() {
+        let w = |s: &str| tokenize_words(s);
+        assert_eq!(w("a '' \"\" b"), ["a", "", "", "b"]);
+        assert_eq!(
+            w("ssh-keygen -N '' -f k"),
+            ["ssh-keygen", "-N", "", "-f", "k"]
+        );
+        assert_eq!(w("x''y"), ["xy"]);
+        assert_eq!(w("''"), [""]);
+        assert_eq!(w("a  b"), ["a", "b"]);
+        assert_eq!(tokenize("a '' b"), ["a", "b"]);
+        assert_eq!(
+            tokenize("ssh-keygen -N '' -f k"),
+            ["ssh-keygen", "-N", "-f", "k"]
+        );
     }
 
     /// `timeout` is the one newer runner an allow rule reads through; the
