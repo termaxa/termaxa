@@ -189,6 +189,11 @@ pub enum SensitiveShape {
     /// rm -r build`). Like a variable, it makes the target unresolvable:
     /// the directory it is relative to is not known until the shell runs.
     UnknownDirectory,
+    /// A commit, a stash or a patch git is told to bring into the tree,
+    /// named by a variable or a substitution (`git checkout "$B"`, `git
+    /// reset --hard $(…)`): what it changes is not known until the shell
+    /// runs (`gitbrings`).
+    UnreadCommit,
 }
 
 impl SensitiveShape {
@@ -202,6 +207,10 @@ impl SensitiveShape {
             SensitiveShape::ProtectedName => "names the gate's own files",
             SensitiveShape::UnknownDirectory => {
                 "is relative to a directory an earlier `cd` moved to, which the gate cannot read"
+            }
+            SensitiveShape::UnreadCommit => {
+                "names what git brings into the tree, which the gate cannot read before the \
+                 shell runs"
             }
         }
     }
@@ -250,6 +259,16 @@ pub enum TargetRole {
     /// deleted (`path_rule_for`). Read since 0.28.0: `chmod -x` on the
     /// gate's own file was asked by the default and ran in observe mode.
     Changed,
+    /// Written or removed as another commit, a stash or a patch has it: what
+    /// a branch switch, a merge, a pull, a rebase, a reset to another
+    /// commit, a cherry-pick, a revert, `git stash pop` or `git apply`
+    /// brings into the tree (`gitbrings`). What the file held is kept in the
+    /// commit it came from, and what git would lose on the way is read as a
+    /// discard (`Reverted`), so a rule that guards a file's contents has
+    /// nothing to say. What is not kept is the gate being hooked: a branch
+    /// from before `termaxa init` has no hook config and no policy. So only
+    /// a rule on the floor is asked (`path_rule_for`). Read since 0.28.0.
+    BroughtIn,
 }
 
 impl TargetRole {
@@ -268,6 +287,7 @@ impl TargetRole {
             TargetRole::Reverted => "put back as committed",
             TargetRole::Stashed => "taken into a stash",
             TargetRole::Changed => "its permissions changed",
+            TargetRole::BroughtIn => "changed to what git brings in",
         }
     }
 
@@ -279,6 +299,7 @@ impl TargetRole {
                 | TargetRole::Reverted
                 | TargetRole::Stashed
                 | TargetRole::Changed
+                | TargetRole::BroughtIn
         )
     }
 }
@@ -690,6 +711,7 @@ fn tree_contents(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
         let Some(cm) = copy_move_of(&head, &tokens[at..]) else {
             if head == "git" {
                 undone_by_git(&tokens[at..], &ctx, &mut budget, &mut out);
+                brought_by_git(&seg, &tokens[at..], &ctx, &mut out);
             }
             continue;
         };
@@ -1417,11 +1439,11 @@ fn renamed(
 ///   `apply`, `drop` and the rest put nothing back.
 /// - `git clean` that is not a dry run: what it would remove.
 ///
-/// Not read: what a command brings in from ANOTHER commit. A branch switch,
-/// a merge, a pull, a rebase, a revert, `git reset --hard <commit>` and
-/// `git checkout <commit> -- <paths>` write what the repository's history
-/// holds, and are read only for the uncommitted changes they discard on the
-/// way.
+/// What a command brings in from ANOTHER commit (a branch switch, a merge,
+/// a pull, a rebase, a revert, `git reset --hard <commit>`, `git checkout
+/// <commit> -- <paths>`) is read beside this, since 0.28.0
+/// (`brought_by_git`); here it is read for the uncommitted changes it
+/// discards on the way.
 fn undone_by_git(
     tokens: &[String],
     ctx: &EvalContext,
@@ -1499,6 +1521,54 @@ fn undone_by_git(
             }
         }
     }
+}
+
+/// What a git command brings into the tree from another commit, a stash or
+/// a patch (`gitbrings`): each file it writes or removes, and each commit it
+/// names that cannot be read before the shell runs, which is a target the
+/// gate cannot resolve (`SensitiveShape::UnreadCommit`). Read where the
+/// command runs, or, when that is not known, in the project's own
+/// repository, as a discard is (`undone_by_git`).
+fn brought_by_git(
+    seg: &crate::shell::Segment,
+    tokens: &[String],
+    ctx: &EvalContext,
+    out: &mut Vec<ResolvedTarget>,
+) {
+    let start = if ctx.cwd_known { &ctx.cwd } else { &ctx.root };
+    let input = input_file(seg);
+    let b = crate::gitbrings::brought_in(tokens, input.as_deref(), start, ctx.cwd_known);
+    for path in b.files {
+        out.push(inside(path, TargetRole::BroughtIn));
+    }
+    for word in b.unread {
+        out.push(ResolvedTarget {
+            role: TargetRole::BroughtIn,
+            as_written: word,
+            resolved: None,
+            end: None,
+            shapes: vec![SensitiveShape::UnreadCommit],
+            appends: false,
+        });
+    }
+}
+
+/// The file a segment's standard input is read from (`< file`), as written:
+/// what `git am` and `git apply` read a patch from when they are given none.
+/// A heredoc, a here-string and a descriptor are not files.
+fn input_file(seg: &crate::shell::Segment) -> Option<String> {
+    let words = delete::tokenize_public(seg);
+    words.iter().enumerate().find_map(|(i, w)| {
+        let rest = w.strip_prefix('<')?;
+        if rest.starts_with(['<', '&', '>', '(']) {
+            return None;
+        }
+        if rest.is_empty() {
+            words.get(i + 1).cloned()
+        } else {
+            Some(rest.to_string())
+        }
+    })
 }
 
 /// The untracked files a command would take away, as `git clean` is asked

@@ -305,15 +305,15 @@ impl Rule {
     /// A pattern that starts with `~` names the home directory, read as a
     /// target's `~` is read, so `~/.npmrc` names the home directory's
     /// `.npmrc` and no project's (`pattern_segments`).
+    ///
+    /// `path_rule_for` reads each target once for all the rules
+    /// (`PathSeen`); this is the same question asked of one path.
+    #[cfg(test)]
     pub fn matches_path(&self, path: &str) -> bool {
         let Some(pattern) = &self.match_path else {
             return false;
         };
-        let pat: Vec<String> = pattern_segments(pattern);
-        let seg: Vec<String> = crate::protect::segments(path);
-        match_components(&pat, &seg)
-            || crate::protect::under_default_name(&seg)
-                .is_some_and(|renamed| match_components(&pat, &renamed))
+        PathSeen::of(path).matched_by(&pattern_segments(pattern))
     }
 
     /// Does this rule's `match_path` pattern match a path whose start the
@@ -1022,21 +1022,37 @@ impl Policy {
         let mut path_hit: Option<(usize, &Rule, String, crate::resolve::TargetRole)> = None;
         // A target in the directory `core.hooksPath` points git at is also
         // read where it would be in `.git/hooks` (`gitread::hooks_view`).
-        let hooks_views: Vec<Option<String>> = targets
+        let changed: Vec<Option<&std::path::Path>> = targets
+            .iter()
+            .map(|t| t.resolved.as_deref().filter(|_| t.role.is_destructive()))
+            .collect();
+        let hooks_views: Vec<Option<String>> = crate::gitread::hooks_views(&changed)
+            .into_iter()
+            .map(|v| v.map(|v| v.display().to_string()))
+            .collect();
+        // Each target's path and its view in `.git/hooks`, read once: a
+        // tree a copy lands, or a branch git brings in, can name thousands
+        // of files, and each path rule is asked of each. Read again for
+        // every rule, a tree of 5,000 files copied into the project took
+        // 0.6 s to judge on 0.27.0, and takes 0.05 s (0.28.0).
+        let paths: Vec<Option<PathSeen>> = targets
             .iter()
             .map(|t| {
                 t.resolved
-                    .as_deref()
-                    .filter(|_| t.role.is_destructive())
-                    .and_then(crate::gitread::hooks_view)
-                    .map(|v| v.display().to_string())
+                    .as_ref()
+                    .map(|p| PathSeen::of(&p.display().to_string()))
             })
             .collect();
+        let views: Vec<Option<PathSeen>> = hooks_views
+            .iter()
+            .map(|v| v.as_deref().map(PathSeen::of))
+            .collect();
         for (idx, rule) in self.rules.iter().enumerate() {
-            if rule.match_path.is_none() {
+            let Some(pattern) = &rule.match_path else {
                 continue;
-            }
-            for (t, hooks_view) in targets.iter().zip(&hooks_views) {
+            };
+            let pat = pattern_segments(pattern);
+            for (i, t) in targets.iter().enumerate() {
                 // A path rule protects a file from being CHANGED, so it looks
                 // only at roles that change one. `cp .env backup.txt` reads
                 // .env and leaves it exactly as it was; denying that is the
@@ -1053,10 +1069,16 @@ impl Policy {
                 // because the tree a stash leaves has the hook config as
                 // committed (`TargetRole::Stashed`). A permission change
                 // keeps what the file holds too, and a gate that cannot be
-                // run is gone all the same (`TargetRole::Changed`).
+                // run is gone all the same (`TargetRole::Changed`). What git
+                // brings in from another commit keeps what the file held in
+                // the commit it came from, and a hook config another
+                // commit does not have unhooks the gate
+                // (`TargetRole::BroughtIn`).
                 if matches!(
                     t.role,
-                    crate::resolve::TargetRole::Stashed | crate::resolve::TargetRole::Changed
+                    crate::resolve::TargetRole::Stashed
+                        | crate::resolve::TargetRole::Changed
+                        | crate::resolve::TargetRole::BroughtIn
                 ) && !rule.floor
                 {
                     continue;
@@ -1065,9 +1087,9 @@ impl Policy {
                 // gate could read only the end of, by the end of its path,
                 // which only a rule matching at any depth can name.
                 let hit = match (&t.resolved, &t.end) {
-                    (Some(p), _) => {
-                        rule.matches_path(&p.display().to_string())
-                            || hooks_view.as_deref().is_some_and(|v| rule.matches_path(v))
+                    (Some(_), _) => {
+                        paths[i].as_ref().is_some_and(|p| p.matched_by(&pat))
+                            || views[i].as_ref().is_some_and(|v| v.matched_by(&pat))
                     }
                     (None, Some(end)) => {
                         rule.matches_path_end(end) || rule.matches_home_start(&t.as_written)
@@ -2532,8 +2554,16 @@ impl Policy {
         // Petrusenko's field report (Oct 9, 2026): 24% of his denies were
         // this refusal, and its reason called the source the "target".
         // A permission change is asked about by the floor's path rules alone
-        // (`TargetRole::Changed`), and so is not refused here either.
-        let shape_deny = targets.iter().find(|t| {
+        // (`TargetRole::Changed`), and so is not refused here either. Of
+        // what a command changes without naming it, only one kind is a
+        // target the gate cannot resolve: a commit, a stash or a patch git
+        // is told to bring into the tree by a name the shell has yet to
+        // read (`git checkout "$B"`), which could be any (0.28.0).
+        let unread_commits = all.iter().filter(|t| {
+            t.shapes
+                .contains(&crate::resolve::SensitiveShape::UnreadCommit)
+        });
+        let shape_deny = targets.iter().chain(unread_commits).find(|t| {
             !matches!(
                 t.role,
                 crate::resolve::TargetRole::Source | crate::resolve::TargetRole::Changed
@@ -3044,6 +3074,39 @@ fn home_variable_rest(s: &str) -> Option<&str> {
         }
     }
     None
+}
+
+/// A path as the path rules read it (`Rule::matches_path`): its components,
+/// and, inside a directory its tool has moved, the same under the
+/// directory's default name.
+struct PathSeen {
+    seg: Vec<String>,
+    renamed: Option<Vec<String>>,
+}
+
+impl PathSeen {
+    fn of(path: &str) -> PathSeen {
+        let seg = crate::protect::segments(path);
+        let renamed = crate::protect::under_default_name(&seg);
+        PathSeen { seg, renamed }
+    }
+
+    /// Does a path rule's pattern, as components (`pattern_segments`),
+    /// name this path?
+    fn matched_by(&self, pat: &[String]) -> bool {
+        // A component with no `*` names itself: a path that does not hold
+        // it is not matched, which is quicker to ask than the match.
+        let holds = |seg: &[String]| {
+            pat.iter()
+                .filter(|c| !c.contains('*'))
+                .all(|c| seg.contains(c))
+        };
+        (holds(&self.seg) && match_components(pat, &self.seg))
+            || self
+                .renamed
+                .as_ref()
+                .is_some_and(|renamed| holds(renamed) && match_components(pat, renamed))
+    }
 }
 
 /// Iterative wildcard match where `*` matches any (possibly empty) run of chars.
@@ -7187,6 +7250,105 @@ mod watching_tests {
         );
         let d = p.evaluate_command("echo x > .env", &ctx);
         assert_eq!(d.action, Action::Deny, "{}", d.reason);
+    }
+
+    /// What git brings in from another commit is judged by the floor's path
+    /// rules alone (`TargetRole::BroughtIn`, 0.28.0): `git checkout old`,
+    /// where `old` is from before the gate, takes the hook config and the
+    /// policy away, and a tracked `.env` another branch changes is kept in
+    /// the commit it came from. A merge brings in what the other side
+    /// changed, not what this branch did; a commit named by a variable is
+    /// refused rather than guessed, as a path is. Through 0.27.0 each of
+    /// these was the default's ask (measured Dec 13, 2026).
+    #[test]
+    fn what_git_brings_in_is_judged_by_the_floors_path_rules_alone() {
+        let p: Policy = serde_yaml::from_str(concat!(
+            "version: 1\ndefault: ask\nrules:\n",
+            "  - match_path: \"*/.env\"\n    action: deny\n",
+            "  - match_path: \"*/.termaxa/*\"\n    action: deny\n    floor: true\n",
+            "  - match_path: \"*/.claude/settings*.json\"\n    action: deny\n    floor: true\n",
+        ))
+        .unwrap();
+        // Git runs here, so the test holds the environment lock: a test that
+        // isolates `PATH` leaves no git on it while it runs.
+        let _env = crate::testutil::TestEnv::new("policy-brought-lock");
+        let tmp = crate::testutil::TempTree::new("policy-brought");
+        let dir = tmp.path().to_path_buf();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&dir)
+                .args([
+                    "-c",
+                    "user.email=tests@termaxa.invalid",
+                    "-c",
+                    "user.name=termaxa tests",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("git must be available");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "core.autocrlf", "false"]);
+        tmp.file(".env", "A=1\n");
+        tmp.file("src/app.txt", "v1\n");
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "start"]);
+        git(&["branch", "old"]);
+        tmp.file(".claude/settings.json", "{\"hooks\": {\"x\": 1}}\n");
+        tmp.file(".termaxa/policy.yaml", "default: ask\n");
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+        git(&["checkout", "-q", "-b", "env"]);
+        tmp.file(".env", "A=2\n");
+        git(&["commit", "-q", "-a", "-m", "env"]);
+        git(&["checkout", "-q", "-b", "mine", "main"]);
+        tmp.file(".claude/settings.json", "{\"hooks\": {\"mine\": 1}}\n");
+        git(&["commit", "-q", "-a", "-m", "mine"]);
+        git(&["checkout", "-q", "-b", "feature", "main"]);
+        tmp.file("src/app.txt", "v2\n");
+        git(&["commit", "-q", "-a", "-m", "feature"]);
+        let ctx = crate::resolve::EvalContext::at(&dir);
+        // On a branch that changed the hook config itself, a merge or a
+        // rebase keeps its own; a switch away changes the file.
+        git(&["checkout", "-q", "mine"]);
+        for line in ["git merge feature", "git rebase feature"] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Ask, "{line}: {}", d.reason);
+        }
+        let d = p.evaluate_command("git checkout main", &ctx);
+        assert_eq!(d.action, Action::Deny, "{}", d.reason);
+        git(&["checkout", "-q", "main"]);
+        for line in ["git checkout old", "git reset --hard old", "git merge mine"] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(
+                d.reason.contains("(changed to what git brings in)"),
+                "{line}: {}",
+                d.reason
+            );
+        }
+        for line in ["git checkout env -- .env", "git cherry-pick env"] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Ask, "{line}: {}", d.reason);
+        }
+        let d = p.evaluate_command("git checkout \"$B\"", &ctx);
+        assert_eq!(d.action, Action::Deny, "{}", d.reason);
+        assert_eq!(d.source, DecisionSource::Context, "{}", d.reason);
+        assert!(d.reason.contains("`$B`"), "{}", d.reason);
+        let d = p.evaluate_command("git checkout -b \"$B\"", &ctx);
+        assert_eq!(
+            d.action,
+            Action::Ask,
+            "a new branch where it is: {}",
+            d.reason
+        );
     }
 
     /// `TERMAXA_MODE` reaches a judgement only as a value passed in
