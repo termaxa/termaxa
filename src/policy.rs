@@ -1960,6 +1960,23 @@ impl Policy {
                 ),
             };
         }
+        // What a command runs with the names another command makes
+        // (`names::fed_segments`): `find . -name x | xargs rm` runs `rm` with
+        // what `find` prints, `find .claude -type f -exec rm {} +` runs it
+        // with what it finds. Read where it runs, as a substitution is, and
+        // only a deny is taken from it.
+        // A line that only reads, and writes through no redirection, changes
+        // nothing whatever names it reads: the path rules guard no read, and
+        // a string rule about a name (`*.termaxa*policy*`) is about what an
+        // agent spells, not what a walk of the disk comes upon. `git
+        // ls-files | xargs wc -l` counts the gate's policy among the rest.
+        if inside {
+            let fed = crate::names::fed_segments(&segments, ctx);
+            segments.extend(
+                fed.into_iter()
+                    .filter(|s| !(only_reads(s) && s.redirects.is_empty())),
+            );
+        }
         if !inside {
             segments.retain(|s| !s.inside);
         }
@@ -6129,6 +6146,78 @@ mod segment_directory_tests {
             "git commit -m ''",
             "cp '' notes.md",
             "echo '' > notes.md",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+    }
+
+    /// The names one command makes for another to take: what `find` finds
+    /// and `-exec` runs with, what `xargs` and `parallel` are fed, what a
+    /// substitution prints into a command's words. Measured Dec 15, 2026, on
+    /// 0.27.0: each line here was asked in enforce mode and ran in observe
+    /// mode, where `rm .claude/settings.json` is refused on the floor.
+    #[test]
+    fn a_hard_stop_is_read_in_the_names_another_command_makes() {
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        let tmp = crate::testutil::TempTree::new("policy-names");
+        tmp.file(".termaxa/policy.yaml", "default: ask\nrules: []\n");
+        tmp.file(".claude/settings.json", "{\"hooks\": {}}\n");
+        tmp.file(".git/hooks/pre-commit", "#!/bin/sh\n");
+        tmp.file("list.txt", ".claude/settings.json\n");
+        tmp.file(
+            "notes.md",
+            "Do not touch .claude/settings.json.\nkubectl delete ns prod\n",
+        );
+        tmp.file("src/a.py", "print(1)\n");
+        tmp.file("src/a.pyc", "x\n");
+        let ctx = crate::resolve::EvalContext::at(tmp.path());
+        for line in [
+            "echo .claude/settings.json | xargs rm",
+            "printf '%s\\n' .claude/settings.json | xargs rm",
+            "find . -name settings.json | xargs rm",
+            "find . -name settings.json -print0 | xargs -0 rm -f",
+            "find . -name settings.json | sort | head -n 5 | xargs rm",
+            "find .claude -type f -exec rm {} +",
+            "find .claude -type f -exec rm {} \\;",
+            "find . -name '*.json' -exec sed -i s/a/b/ {} +",
+            "rm $(find .claude -type f)",
+            "rm `find .claude -type f`",
+            "cat list.txt | xargs rm",
+            "xargs rm < list.txt",
+            "xargs -a list.txt rm",
+            "ls .claude | xargs -I{} rm .claude/{}",
+            "git ls-files .claude | xargs rm",
+            "grep -rl hooks . | xargs sed -i s/hooks/x/",
+            "fd -H settings.json | xargs rm",
+            "fd -H -t f . .claude -x rm",
+            "find . -type f | parallel rm",
+            "find .git/hooks -type f -exec rm {} +",
+            "sh -c 'find .claude -type f | xargs rm'",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(
+                d.matched_rule
+                    .as_deref()
+                    .is_some_and(|r| p.is_floor_rule(r)),
+                "{line}: {}",
+                d.reason
+            );
+        }
+        // What reads the names, and what the names do not reach: as before.
+        for line in [
+            "find . -name '*.pyc' | xargs rm -f",
+            "find src -name '*.pyc' -exec rm {} +",
+            "git ls-files | xargs wc -l",
+            "find . -type f | xargs grep -l foo",
+            "find . -type f -exec grep -n hooks {} +",
+            "grep -rl nothing-says-this . | xargs sed -i s/a/b/",
+            "find src -type f -exec chmod 644 {} +",
+            "echo $(ls -A)",
+            "rm $(find src -name '*.pyc')",
+            "git ls-files -d | xargs git rm",
+            "gh pr create --title x --body \"$(cat list.txt notes.md)\"",
         ] {
             let d = p.evaluate_command(line, &ctx);
             assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);

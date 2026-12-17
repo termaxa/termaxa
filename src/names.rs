@@ -1,0 +1,2391 @@
+//! The names one command makes for another to take as its words (Dec 2026):
+//! what `find` and `fd` find, what `ls`, `git ls-files`, `grep -l` and `rg
+//! -l` list, what `echo` and `printf` print, and what a file holds when
+//! `cat` prints it or `xargs -a` reads it. A command that takes them is read
+//! with them (`fed_segments`): what `xargs` and `parallel` are fed, what
+//! `find -exec` and `fd -x` put where `{}` is, and a substitution in a
+//! command's words.
+//!
+//! Until then none of it was read. `echo .claude/settings.json | xargs rm`,
+//! `find . -name settings.json | xargs rm`, `find .claude -type f -exec rm
+//! {} +` and `rm $(find .claude -type f)` were asked in enforce mode and ran
+//! in observe mode, where `rm .claude/settings.json` is refused on the floor
+//! (measured on 0.27.0, Dec 15, 2026).
+//!
+//! A name is one the command prints or may print: a test this does not
+//! evaluate (`-newer`, `-size`, a regular expression past the simple ones)
+//! is taken to pass, and when a walk's budget stops it, each file the floor
+//! names below where it began that the tests let through is among the names
+//! (`resolve::floor_names_under`). Among the files the path rules are about,
+//! the names are never fewer than the command prints, unless it prints more
+//! than `MAX_NAMES`.
+
+use crate::delete::{self, WalkBudget};
+use crate::resolve::EvalContext;
+use crate::shell::Segment;
+use std::path::Path;
+
+/// At most this many names are read out of one command.
+pub const MAX_NAMES: usize = 512;
+/// The most of a file read for the names it lists.
+const MAX_LIST: u64 = 64 * 1024;
+/// The largest file searched for a pattern, and all the files one line's
+/// searches read together.
+const MAX_SEARCHED: u64 = 1024 * 1024;
+const MAX_SEARCH_TOTAL: u64 = 16 * 1024 * 1024;
+/// At most this many lines are read with names on one line, and this many
+/// for one command that runs once for each name (`xargs -I`).
+const MAX_LINES: usize = 64;
+const MAX_EACH: usize = 64;
+
+/// What one line's readings share: where they run, and the budgets.
+pub struct Reader<'a> {
+    cwd: &'a Path,
+    root: &'a Path,
+    budget: &'a mut WalkBudget,
+    searched: u64,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(cwd: &'a Path, root: &'a Path, budget: &'a mut WalkBudget) -> Self {
+        Self {
+            cwd,
+            root,
+            budget,
+            searched: 0,
+        }
+    }
+}
+
+/// The lines the commands in `segments` run with the names another command
+/// makes, each read as segments of its own where its command runs
+/// (`shell::segments_run_by`), so that only a deny is taken from them
+/// (`Segment::inside`). Only where bash reads the line: cmd and PowerShell
+/// have no `xargs`, and their `find` is a text search.
+pub fn fed_segments(segments: &[Segment], ctx: &EvalContext) -> Vec<Segment> {
+    if !crate::shell::read_as_bash() {
+        return Vec::new();
+    }
+    let mut budget = WalkBudget::new();
+    let mut seen: Vec<(String, String)> = Vec::new();
+    let mut out: Vec<Segment> = Vec::new();
+    for s in segments {
+        if s.body_line || s.elsewhere || s.unread || !worth_reading(s) {
+            continue;
+        }
+        let here = ctx.for_segment(s);
+        if !here.cwd_known {
+            continue;
+        }
+        let mut r = Reader::new(&here.cwd, &ctx.root, &mut budget);
+        for (label, line) in fed_lines(s, &mut r) {
+            if seen.len() >= MAX_LINES {
+                return out;
+            }
+            let key = (line.clone(), here.cwd.to_string_lossy().to_string());
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            out.extend(
+                crate::shell::segments_run_by(s, &line, &label)
+                    .into_iter()
+                    .filter(|x| !x.unread),
+            );
+        }
+    }
+    out
+}
+
+/// Could `s` take names another command makes: does it name a command that
+/// takes them, or hold a substitution?
+fn worth_reading(s: &Segment) -> bool {
+    let words = delete::tokenize_words(s.command());
+    s.contains("$(")
+        || s.contains('`')
+        || delete::runner_chain(&words).iter().any(|(name, _)| {
+            matches!(
+                name.as_str(),
+                "xargs" | "parallel" | "find" | "gfind" | "fd" | "fdfind"
+            )
+        })
+}
+
+/// Each line `s` runs with names another command makes, and how a reason
+/// names where it came from.
+fn fed_lines(s: &Segment, r: &mut Reader) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let words = delete::tokenize_words(s.command());
+    let chain = delete::runner_chain(&words);
+    for (k, (name, at)) in chain.iter().enumerate() {
+        let next = chain.get(k + 1).map(|(_, n)| *n);
+        let own = &words[at + 1..];
+        match name.as_str() {
+            "xargs" => {
+                let Some(x) = xargs(own, next.map(|n| n - at - 1)) else {
+                    break;
+                };
+                let source = if let Some(f) = &x.arg_file {
+                    file_lines(f, r.cwd).map(|n| (n, "a file".to_string()))
+                } else if let Some(f) = crate::resolve::input_file(s) {
+                    file_lines(&f, r.cwd).map(|n| (n, "a file".to_string()))
+                } else {
+                    pipeline_names(&s.upstream, r)
+                };
+                let Some((names, from)) = source else {
+                    break;
+                };
+                let names = x.split(&names);
+                let label = format!("xargs, fed by {from}");
+                for line in run_with(
+                    &x.command,
+                    &names,
+                    x.replace.as_deref(),
+                    x.replace.is_none(),
+                ) {
+                    out.push((label.clone(), line));
+                }
+                break;
+            }
+            "parallel" => {
+                let Some(p) = parallel(own) else {
+                    break;
+                };
+                let source = if !p.args.is_empty() {
+                    Some((p.args.clone(), "its arguments".to_string()))
+                } else if !p.files.is_empty() {
+                    let mut all = Vec::new();
+                    for f in &p.files {
+                        match file_lines(f, r.cwd) {
+                            Some(n) => all.extend(n),
+                            None => {
+                                all.clear();
+                                break;
+                            }
+                        }
+                    }
+                    (!all.is_empty()).then(|| (all, "a file".to_string()))
+                } else if let Some(f) = crate::resolve::input_file(s) {
+                    file_lines(&f, r.cwd).map(|n| (n, "a file".to_string()))
+                } else {
+                    pipeline_names(&s.upstream, r)
+                };
+                let Some((names, from)) = source else {
+                    break;
+                };
+                let label = format!("parallel, fed by {from}");
+                for line in run_with_braces(&p.command, &names, p.replace.as_deref()) {
+                    out.push((label.clone(), line));
+                }
+                break;
+            }
+            "find" | "gfind" => {
+                let Some(found) = find(own, r) else {
+                    break;
+                };
+                let label = "find -exec, with what find finds".to_string();
+                for (command, all) in &found.execs {
+                    for line in run_with(command, &found.names, Some("{}"), *all) {
+                        out.push((label.clone(), line));
+                    }
+                }
+                if found.deletes {
+                    let mut command = vec!["rm".to_string(), "-d".to_string(), "--".to_string()];
+                    command.extend(found.names.iter().cloned());
+                    out.push((
+                        "find -delete, with what find finds".to_string(),
+                        line_of(&command),
+                    ));
+                }
+                break;
+            }
+            "fd" | "fdfind" => {
+                let Some(found) = fd(own, r) else {
+                    break;
+                };
+                let label = "fd -x, with what fd finds".to_string();
+                for (command, all) in &found.execs {
+                    let lines = if *all {
+                        run_with(command, &found.names, Some("{}"), true)
+                    } else {
+                        run_with_braces(command, &found.names, None)
+                    };
+                    for line in lines {
+                        out.push((label.clone(), line));
+                    }
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+    // A substitution in the segment's words: `rm $(find .claude -type f)`.
+    if s.contains("$(") || s.contains('`') {
+        let mut any: Option<String> = None;
+        let folded = crate::shell::fold_substitutions_with(
+            s,
+            &mut |inner, double| match line_names(inner, r) {
+                Some((names, from)) if read_as_names(&names, &from, double) => {
+                    any.get_or_insert(from);
+                    Some(spliced(&names, double))
+                }
+                _ => Some(format!("$({inner})")),
+            },
+        );
+        if let (Some(line), Some(from)) = (folded, any) {
+            out.push((format!("a substitution, as what {from} prints"), line));
+        }
+    }
+    out
+}
+
+/// Are the names a substitution printed read in its place? Not what a
+/// literal `echo` or `printf` prints, which is read where the shell reads
+/// the line (`shell::fold_literal_substitutions`); and inside double quotes,
+/// where what a substitution prints is one word, not a file's several
+/// lines, which there are a message or a body: only one line is read as a
+/// name.
+fn read_as_names(names: &[String], from: &str, double: bool) -> bool {
+    if names.is_empty() || matches!(from, "echo" | "printf") {
+        return false;
+    }
+    !(double && names.len() > 1 && matches!(from, "cat" | "a file"))
+}
+
+/// The names a command line prints, the last stage of a pipeline that may
+/// pass on what an earlier one prints: what is in a `$( … )`.
+fn line_names(line: &str, r: &mut Reader) -> Option<(Vec<String>, String)> {
+    let segs = crate::shell::split_segments(line);
+    let (last, before) = segs.split_last()?;
+    if before
+        .iter()
+        .any(|s| s.joiner != crate::shell::Joiner::Pipe)
+    {
+        return None;
+    }
+    let mut stages: Vec<String> = vec![last.to_string()];
+    stages.extend(before.iter().rev().map(|s| s.to_string()));
+    pipeline_names(&stages, r)
+}
+
+/// The names the stages of a pipeline give the next one, nearest first:
+/// the first that is not a filter prints them, through every filter after
+/// it (`passes_through`). And the name of the command that printed them.
+fn pipeline_names(stages: &[String], r: &mut Reader) -> Option<(Vec<String>, String)> {
+    for stage in stages {
+        let segs = crate::shell::split_segments(stage);
+        let [seg] = segs.as_slice() else {
+            return None;
+        };
+        let words = delete::tokenize_words(seg.command());
+        if passes_through(&words) {
+            if let Some(f) = crate::resolve::input_file(seg) {
+                return file_lines(&f, r.cwd).map(|n| (n, "a file".to_string()));
+            }
+            continue;
+        }
+        let head = delete::resolve_head(&words).map(|(h, _)| h)?;
+        return printed(seg, r).map(|n| (n, head));
+    }
+    None
+}
+
+/// The names `seg` prints, one to a line; `None` when they are not known
+/// here.
+pub fn printed(seg: &Segment, r: &mut Reader) -> Option<Vec<String>> {
+    let words = delete::tokenize_words(seg.command());
+    let (head, at) = delete::resolve_head(&words)?;
+    let args = &words[at + 1..];
+    let mut names = match head.as_str() {
+        "echo" | "printf" => {
+            let text = crate::shell::literal_printed(seg.command(), false)?;
+            Some(
+                text.lines()
+                    .map(str::to_string)
+                    .filter(|l| !l.trim().is_empty())
+                    .collect(),
+            )
+        }
+        "find" | "gfind" => find(args, r).map(|f| f.names),
+        "fd" | "fdfind" => fd(args, r).map(|f| f.names),
+        "ls" => ls(args, r.cwd),
+        "git" => git_ls_files(&words, r),
+        "rg" => rg(args, r),
+        "grep" | "egrep" | "fgrep" => grep(&head, args, r),
+        "cat" => {
+            let files: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+            if files.is_empty() {
+                crate::resolve::input_file(seg).and_then(|f| file_lines(&f, r.cwd))
+            } else {
+                let mut out = Vec::new();
+                for f in files {
+                    out.extend(file_lines(f, r.cwd)?);
+                }
+                Some(out)
+            }
+        }
+        _ => None,
+    }?;
+    names.truncate(MAX_NAMES);
+    Some(names)
+}
+
+/// Does `words` only drop, keep or reorder the lines it is fed, so that
+/// what it prints is among what it reads: `head`, `tail`, `sort`, `uniq`,
+/// `tac`, `shuf` and `cat` reading their input, `tee`, and `grep` or `rg`
+/// printing the lines that match?
+pub fn passes_through(words: &[String]) -> bool {
+    let Some((head, at)) = delete::resolve_head(words) else {
+        return false;
+    };
+    let args = &words[at + 1..];
+    match head.as_str() {
+        "head" | "tail" => operands(args, "nc", &["lines", "bytes"]) == Some(0),
+        "sort" => {
+            // `-o` writes a file: what it prints is nothing.
+            !args
+                .iter()
+                .any(|a| a.starts_with("-o") || a.starts_with("--output"))
+                && operands(
+                    args,
+                    "kStT",
+                    &[
+                        "key",
+                        "field-separator",
+                        "buffer-size",
+                        "temporary-directory",
+                    ],
+                ) == Some(0)
+        }
+        "uniq" => operands(args, "fsw", &["skip-fields", "skip-chars", "check-chars"]) == Some(0),
+        "tac" | "shuf" | "cat" => operands(args, "", &[]) == Some(0),
+        "tee" => true,
+        "grep" | "egrep" | "fgrep" | "rg" => {
+            let flags = short_flags(args, "efmABCdD");
+            let pattern_given = args.iter().any(|a| a == "-e" || a.starts_with("--regexp"));
+            !flags.contains(['o', 'c', 'l', 'L', 'r', 'R', 'n', 'b', 'f', 'q', 'H', 'Z'])
+                && operands(
+                    args,
+                    "efmABCdD",
+                    &[
+                        "regexp",
+                        "file",
+                        "max-count",
+                        "after-context",
+                        "before-context",
+                        "context",
+                    ],
+                ) == Some(if pattern_given { 0 } else { 1 })
+        }
+        _ => false,
+    }
+}
+
+/// How many operands `args` has, the options in `short` and `long` taking a
+/// value each; `None` past a `--`.
+fn operands(args: &[String], short: &str, long: &[&str]) -> Option<usize> {
+    let mut n = 0;
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        if a == "--" {
+            return None;
+        }
+        if let Some(name) = a.strip_prefix("--") {
+            if !name.contains('=') && long.contains(&name) {
+                i += 1;
+            }
+        } else if a.len() > 1 && a.starts_with('-') {
+            let letters: Vec<char> = a.chars().skip(1).collect();
+            if let Some(k) = letters.iter().position(|c| short.contains(*c)) {
+                if k + 1 == letters.len() {
+                    i += 1;
+                }
+            }
+        } else {
+            n += 1;
+        }
+        i += 1;
+    }
+    Some(n)
+}
+
+/// Every short flag in `args`, up to an option in `valued` that takes the
+/// rest of its word or the next one.
+fn short_flags(args: &[String], valued: &str) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        if a == "--" {
+            break;
+        }
+        if a.len() > 1 && a.starts_with('-') && !a.starts_with("--") {
+            for (k, c) in a.chars().skip(1).enumerate() {
+                out.push(c);
+                if valued.contains(c) {
+                    if k + 2 == a.chars().count() {
+                        i += 1;
+                    }
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The lines of a file, as `xargs -a`, `cat` and `parallel ::::` read it.
+pub fn file_lines(raw: &str, cwd: &Path) -> Option<Vec<String>> {
+    let path = delete::resolve_path_in(raw, cwd);
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_LIST {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<String> = text
+        .split(['\n', '\0'])
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    lines.truncate(MAX_NAMES);
+    Some(lines)
+}
+
+/// `words` run once with every name where `placeholder` is (in place of the
+/// word that is only the placeholder, and after the command where none is),
+/// when `all`; otherwise once for each name, the placeholder replaced
+/// wherever it is in a word. Each as a command line.
+fn run_with(
+    words: &[String],
+    names: &[String],
+    placeholder: Option<&str>,
+    all: bool,
+) -> Vec<String> {
+    if names.is_empty() || words.is_empty() {
+        return Vec::new();
+    }
+    let has = placeholder.is_some_and(|p| words.iter().any(|w| w.contains(p)));
+    // A placeholder that is a word of its own stands for each name the same
+    // way, and one line with them all names what each line would.
+    let whole = placeholder.is_some_and(|p| words.iter().all(|w| !w.contains(p) || w == p));
+    if all || whole {
+        let mut out: Vec<String> = Vec::new();
+        for w in words {
+            if placeholder == Some(w.as_str()) {
+                out.extend(names.iter().cloned());
+            } else {
+                out.push(w.clone());
+            }
+        }
+        if !has {
+            out.extend(names.iter().cloned());
+        }
+        return vec![line_of(&out)];
+    }
+    names
+        .iter()
+        .take(MAX_EACH)
+        .map(|n| {
+            let mut out: Vec<String> = match placeholder {
+                Some(p) => words.iter().map(|w| w.replace(p, n)).collect(),
+                None => words.to_vec(),
+            };
+            if !has {
+                out.push(n.clone());
+            }
+            line_of(&out)
+        })
+        .collect()
+}
+
+/// `words` run once for each name with GNU parallel's and fd's replacement
+/// strings read: `{}` the name, `{.}` without its extension, `{/}` its last
+/// component, `{//}` its directory, `{/.}` its last component without its
+/// extension. `replace` is parallel's `-I`, in place of `{}`. With none of
+/// them in the command, the name follows it.
+fn run_with_braces(words: &[String], names: &[String], replace: Option<&str>) -> Vec<String> {
+    if names.is_empty() || words.is_empty() {
+        return Vec::new();
+    }
+    let whole = replace.unwrap_or("{}");
+    let strings = [whole, "{.}", "{/}", "{//}", "{/.}"];
+    let has = words.iter().any(|w| strings.iter().any(|s| w.contains(s)));
+    if words
+        .iter()
+        .all(|w| w == whole || !strings.iter().any(|s| w.contains(s)))
+    {
+        // The name as a word of its own, or after the command: one line
+        // with them all names what each line would.
+        return run_with(words, names, Some(whole), true);
+    }
+    names
+        .iter()
+        .take(MAX_EACH)
+        .map(|n| {
+            let base = n
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or(n)
+                .to_string();
+            let dir = match n.trim_end_matches('/').rsplit_once('/') {
+                Some((d, _)) if !d.is_empty() => d.to_string(),
+                Some(_) => "/".to_string(),
+                None => ".".to_string(),
+            };
+            let no_ext = |s: &str| match s.rsplit_once('.') {
+                Some((stem, _)) if !stem.is_empty() && !stem.ends_with('/') => stem.to_string(),
+                _ => s.to_string(),
+            };
+            let mut out: Vec<String> = words
+                .iter()
+                .map(|w| {
+                    w.replace("{/.}", &no_ext(&base))
+                        .replace("{//}", &dir)
+                        .replace("{/}", &base)
+                        .replace("{.}", &no_ext(n))
+                        .replace(whole, n)
+                })
+                .collect();
+            if !has {
+                out.push(n.clone());
+            }
+            line_of(&out)
+        })
+        .collect()
+}
+
+/// A command line of `words`, each quoted so the shell reads it as one word.
+pub fn line_of(words: &[String]) -> String {
+    words
+        .iter()
+        .map(|w| quoted(w))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn quoted(w: &str) -> String {
+    if !w.is_empty()
+        && w.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:=@%+,".contains(c))
+    {
+        w.to_string()
+    } else {
+        format!("'{}'", w.replace('\'', "'\\''"))
+    }
+}
+
+/// `names` as the words a substitution that printed them stands for: each
+/// one quoted on its own, and inside double quotes each closing the quotes
+/// and opening them again, so that each is a word.
+fn spliced(names: &[String], double: bool) -> String {
+    if double {
+        names
+            .iter()
+            .map(|n| {
+                n.chars()
+                    .flat_map(|c| {
+                        if matches!(c, '"' | '\\' | '$' | '`') {
+                            vec!['\\', c]
+                        } else {
+                            vec![c]
+                        }
+                    })
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\" \"")
+    } else {
+        names
+            .iter()
+            .map(|n| quoted(n))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// What `xargs` runs, and how it takes its input.
+struct Xargs {
+    command: Vec<String>,
+    replace: Option<String>,
+    arg_file: Option<String>,
+    /// `-0`, `-d` or `-I`: each item is one name, and not split at blanks.
+    items: bool,
+    delimiter: Option<char>,
+}
+
+impl Xargs {
+    /// The words the names make: split at blanks, with quotes and a
+    /// backslash read as xargs reads them, unless each is an item.
+    fn split(&self, names: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for n in names {
+            if let Some(d) = self.delimiter.filter(|d| *d != '\n') {
+                out.extend(n.split(d).filter(|p| !p.is_empty()).map(str::to_string));
+            } else if self.items {
+                out.push(n.trim_start().to_string());
+            } else {
+                out.extend(xargs_words(n));
+            }
+            if out.len() >= MAX_NAMES {
+                break;
+            }
+        }
+        out.truncate(MAX_NAMES);
+        out
+    }
+}
+
+/// xargs's own options in `own`, up to the command at `command_at` (the
+/// runner chain's next entry), when there is one.
+fn xargs(own: &[String], command_at: Option<usize>) -> Option<Xargs> {
+    let end = command_at?;
+    let opts = own.get(..end)?;
+    let mut x = Xargs {
+        command: own[end..].to_vec(),
+        replace: None,
+        arg_file: None,
+        items: false,
+        delimiter: None,
+    };
+    let mut i = 0;
+    while let Some(a) = opts.get(i) {
+        let value = |i: &mut usize| -> Option<String> {
+            *i += 1;
+            opts.get(*i).cloned()
+        };
+        if let Some(long) = a.strip_prefix("--") {
+            let (name, v) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (long, None),
+            };
+            match name {
+                "null" => x.items = true,
+                "delimiter" => {
+                    let v = v.or_else(|| value(&mut i))?;
+                    x.delimiter = delimiter(&v);
+                    x.items = true;
+                }
+                "replace" => {
+                    x.replace = Some(v.unwrap_or_else(|| "{}".to_string()));
+                    x.items = true;
+                }
+                "arg-file" => x.arg_file = Some(v.or_else(|| value(&mut i))?),
+                "max-args" | "max-procs" | "max-chars" | "process-slot-var" if v.is_none() => {
+                    value(&mut i);
+                }
+                _ => {}
+            }
+        } else if a.len() > 1 && a.starts_with('-') {
+            let letters: Vec<char> = a.chars().skip(1).collect();
+            for (k, c) in letters.iter().enumerate() {
+                let rest: String = letters[k + 1..].iter().collect();
+                let take = |i: &mut usize| -> Option<String> {
+                    if rest.is_empty() {
+                        value(i)
+                    } else {
+                        Some(rest.clone())
+                    }
+                };
+                match c {
+                    '0' => x.items = true,
+                    'a' => {
+                        x.arg_file = Some(take(&mut i)?);
+                        break;
+                    }
+                    'd' => {
+                        let v = take(&mut i)?;
+                        x.delimiter = delimiter(&v);
+                        x.items = true;
+                        break;
+                    }
+                    'I' | 'J' => {
+                        x.replace = Some(take(&mut i)?);
+                        x.items = true;
+                        break;
+                    }
+                    'i' => {
+                        x.replace = Some(if rest.is_empty() {
+                            "{}".to_string()
+                        } else {
+                            rest
+                        });
+                        x.items = true;
+                        break;
+                    }
+                    'E' | 'L' | 'n' | 'P' | 's' | 'R' | 'S' => {
+                        take(&mut i)?;
+                        break;
+                    }
+                    'e' | 'l' => break,
+                    _ => {}
+                }
+            }
+        }
+        i += 1;
+    }
+    Some(x)
+}
+
+/// A delimiter as `xargs -d` reads it: one character, or `\n`, `\t`, `\0`.
+fn delimiter(v: &str) -> Option<char> {
+    match v {
+        "\\n" => Some('\n'),
+        "\\t" => Some('\t'),
+        "\\0" => Some('\0'),
+        _ => v.chars().next(),
+    }
+}
+
+/// A line of xargs's input as the words it makes: split at blanks, a quote
+/// keeping blanks in a word and a backslash the character after it.
+fn xargs_words(line: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut started = false;
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => cur.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                started = true;
+            }
+            (None, '\\') => {
+                cur.extend(chars.next());
+                started = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if started {
+                    out.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            (None, c) => {
+                cur.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        out.push(cur);
+    }
+    out
+}
+
+/// What GNU `parallel` runs, and the names it is given in its own words.
+struct Parallel {
+    command: Vec<String>,
+    /// After `:::`.
+    args: Vec<String>,
+    /// After `::::`, and `-a`.
+    files: Vec<String>,
+    replace: Option<String>,
+}
+
+fn parallel(own: &[String]) -> Option<Parallel> {
+    const SHORT: &str = "aCdEIjJLNnPsS";
+    const LONG: [&str; 38] = [
+        "arg-file",
+        "colsep",
+        "delimiter",
+        "eof",
+        "jobs",
+        "max-procs",
+        "profile",
+        "max-lines",
+        "max-replace-args",
+        "max-args",
+        "max-chars",
+        "sshlogin",
+        "sshloginfile",
+        "slf",
+        "results",
+        "res",
+        "joblog",
+        "workdir",
+        "wd",
+        "tmpdir",
+        "tempdir",
+        "timeout",
+        "delay",
+        "memfree",
+        "load",
+        "halt",
+        "halt-on-error",
+        "retries",
+        "tag-string",
+        "tagstring",
+        "basefile",
+        "bf",
+        "return",
+        "transfer-file",
+        "tf",
+        "nice",
+        "rpl",
+        "env",
+    ];
+    let separator = |t: &str| matches!(t, ":::" | "::::" | ":::+" | "::::+");
+    let mut p = Parallel {
+        command: Vec::new(),
+        args: Vec::new(),
+        files: Vec::new(),
+        replace: None,
+    };
+    let mut i = 0;
+    while let Some(t) = own.get(i) {
+        if separator(t) || !t.starts_with('-') || t == "-" {
+            break;
+        }
+        if t == "--" {
+            i += 1;
+            break;
+        }
+        if let Some(name) = t.strip_prefix("--") {
+            let (n, v) = match name.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (name, None),
+            };
+            if matches!(n, "sshlogin" | "sshloginfile" | "slf") {
+                // The commands run on other machines.
+                return None;
+            }
+            let v = if v.is_none() && LONG.contains(&n) {
+                i += 1;
+                own.get(i).cloned()
+            } else {
+                v
+            };
+            match n {
+                "arg-file" => p.files.extend(v),
+                "replace" => p.replace = Some(v.unwrap_or_else(|| "{}".to_string())),
+                _ => {}
+            }
+        } else {
+            let letters: Vec<char> = t.chars().skip(1).collect();
+            for (k, c) in letters.iter().enumerate() {
+                if *c == 'S' {
+                    return None;
+                }
+                if SHORT.contains(*c) {
+                    let rest: String = letters[k + 1..].iter().collect();
+                    let v = if rest.is_empty() {
+                        i += 1;
+                        own.get(i).cloned()
+                    } else {
+                        Some(rest)
+                    };
+                    match c {
+                        'a' => p.files.extend(v),
+                        'I' => p.replace = v,
+                        _ => {}
+                    }
+                    break;
+                }
+                if *c == 'i' {
+                    p.replace = Some("{}".to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    let rest = own.get(i..).unwrap_or(&[]);
+    let sep = rest.iter().position(|t| separator(t)).unwrap_or(rest.len());
+    p.command = rest[..sep].to_vec();
+    let mut k = sep;
+    while let Some(t) = rest.get(k) {
+        let files = t.starts_with("::::");
+        k += 1;
+        while let Some(v) = rest.get(k).filter(|v| !separator(v)) {
+            if files {
+                p.files.push(v.clone());
+            } else {
+                p.args.push(v.clone());
+            }
+            k += 1;
+        }
+    }
+    if p.command.is_empty() {
+        // The arguments are the commands, and the runner reads them
+        // (`shell::runner_lines`).
+        return None;
+    }
+    Some(p)
+}
+
+/// What `find` finds, and what it does with it: the commands its `-exec`,
+/// `-execdir`, `-ok` and `-okdir` run, each with whether it ends in `+`,
+/// and whether it deletes what it finds.
+pub struct Found {
+    pub names: Vec<String>,
+    pub execs: Vec<(Vec<String>, bool)>,
+    pub deletes: bool,
+}
+
+/// `find [-H|-L|-P] [start…] [expression]`.
+fn find(args: &[String], r: &mut Reader) -> Option<Found> {
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        match a.as_str() {
+            "-H" | "-L" | "-P" => i += 1,
+            "-D" => i += 2,
+            o if o.starts_with("-O") => i += 1,
+            _ => break,
+        }
+    }
+    let mut starts: Vec<String> = Vec::new();
+    while let Some(a) = args.get(i) {
+        if (a.starts_with('-') && a.len() > 1) || a == "(" || a == "!" || a == "," {
+            break;
+        }
+        starts.extend(crate::words::opened_names(a, r.cwd)?);
+        i += 1;
+    }
+    if starts.is_empty() {
+        starts.push(".".to_string());
+    }
+    let mut parser = Parser {
+        words: &args[i..],
+        at: 0,
+        max_depth: None,
+        min_depth: 0,
+        execs: Vec::new(),
+        deletes: false,
+    };
+    let expr = parser.list();
+    let (max, min) = (parser.max_depth, parser.min_depth);
+    let unplaced = parser.at < parser.words.len();
+    let names = walk_names(&starts, r, max, &|e: &Entry| {
+        if unplaced {
+            // A word the parser could not place: any name may be printed.
+            Tri::Maybe
+        } else if e.depth < min {
+            Tri::No
+        } else {
+            expr.as_ref().map_or(Tri::Yes, |x| x.eval(e))
+        }
+    });
+    Some(Found {
+        names,
+        execs: parser.execs,
+        deletes: parser.deletes,
+    })
+}
+
+/// Each name the `starts` hold that `test` lets through, as `find` prints
+/// it (the start, then the path below it), under the walk's budget; past
+/// it, each file the floor names below a start that `test` lets through.
+fn walk_names(
+    starts: &[String],
+    r: &mut Reader,
+    max_depth: Option<usize>,
+    test: &dyn Fn(&Entry) -> Tri,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for start in starts {
+        let start = &home_expanded(start);
+        let base = delete::resolve_path_in(start, r.cwd);
+        let Ok(meta) = std::fs::symlink_metadata(&base) else {
+            continue;
+        };
+        let shown = |rel: &str| -> String {
+            if rel.is_empty() {
+                start.clone()
+            } else if start.ends_with('/') {
+                format!("{start}{rel}")
+            } else {
+                format!("{start}/{rel}")
+            }
+        };
+        // A start is named as written: `.` is `.`, `src/` is `src`.
+        let written = start.trim_end_matches('/');
+        let top = Entry {
+            shown: start.clone(),
+            below: String::new(),
+            name: if written.is_empty() {
+                "/".to_string()
+            } else {
+                written.rsplit('/').next().unwrap_or(written).to_string()
+            },
+            dir: meta.is_dir(),
+            link: meta.file_type().is_symlink(),
+            depth: 0,
+        };
+        if test(&top) != Tri::No {
+            out.push(top.shown.clone());
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        let was_capped = r.budget.capped;
+        let mut full = false;
+        for w in delete::walk_entries(&base, r.budget, max_depth) {
+            let e = Entry {
+                shown: shown(&w.below),
+                below: w.below.clone(),
+                name: w.below.rsplit('/').next().unwrap_or(&w.below).to_string(),
+                dir: w.dir,
+                link: w.link,
+                depth: w.depth,
+            };
+            if test(&e) != Tri::No {
+                out.push(e.shown);
+                if out.len() >= MAX_NAMES {
+                    full = true;
+                    break;
+                }
+            }
+        }
+        if full || (r.budget.capped && !was_capped) {
+            for p in crate::resolve::floor_names_under(&base, r.root) {
+                let Ok(rel) = p.strip_prefix(&base) else {
+                    continue;
+                };
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                if rel.is_empty() {
+                    continue;
+                }
+                let depth = rel.split('/').count();
+                let e = Entry {
+                    shown: shown(&rel),
+                    below: rel.clone(),
+                    name: rel.rsplit('/').next().unwrap_or(&rel).to_string(),
+                    dir: false,
+                    link: false,
+                    depth,
+                };
+                if max_depth.is_none_or(|m| depth <= m)
+                    && test(&e) != Tri::No
+                    && !out.contains(&e.shown)
+                {
+                    out.push(e.shown);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `word` as the shell hands it to the program: a leading `~` or `$HOME` is
+/// the home directory, so that a name printed below it is one the path
+/// rules read whatever quotes a line puts around it.
+fn home_expanded(word: &str) -> String {
+    let Some(home) = delete::home_dir() else {
+        return word.to_string();
+    };
+    let home = home.to_string_lossy().to_string();
+    if word == "~" {
+        return home;
+    }
+    if let Some(rest) = word.strip_prefix("~/") {
+        return format!("{}/{rest}", home.trim_end_matches('/'));
+    }
+    match crate::policy::home_variable_rest(word) {
+        Some(rest) => format!("{}{rest}", home.trim_end_matches('/')),
+        None => word.to_string(),
+    }
+}
+
+/// One entry a walk met.
+pub struct Entry {
+    /// As the command prints it.
+    shown: String,
+    /// Its path below the start, empty for the start itself.
+    below: String,
+    /// Its own name.
+    name: String,
+    dir: bool,
+    link: bool,
+    /// How far below the start: the start is 0.
+    depth: usize,
+}
+
+/// Is `e` hidden from a search that leaves dot-named files out (`fd`, `rg`):
+/// is a component of its path below the search path dot-named? A search
+/// path named to it is searched, whatever its name (`fd . .claude`).
+fn is_hidden_below(e: &Entry) -> bool {
+    e.below.split('/').any(|c| c.starts_with('.'))
+}
+
+/// A test's answer: yes, no, or not known here (taken as yes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tri {
+    Yes,
+    No,
+    Maybe,
+}
+
+impl Tri {
+    fn not(self) -> Tri {
+        match self {
+            Tri::Yes => Tri::No,
+            Tri::No => Tri::Yes,
+            Tri::Maybe => Tri::Maybe,
+        }
+    }
+
+    fn or(self, other: Tri) -> Tri {
+        match (self, other) {
+            (Tri::Yes, _) | (_, Tri::Yes) => Tri::Yes,
+            (Tri::Maybe, _) | (_, Tri::Maybe) => Tri::Maybe,
+            _ => Tri::No,
+        }
+    }
+}
+
+fn yes_no(b: bool) -> Tri {
+    if b {
+        Tri::Yes
+    } else {
+        Tri::No
+    }
+}
+
+/// A find expression.
+enum Expr {
+    Name(String, bool),
+    Path(String, bool),
+    Type(Vec<char>),
+    Fixed(Tri),
+    Not(Box<Expr>),
+    And(Vec<Expr>),
+    Or(Vec<Expr>),
+}
+
+impl Expr {
+    fn eval(&self, e: &Entry) -> Tri {
+        match self {
+            Expr::Name(p, ci) => yes_no(glob(p, &e.name, *ci)),
+            Expr::Path(p, ci) => yes_no(glob(p, &e.shown, *ci)),
+            Expr::Type(kinds) => yes_no(kinds.iter().any(|k| match k {
+                'f' => !e.dir && !e.link,
+                'd' => e.dir,
+                'l' => e.link,
+                _ => false,
+            })),
+            Expr::Fixed(t) => *t,
+            Expr::Not(x) => x.eval(e).not(),
+            Expr::And(xs) => {
+                let mut out = Tri::Yes;
+                for x in xs {
+                    match x.eval(e) {
+                        Tri::No => return Tri::No,
+                        Tri::Maybe => out = Tri::Maybe,
+                        Tri::Yes => {}
+                    }
+                }
+                out
+            }
+            Expr::Or(xs) => xs.iter().fold(Tri::No, |acc, x| acc.or(x.eval(e))),
+        }
+    }
+}
+
+/// find's expression, as GNU find reads it: `,` below `-o` below `-a` (or
+/// two expressions side by side) below `!`, and parentheses.
+struct Parser<'a> {
+    words: &'a [String],
+    at: usize,
+    max_depth: Option<usize>,
+    min_depth: usize,
+    execs: Vec<(Vec<String>, bool)>,
+    deletes: bool,
+}
+
+impl Parser<'_> {
+    fn peek(&self) -> Option<&str> {
+        self.words.get(self.at).map(String::as_str)
+    }
+
+    fn list(&mut self) -> Option<Expr> {
+        let mut parts: Vec<Expr> = Vec::new();
+        loop {
+            parts.extend(self.or());
+            if self.peek() == Some(",") {
+                self.at += 1;
+                continue;
+            }
+            break;
+        }
+        // `a , b` prints what either prints.
+        match parts.len() {
+            0 => None,
+            1 => parts.pop(),
+            _ => Some(Expr::Or(parts)),
+        }
+    }
+
+    fn or(&mut self) -> Option<Expr> {
+        let mut parts: Vec<Expr> = Vec::new();
+        parts.extend(self.and());
+        while matches!(self.peek(), Some("-o" | "-or")) {
+            self.at += 1;
+            parts.extend(self.and());
+        }
+        match parts.len() {
+            0 => None,
+            1 => parts.pop(),
+            _ => Some(Expr::Or(parts)),
+        }
+    }
+
+    fn and(&mut self) -> Option<Expr> {
+        let mut parts: Vec<Expr> = Vec::new();
+        while let Some(w) = self.peek() {
+            if matches!(w, "-o" | "-or" | "," | ")") {
+                break;
+            }
+            if matches!(w, "-a" | "-and") {
+                self.at += 1;
+                continue;
+            }
+            match self.not() {
+                Some(x) => parts.push(x),
+                None => break,
+            }
+        }
+        match parts.len() {
+            0 => None,
+            1 => parts.pop(),
+            _ => Some(Expr::And(parts)),
+        }
+    }
+
+    fn not(&mut self) -> Option<Expr> {
+        if matches!(self.peek(), Some("!" | "-not")) {
+            self.at += 1;
+            return self.not().map(|x| Expr::Not(Box::new(x)));
+        }
+        self.primary()
+    }
+
+    fn primary(&mut self) -> Option<Expr> {
+        let w = self.peek()?.to_string();
+        self.at += 1;
+        if w == "(" {
+            let inner = self.list();
+            if self.peek() == Some(")") {
+                self.at += 1;
+            }
+            return Some(inner.unwrap_or(Expr::Fixed(Tri::Yes)));
+        }
+        let mut value = || -> Option<String> {
+            let v = self.words.get(self.at).cloned();
+            self.at += 1;
+            v
+        };
+        Some(match w.as_str() {
+            "-name" => Expr::Name(value()?, false),
+            "-iname" => Expr::Name(value()?, true),
+            "-path" | "-wholename" => Expr::Path(value()?, false),
+            "-ipath" | "-iwholename" => Expr::Path(value()?, true),
+            "-type" => Expr::Type(value()?.chars().filter(|c| *c != ',').collect()),
+            "-maxdepth" => {
+                self.max_depth = value()?.parse().ok();
+                Expr::Fixed(Tri::Yes)
+            }
+            "-mindepth" => {
+                self.min_depth = value()?.parse().unwrap_or(0);
+                Expr::Fixed(Tri::Yes)
+            }
+            "-true" => Expr::Fixed(Tri::Yes),
+            "-false" => Expr::Fixed(Tri::No),
+            "-exec" | "-execdir" | "-ok" | "-okdir" => {
+                let start = self.at;
+                let mut end = start;
+                let mut all = false;
+                loop {
+                    match self.words.get(end).map(String::as_str) {
+                        None => {
+                            // No end: find refuses the line and runs nothing.
+                            self.at = end;
+                            return Some(Expr::Fixed(Tri::No));
+                        }
+                        Some(";" | "\\;") => break,
+                        Some("+") if end > start && self.words[end - 1] == "{}" => {
+                            all = true;
+                            break;
+                        }
+                        _ => end += 1,
+                    }
+                }
+                self.execs.push((self.words[start..end].to_vec(), all));
+                self.at = end + 1;
+                // Whether the command succeeds is its own.
+                Expr::Fixed(Tri::Maybe)
+            }
+            "-delete" => {
+                self.deletes = true;
+                Expr::Fixed(Tri::Maybe)
+            }
+            // Tests and actions that take a value and are not evaluated here.
+            "-regex" | "-iregex" | "-newer" | "-anewer" | "-cnewer" | "-perm" | "-size"
+            | "-user" | "-group" | "-uid" | "-gid" | "-links" | "-inum" | "-samefile"
+            | "-mtime" | "-mmin" | "-atime" | "-amin" | "-ctime" | "-cmin" | "-used"
+            | "-fstype" | "-context" | "-xtype" | "-lname" | "-ilname" | "-regextype"
+            | "-printf" | "-fprint" | "-fprint0" | "-fls" | "-newerXY" => {
+                value()?;
+                Expr::Fixed(Tri::Maybe)
+            }
+            "-fprintf" => {
+                value()?;
+                value()?;
+                Expr::Fixed(Tri::Maybe)
+            }
+            o if o.starts_with("-newer") => {
+                value()?;
+                Expr::Fixed(Tri::Maybe)
+            }
+            "-print"
+            | "-print0"
+            | "-ls"
+            | "-prune"
+            | "-quit"
+            | "-depth"
+            | "-d"
+            | "-xdev"
+            | "-mount"
+            | "-noleaf"
+            | "-follow"
+            | "-daystart"
+            | "-nowarn"
+            | "-warn"
+            | "-ignore_readdir_race"
+            | "-noignore_readdir_race"
+            | "-nouser"
+            | "-nogroup" => Expr::Fixed(Tri::Yes),
+            "-empty" | "-readable" | "-writable" | "-executable" => Expr::Fixed(Tri::Maybe),
+            _ => {
+                // Not a word find knows here: give it back.
+                self.at -= 1;
+                return None;
+            }
+        })
+    }
+}
+
+/// `fnmatch` as find's `-name` and `-path` use it: `*`, `?` and `[…]`, a
+/// backslash taking the next character as itself, and `*` crossing `/`.
+fn glob(pattern: &str, text: &str, fold_case: bool) -> bool {
+    let fold = |s: &str| {
+        if fold_case {
+            s.to_lowercase()
+        } else {
+            s.to_string()
+        }
+    };
+    let p: Vec<char> = fold(pattern).chars().collect();
+    let t: Vec<char> = fold(text).chars().collect();
+    glob_at(&p, &t)
+}
+
+fn glob_at(p: &[char], t: &[char]) -> bool {
+    let Some((&c, rest)) = p.split_first() else {
+        return t.is_empty();
+    };
+    match c {
+        '*' => (0..=t.len()).any(|k| glob_at(rest, &t[k..])),
+        '?' => !t.is_empty() && glob_at(rest, &t[1..]),
+        '[' => {
+            let Some(close) = rest.iter().skip(1).position(|&x| x == ']').map(|k| k + 1) else {
+                return t.first() == Some(&'[') && glob_at(rest, &t[1..]);
+            };
+            let Some(&ch) = t.first() else {
+                return false;
+            };
+            let set = &rest[..close];
+            let (negated, set) = match set.first() {
+                Some('!' | '^') => (true, &set[1..]),
+                _ => (false, set),
+            };
+            let mut hit = false;
+            let mut k = 0;
+            while k < set.len() {
+                if k + 2 < set.len() && set[k + 1] == '-' {
+                    hit |= set[k] <= ch && ch <= set[k + 2];
+                    k += 3;
+                } else {
+                    hit |= set[k] == ch;
+                    k += 1;
+                }
+            }
+            hit != negated && glob_at(&rest[close + 1..], &t[1..])
+        }
+        '\\' => match rest.split_first() {
+            Some((&e, after)) => t.first() == Some(&e) && glob_at(after, &t[1..]),
+            None => t == ['\\'],
+        },
+        _ => t.first() == Some(&c) && glob_at(rest, &t[1..]),
+    }
+}
+
+/// `fd [options] [pattern] [path…]`, with its `-x` or `-X` commands.
+fn fd(args: &[String], r: &mut Reader) -> Option<Found> {
+    const VALUED: [&str; 26] = [
+        "-e",
+        "--extension",
+        "-t",
+        "--type",
+        "-d",
+        "--max-depth",
+        "--min-depth",
+        "--exact-depth",
+        "-E",
+        "--exclude",
+        "-j",
+        "--threads",
+        "-S",
+        "--size",
+        "--changed-within",
+        "--changed-before",
+        "-o",
+        "--owner",
+        "--base-directory",
+        "--search-path",
+        "-c",
+        "--color",
+        "--max-results",
+        "--batch-size",
+        "--path-separator",
+        "--ignore-file",
+    ];
+    let mut hidden = false;
+    let mut globbing = false;
+    let mut fixed = false;
+    let mut full_path = false;
+    let mut fold: Option<bool> = None;
+    let mut extensions: Vec<String> = Vec::new();
+    let mut types: Vec<String> = Vec::new();
+    let mut max_depth: Option<usize> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut searches: Vec<String> = Vec::new();
+    let mut execs: Vec<(Vec<String>, bool)> = Vec::new();
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        let (name, attached) = match a.split_once('=') {
+            Some((n, v)) if n.starts_with("--") => (n, Some(v.to_string())),
+            _ => (a.as_str(), None),
+        };
+        match name {
+            "-x" | "--exec" | "-X" | "--exec-batch" => {
+                let start = i + 1;
+                let mut end = start;
+                while end < args.len() && args[end] != ";" && args[end] != "\\;" {
+                    end += 1;
+                }
+                execs.push((
+                    args[start..end].to_vec(),
+                    name == "-X" || name == "--exec-batch",
+                ));
+                i = end + 1;
+                continue;
+            }
+            "-H" | "--hidden" | "-u" | "--unrestricted" => hidden = true,
+            "-g" | "--glob" => globbing = true,
+            "-F" | "--fixed-strings" => fixed = true,
+            "-p" | "--full-path" => full_path = true,
+            "-i" | "--ignore-case" => fold = Some(true),
+            "-s" | "--case-sensitive" => fold = Some(false),
+            "--" => {
+                positional.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            v if VALUED.contains(&v) => {
+                let value = match attached {
+                    Some(x) => x,
+                    None => {
+                        i += 1;
+                        args.get(i)?.clone()
+                    }
+                };
+                match v {
+                    "-e" | "--extension" => {
+                        extensions.push(value.trim_start_matches('.').to_lowercase())
+                    }
+                    "-t" | "--type" => types.push(value),
+                    "-d" | "--max-depth" | "--exact-depth" => max_depth = value.parse().ok(),
+                    "--search-path" | "--base-directory" => searches.push(value),
+                    _ => {}
+                }
+            }
+            v if v.starts_with("--") => {}
+            v if v.starts_with('-') && v.len() > 1 => {
+                let letters = &v[1..];
+                hidden |= letters.contains(['H', 'u']);
+                globbing |= letters.contains('g');
+                fixed |= letters.contains('F');
+                full_path |= letters.contains('p');
+                if letters.contains('i') {
+                    fold = Some(true);
+                }
+            }
+            _ => positional.push(a.clone()),
+        }
+        i += 1;
+    }
+    let (pattern, paths) = match positional.split_first() {
+        Some((p, rest)) => (Some(p.clone()), rest.to_vec()),
+        None => (None, Vec::new()),
+    };
+    let mut starts: Vec<String> = Vec::new();
+    for p in paths.iter().chain(searches.iter()) {
+        starts.extend(crate::words::opened_names(p, r.cwd)?);
+    }
+    if starts.is_empty() {
+        starts.push(".".to_string());
+    }
+    // Smart case: a pattern with an upper-case letter is matched as written.
+    let fold = fold.unwrap_or_else(|| {
+        pattern
+            .as_ref()
+            .is_none_or(|p| !p.chars().any(char::is_uppercase))
+    });
+    let test = |e: &Entry| -> Tri {
+        if e.depth == 0 {
+            // fd prints what is below its search paths, not them.
+            return Tri::No;
+        }
+        if !hidden && is_hidden_below(e) {
+            return Tri::No;
+        }
+        if !types.is_empty()
+            && !types.iter().any(|t| match t.as_str() {
+                "f" | "file" => !e.dir && !e.link,
+                "d" | "dir" | "directory" => e.dir,
+                "l" | "symlink" => e.link,
+                _ => true,
+            })
+        {
+            return Tri::No;
+        }
+        if !extensions.is_empty()
+            && !extensions
+                .iter()
+                .any(|x| e.name.to_lowercase().ends_with(&format!(".{x}")))
+        {
+            return Tri::No;
+        }
+        let Some(p) = &pattern else {
+            return Tri::Yes;
+        };
+        let subject = if full_path {
+            e.shown.as_str()
+        } else {
+            e.name.as_str()
+        };
+        let (p, subject) = if fold {
+            (p.to_lowercase(), subject.to_lowercase())
+        } else {
+            (p.clone(), subject.to_string())
+        };
+        if globbing {
+            yes_no(glob(&p, &subject, false))
+        } else if fixed {
+            yes_no(subject.contains(p.as_str()))
+        } else {
+            simple_regex(&p, &subject)
+        }
+    };
+    let names = walk_names(&starts, r, max_depth, &test)
+        .into_iter()
+        .map(|n| n.strip_prefix("./").map(str::to_string).unwrap_or(n))
+        .collect();
+    Some(Found {
+        names,
+        execs,
+        deletes: false,
+    })
+}
+
+/// A regular expression made only of letters, digits, `_`, `-`, `/`, ` `,
+/// `.` (any one character), a backslash before a character that is not a
+/// letter or a digit, and the anchors `^` and `$`, searched for in `text`;
+/// anything else is not evaluated here.
+fn simple_regex(pattern: &str, text: &str) -> Tri {
+    let mut atoms: Vec<Option<char>> = Vec::new();
+    let mut chars = pattern.chars().peekable();
+    let start = chars.peek() == Some(&'^');
+    if start {
+        chars.next();
+    }
+    let mut end = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(e) if !e.is_alphanumeric() => atoms.push(Some(e)),
+                _ => return Tri::Maybe,
+            },
+            '.' => atoms.push(None),
+            '$' if chars.peek().is_none() => end = true,
+            c if c.is_alphanumeric()
+                || matches!(c, '_' | '-' | '/' | ' ' | '=' | ':' | ',' | '@' | '%' | '#') =>
+            {
+                atoms.push(Some(c))
+            }
+            _ => return Tri::Maybe,
+        }
+    }
+    let t: Vec<char> = text.chars().collect();
+    let fits = |at: usize| {
+        at + atoms.len() <= t.len()
+            && atoms
+                .iter()
+                .enumerate()
+                .all(|(k, a)| a.is_none_or(|c| t[at + k] == c))
+    };
+    let found = if start {
+        fits(0) && (!end || atoms.len() == t.len())
+    } else if end {
+        t.len() >= atoms.len() && fits(t.len() - atoms.len())
+    } else {
+        (0..=t.len()).any(fits)
+    };
+    yes_no(found)
+}
+
+/// `ls [options] [path…]`: a directory's entries by their own names (with
+/// `-a` or `-A` the dot-named ones too), a file by the name it was given. A
+/// long listing, `-R` and the like print more than names: not read.
+fn ls(args: &[String], cwd: &Path) -> Option<Vec<String>> {
+    let mut all = false;
+    let mut itself = false;
+    let mut paths: Vec<String> = Vec::new();
+    for a in args {
+        if let Some(flags) = a
+            .strip_prefix('-')
+            .filter(|f| !f.starts_with('-') && !f.is_empty())
+        {
+            for c in flags.chars() {
+                match c {
+                    'a' | 'A' => all = true,
+                    'd' => itself = true,
+                    '1' | 'F' | 'p' | 'h' | 'N' | 'Q' | 'U' | 'S' | 't' | 'r' | 'v' | 'X' | 'c'
+                    | 'u' | 'f' => {}
+                    _ => return None,
+                }
+            }
+        } else if let Some(long) = a.strip_prefix("--") {
+            match long {
+                "all" | "almost-all" => all = true,
+                "directory" => itself = true,
+                l if l.starts_with("color") || l.starts_with("sort") => {}
+                _ => return None,
+            }
+        } else {
+            paths.extend(crate::words::opened_names(a, cwd)?);
+        }
+    }
+    if paths.is_empty() {
+        paths.push(".".to_string());
+    }
+    let mut out: Vec<String> = Vec::new();
+    for p in &paths {
+        let path = delete::resolve_path_in(p, cwd);
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if itself || !meta.is_dir() {
+            out.push(p.clone());
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| all || !n.starts_with('.'))
+            .collect();
+        names.sort();
+        out.extend(names);
+        if out.len() >= MAX_NAMES {
+            break;
+        }
+    }
+    Some(out)
+}
+
+/// `git ls-files [options] [--] [path…]`, read as every file below the
+/// paths: what git lists is among them.
+fn git_ls_files(words: &[String], r: &mut Reader) -> Option<Vec<String>> {
+    let g = delete::git_without_global_options(words).unwrap_or_else(|| words.to_vec());
+    if g.get(1).map(String::as_str) != Some("ls-files") {
+        return None;
+    }
+    // What is not on the disk (`--deleted`), and what is more than a name
+    // to a line (`--stage`, `--format`, a tag in front): not read here.
+    if g[2..].iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "-d" | "--deleted"
+                | "-s"
+                | "--stage"
+                | "-u"
+                | "--unmerged"
+                | "-t"
+                | "-v"
+                | "-f"
+                | "-k"
+                | "--killed"
+                | "--debug"
+                | "--eol"
+                | "--resolve-undo"
+        ) || a.starts_with("--format")
+            || (a.len() > 2
+                && a.starts_with('-')
+                && !a.starts_with("--")
+                && a[1..].contains(['d', 's', 'u', 't', 'v', 'f', 'k']))
+    }) {
+        return None;
+    }
+    let mut starts: Vec<String> = Vec::new();
+    for a in g[2..].iter().filter(|a| !a.starts_with('-')) {
+        starts.extend(crate::words::opened_names(a, r.cwd)?);
+    }
+    if starts.is_empty() {
+        starts.push(".".to_string());
+    }
+    Some(
+        walk_names(&starts, r, None, &|e: &Entry| {
+            yes_no(!e.dir && !e.shown.split('/').any(|c| c.eq_ignore_ascii_case(".git")))
+        })
+        .into_iter()
+        .map(|n| n.strip_prefix("./").map(str::to_string).unwrap_or(n))
+        .collect(),
+    )
+}
+
+/// A pattern a search is given, read as far as it is read here.
+struct Search {
+    patterns: Vec<String>,
+    /// Unreadable: patterns from a file, or matching lines that do not match.
+    unread: bool,
+    fixed: bool,
+    fold: bool,
+    /// `-L`: the files that do not match.
+    without: bool,
+}
+
+impl Search {
+    /// Does the file at `path` hold a match: read when it can be.
+    fn in_file(&self, path: &Path, r: &mut Reader) -> Tri {
+        if self.unread {
+            return Tri::Maybe;
+        }
+        let regex = !self.fixed;
+        if regex
+            && self
+                .patterns
+                .iter()
+                .any(|p| simple_regex(p, "") == Tri::Maybe)
+        {
+            return Tri::Maybe;
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            return Tri::No;
+        };
+        if !meta.is_file() {
+            return Tri::No;
+        }
+        if meta.len() > MAX_SEARCHED || r.searched + meta.len() > MAX_SEARCH_TOTAL {
+            return Tri::Maybe;
+        }
+        r.searched += meta.len();
+        let Ok(bytes) = std::fs::read(path) else {
+            return Tri::Maybe;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let text = if self.fold {
+            text.to_lowercase()
+        } else {
+            text.to_string()
+        };
+        let pats: Vec<String> = self
+            .patterns
+            .iter()
+            .map(|p| {
+                if self.fold {
+                    p.to_lowercase()
+                } else {
+                    p.clone()
+                }
+            })
+            .collect();
+        let hit = pats.iter().any(|p| {
+            if self.fixed {
+                p.is_empty() || text.contains(p.as_str())
+            } else {
+                text.lines().any(|l| simple_regex(p, l) == Tri::Yes)
+            }
+        });
+        yes_no(hit != self.without)
+    }
+}
+
+/// `rg -l`, `rg --files` and their kin: the files below the paths, without
+/// the dot-named ones unless `--hidden`, that hold a match.
+fn rg(args: &[String], r: &mut Reader) -> Option<Vec<String>> {
+    const VALUED_SHORT: &str = "efgtTmABCjMdErE";
+    const VALUED_LONG: [&str; 26] = [
+        "regexp",
+        "file",
+        "glob",
+        "iglob",
+        "type",
+        "type-not",
+        "max-count",
+        "after-context",
+        "before-context",
+        "context",
+        "threads",
+        "max-columns",
+        "max-depth",
+        "encoding",
+        "replace",
+        "sort",
+        "sortr",
+        "color",
+        "colors",
+        "pre",
+        "pre-glob",
+        "type-add",
+        "type-clear",
+        "max-filesize",
+        "path-separator",
+        "engine",
+    ];
+    let mut lists = false;
+    let mut files_only = false;
+    let mut hidden = false;
+    let mut search = Search {
+        patterns: Vec::new(),
+        unread: false,
+        fixed: false,
+        fold: false,
+        without: false,
+    };
+    let mut smart = false;
+    let mut globs: Vec<String> = Vec::new();
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        if a == "--" {
+            positional.extend(args[i + 1..].iter().cloned());
+            break;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            let (name, v) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (long, None),
+            };
+            let v = if v.is_none() && VALUED_LONG.contains(&name) {
+                i += 1;
+                args.get(i).cloned()
+            } else {
+                v
+            };
+            match name {
+                "files-with-matches" => lists = true,
+                "files-without-match" => {
+                    lists = true;
+                    search.without = true;
+                }
+                "files" => {
+                    lists = true;
+                    files_only = true;
+                }
+                "hidden" | "unrestricted" => hidden = true,
+                "ignore-case" => search.fold = true,
+                "smart-case" => smart = true,
+                "fixed-strings" => search.fixed = true,
+                "invert-match" | "file" => search.unread = true,
+                "regexp" => search.patterns.extend(v),
+                "glob" | "iglob" => globs.extend(v),
+                _ => {}
+            }
+        } else if a.len() > 1 && a.starts_with('-') {
+            let letters: Vec<char> = a.chars().skip(1).collect();
+            for (k, c) in letters.iter().enumerate() {
+                match c {
+                    'l' => lists = true,
+                    '.' | 'u' => hidden = true,
+                    'i' => search.fold = true,
+                    'S' => smart = true,
+                    'F' => search.fixed = true,
+                    'v' => search.unread = true,
+                    _ => {}
+                }
+                if VALUED_SHORT.contains(*c) {
+                    let rest: String = letters[k + 1..].iter().collect();
+                    let v = if rest.is_empty() {
+                        i += 1;
+                        args.get(i).cloned()
+                    } else {
+                        Some(rest)
+                    };
+                    match c {
+                        'e' => search.patterns.extend(v),
+                        'f' => search.unread = true,
+                        'g' => globs.extend(v),
+                        _ => {}
+                    }
+                    break;
+                }
+            }
+        } else {
+            positional.push(a.clone());
+        }
+        i += 1;
+    }
+    if !lists {
+        return None;
+    }
+    let paths: Vec<String> = if files_only || !search.patterns.is_empty() {
+        positional
+    } else {
+        let mut p = positional.into_iter();
+        search.patterns.extend(p.next());
+        p.collect()
+    };
+    if smart
+        && search
+            .patterns
+            .iter()
+            .all(|p| !p.chars().any(char::is_uppercase))
+    {
+        search.fold = true;
+    }
+    let mut starts: Vec<String> = Vec::new();
+    for p in &paths {
+        starts.extend(crate::words::opened_names(p, r.cwd)?);
+    }
+    if starts.is_empty() {
+        starts.push(".".to_string());
+    }
+    let candidates = walk_names(&starts, r, None, &|e: &Entry| {
+        if e.dir || e.link {
+            return Tri::No;
+        }
+        if !hidden && is_hidden_below(e) {
+            return Tri::No;
+        }
+        if e.shown.split('/').any(|c| c == ".git") {
+            return Tri::No;
+        }
+        let (keep, drop): (Vec<&String>, Vec<&String>) =
+            globs.iter().partition(|g| !g.starts_with('!'));
+        if drop
+            .iter()
+            .any(|g| glob(&g[1..], &e.name, false) || glob(&g[1..], &e.shown, false))
+        {
+            return Tri::No;
+        }
+        if !keep.is_empty()
+            && !keep
+                .iter()
+                .any(|g| glob(g, &e.name, false) || glob(g, &e.shown, false))
+        {
+            return Tri::No;
+        }
+        Tri::Maybe
+    });
+    let mut out = Vec::new();
+    for n in candidates {
+        let keep = files_only || search.in_file(&delete::resolve_path_in(&n, r.cwd), r) != Tri::No;
+        if keep {
+            out.push(n.strip_prefix("./").map(str::to_string).unwrap_or(n));
+        }
+    }
+    Some(out)
+}
+
+/// `grep -l` and `grep -L` over the files named, or with `-r` the files
+/// below the paths, that hold a match.
+fn grep(head: &str, args: &[String], r: &mut Reader) -> Option<Vec<String>> {
+    const VALUED_SHORT: &str = "efmABCdD";
+    const VALUED_LONG: [&str; 14] = [
+        "regexp",
+        "file",
+        "max-count",
+        "after-context",
+        "before-context",
+        "context",
+        "include",
+        "exclude",
+        "exclude-dir",
+        "exclude-from",
+        "label",
+        "devices",
+        "directories",
+        "binary-files",
+    ];
+    let mut lists = false;
+    let mut recursive = false;
+    let mut follows = false;
+    let mut search = Search {
+        patterns: Vec::new(),
+        unread: false,
+        fixed: head == "fgrep",
+        fold: false,
+        without: false,
+    };
+    let mut include: Vec<String> = Vec::new();
+    let mut exclude: Vec<String> = Vec::new();
+    let mut exclude_dir: Vec<String> = Vec::new();
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        if a == "--" {
+            positional.extend(args[i + 1..].iter().cloned());
+            break;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            let (name, v) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (long, None),
+            };
+            let v = if v.is_none() && VALUED_LONG.contains(&name) {
+                i += 1;
+                args.get(i).cloned()
+            } else {
+                v
+            };
+            match name {
+                "files-with-matches" => lists = true,
+                "files-without-match" => {
+                    lists = true;
+                    search.without = true;
+                }
+                "recursive" => recursive = true,
+                "dereference-recursive" => {
+                    recursive = true;
+                    follows = true;
+                }
+                "ignore-case" => search.fold = true,
+                "fixed-strings" => search.fixed = true,
+                "invert-match" | "file" => search.unread = true,
+                "regexp" => search.patterns.extend(v),
+                "include" => include.extend(v),
+                "exclude" => exclude.extend(v),
+                "exclude-dir" => exclude_dir.extend(v),
+                "quiet" | "silent" => return Some(Vec::new()),
+                _ => {}
+            }
+        } else if a.len() > 1 && a.starts_with('-') {
+            let letters: Vec<char> = a.chars().skip(1).collect();
+            for (k, c) in letters.iter().enumerate() {
+                match c {
+                    'l' => lists = true,
+                    'L' => {
+                        lists = true;
+                        search.without = true;
+                    }
+                    'r' => recursive = true,
+                    'R' => {
+                        recursive = true;
+                        follows = true;
+                    }
+                    'i' | 'y' => search.fold = true,
+                    'F' => search.fixed = true,
+                    'v' => search.unread = true,
+                    'q' => return Some(Vec::new()),
+                    _ => {}
+                }
+                if VALUED_SHORT.contains(*c) {
+                    let rest: String = letters[k + 1..].iter().collect();
+                    let v = if rest.is_empty() {
+                        i += 1;
+                        args.get(i).cloned()
+                    } else {
+                        Some(rest)
+                    };
+                    match c {
+                        'e' => search.patterns.extend(v),
+                        'f' => search.unread = true,
+                        _ => {}
+                    }
+                    break;
+                }
+            }
+        } else {
+            positional.push(a.clone());
+        }
+        i += 1;
+    }
+    if !lists {
+        return None;
+    }
+    let paths: Vec<String> = if search.patterns.is_empty() {
+        let mut p = positional.into_iter();
+        search.patterns.extend(p.next());
+        p.collect()
+    } else {
+        positional
+    };
+    if search.patterns.is_empty() {
+        return None;
+    }
+    let mut starts: Vec<String> = Vec::new();
+    for p in &paths {
+        starts.extend(crate::words::opened_names(p, r.cwd)?);
+    }
+    if starts.is_empty() {
+        if !recursive {
+            // Standard input, which prints `(standard input)`.
+            return None;
+        }
+        starts.push(".".to_string());
+    }
+    let candidates: Vec<String> = if recursive {
+        walk_names(&starts, r, None, &|e: &Entry| {
+            if e.dir || (e.link && !follows && e.depth > 0) {
+                return Tri::No;
+            }
+            let dirs: Vec<&str> = e.shown.split('/').collect();
+            let dirs = &dirs[..dirs.len().saturating_sub(1)];
+            if dirs
+                .iter()
+                .any(|d| exclude_dir.iter().any(|g| glob(g, d, false)))
+            {
+                return Tri::No;
+            }
+            if exclude.iter().any(|g| glob(g, &e.name, false)) {
+                return Tri::No;
+            }
+            if !include.is_empty() && !include.iter().any(|g| glob(g, &e.name, false)) {
+                return Tri::No;
+            }
+            Tri::Maybe
+        })
+    } else {
+        starts
+    };
+    let mut out = Vec::new();
+    for n in candidates {
+        if search.in_file(&delete::resolve_path_in(&n, r.cwd), r) != Tri::No {
+            out.push(n);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(s: &str) -> Vec<String> {
+        delete::tokenize_words(s)
+    }
+
+    #[test]
+    fn glob_reads_as_fnmatch_does() {
+        assert!(glob("*.json", "settings.json", false));
+        assert!(glob("settings*.json", "settings.local.json", false));
+        assert!(!glob("*.pyc", "settings.json", false));
+        assert!(glob("*/.claude/*", "./.claude/settings.json", false));
+        assert!(glob("[sx]ettings.json", "settings.json", false));
+        assert!(!glob("[!s]ettings.json", "settings.json", false));
+        assert!(glob("SETTINGS.JSON", "settings.json", true));
+        assert!(glob("a\\*b", "a*b", false));
+        assert!(!glob("a\\*b", "axb", false));
+    }
+
+    #[test]
+    fn a_simple_regular_expression_is_read_and_the_rest_is_not() {
+        assert_eq!(simple_regex("settings.json", "settings.json"), Tri::Yes);
+        assert_eq!(simple_regex("\\.pyc$", "settings.json"), Tri::No);
+        assert_eq!(simple_regex("\\.pyc$", "x.pyc"), Tri::Yes);
+        assert_eq!(simple_regex("^set", "settings.json"), Tri::Yes);
+        assert_eq!(simple_regex("(a|b)", "a"), Tri::Maybe);
+    }
+
+    #[test]
+    fn xargs_reads_its_own_options_and_the_input_as_it_splits_it() {
+        let w = words("-0 -n1 -P4 rm -f");
+        let x = xargs(&w, Some(3)).unwrap();
+        assert_eq!(x.command, vec!["rm", "-f"]);
+        assert!(x.items);
+        let w = words("-I{} cp {} /tmp/");
+        let x = xargs(&w, Some(1)).unwrap();
+        assert_eq!(x.replace.as_deref(), Some("{}"));
+        assert_eq!(x.command, vec!["cp", "{}", "/tmp/"]);
+        let w = words("-I % mv % %.bak");
+        let x = xargs(&w, Some(2)).unwrap();
+        assert_eq!(x.replace.as_deref(), Some("%"));
+        let w = words("-a list.txt rm");
+        let x = xargs(&w, Some(2)).unwrap();
+        assert_eq!(x.arg_file.as_deref(), Some("list.txt"));
+        let x = xargs(&words("rm"), Some(0)).unwrap();
+        assert_eq!(
+            x.split(&["a b".to_string(), "'c d'".to_string()]),
+            vec!["a", "b", "c d"]
+        );
+        assert_eq!(
+            xargs_words("one \"two three\" fo\\ ur"),
+            vec!["one", "two three", "fo ur"]
+        );
+    }
+
+    #[test]
+    fn the_commands_names_are_put_where_the_placeholder_is() {
+        let n = vec!["a b".to_string(), ".claude/settings.json".to_string()];
+        assert_eq!(
+            run_with(&words("rm -f"), &n, None, true),
+            vec!["rm -f 'a b' .claude/settings.json"]
+        );
+        // A placeholder that is a word of its own: one line names them all.
+        assert_eq!(
+            run_with(&words("cp {} /tmp/"), &n, Some("{}"), false),
+            vec!["cp 'a b' .claude/settings.json /tmp/"]
+        );
+        // One inside a word: a line for each name.
+        assert_eq!(
+            run_with(&words("cp {} {}.bak"), &n, Some("{}"), false),
+            vec![
+                "cp 'a b' 'a b.bak'",
+                "cp .claude/settings.json .claude/settings.json.bak"
+            ]
+        );
+        assert_eq!(
+            run_with(&words("rm {} +"), &n[1..], Some("{}"), true),
+            vec!["rm .claude/settings.json +"]
+        );
+        assert_eq!(
+            run_with_braces(&words("mv {} {.}.bak"), &n[1..], None),
+            vec!["mv .claude/settings.json .claude/settings.bak"]
+        );
+        assert_eq!(
+            run_with_braces(&words("rm {//}/{/}"), &n[1..], None),
+            vec!["rm .claude/settings.json"]
+        );
+        assert_eq!(spliced(&n, false), "'a b' .claude/settings.json");
+        assert_eq!(spliced(&n, true), "a b\" \".claude/settings.json");
+    }
+
+    fn names(line: &str, dir: &Path, budget: &mut WalkBudget) -> Vec<String> {
+        let segs = crate::shell::split_segments(line);
+        let mut r = Reader::new(dir, dir, budget);
+        printed(&segs[0], &mut r).unwrap_or_else(|| panic!("{line}: not read"))
+    }
+
+    #[test]
+    fn what_a_lister_prints_is_read_off_the_disk() {
+        let tmp = crate::testutil::TempTree::new("names-list");
+        tmp.file(".claude/settings.json", "{\"hooks\": {}}\n");
+        tmp.file(".git/hooks/pre-commit", "#!/bin/sh\n");
+        tmp.file(".git/objects/ab/cdef", "x");
+        tmp.file(".git/config", "[core]\n");
+        tmp.file("src/a.py", "print(1)\n");
+        tmp.file("src/b.pyc", "x\n");
+        tmp.file("node_modules/x/settings.json", "{}\n");
+        let d = tmp.path();
+        let mut b = WalkBudget::new();
+        let mut sorted = |line: &str| {
+            let mut n = names(line, d, &mut b);
+            n.sort();
+            n
+        };
+        assert_eq!(
+            sorted("find . -name settings.json"),
+            vec!["./.claude/settings.json", "./node_modules/x/settings.json"]
+        );
+        assert_eq!(
+            sorted("find . -name '*.py' -o -name '*.pyc'"),
+            vec!["./src/a.py", "./src/b.pyc"]
+        );
+        assert_eq!(sorted("find src -type f ! -name '*.pyc'"), vec!["src/a.py"]);
+        assert_eq!(
+            sorted("find . -maxdepth 1 -type d -name '.*'"),
+            vec![".", "./.claude", "./.git"]
+        );
+        // Of a `.git` a walk comes upon, the hooks and the config, not the
+        // objects; a walk that starts in one reads it all.
+        assert_eq!(
+            sorted("find . -path './.git/*' -type f"),
+            vec!["./.git/config", "./.git/hooks/pre-commit"]
+        );
+        assert_eq!(
+            sorted("find .git -type f"),
+            vec![
+                ".git/config",
+                ".git/hooks/pre-commit",
+                ".git/objects/ab/cdef"
+            ]
+        );
+        // A test that is not evaluated here passes.
+        assert_eq!(
+            sorted("find src -newer x -type f"),
+            vec!["src/a.py", "src/b.pyc"]
+        );
+        assert_eq!(
+            sorted("fd settings.json"),
+            vec!["node_modules/x/settings.json"]
+        );
+        // A dot-named path named to search is searched.
+        assert_eq!(sorted("fd -t f . .claude"), vec![".claude/settings.json"]);
+        assert_eq!(sorted("rg -l hooks .claude"), vec![".claude/settings.json"]);
+        assert_eq!(
+            sorted("fd -H settings.json"),
+            vec![".claude/settings.json", "node_modules/x/settings.json"]
+        );
+        assert_eq!(sorted("ls -A .claude"), vec!["settings.json"]);
+        assert_eq!(sorted("git ls-files src"), vec!["src/a.py", "src/b.pyc"]);
+        // What git lists that is not on the disk is not read off it.
+        let segs = crate::shell::split_segments("git ls-files -d");
+        assert_eq!(
+            printed(&segs[0], &mut Reader::new(d, d, &mut WalkBudget::new())),
+            None
+        );
+        // A search lists the files that hold what it searches for.
+        assert_eq!(sorted("grep -rl hooks ."), vec!["./.claude/settings.json"]);
+        assert_eq!(
+            sorted("grep -rl --include=*.py print ."),
+            vec!["./src/a.py"]
+        );
+        assert_eq!(sorted("rg -l hooks"), Vec::<String>::new());
+        assert_eq!(
+            sorted("rg -l --hidden hooks"),
+            vec![".claude/settings.json"]
+        );
+        assert_eq!(sorted("echo a b"), vec!["a b"]);
+        // A walk its budget stopped: what the floor names below the start,
+        // as far as the tests let it through.
+        let mut spent = WalkBudget::spent_for_tests();
+        let n = names("find . -name 'settings*.json'", d, &mut spent);
+        assert!(n.contains(&"./.claude/settings.json".to_string()), "{n:?}");
+        assert!(!n.iter().any(|x| x.ends_with(".bashrc")), "{n:?}");
+    }
+
+    #[test]
+    fn a_filter_passes_its_input_on_and_anything_else_does_not() {
+        for line in [
+            "head -n 5",
+            "head -5",
+            "sort -u",
+            "uniq",
+            "grep -v test",
+            "grep -e x -e y",
+            "rg settings",
+            "tee out.txt",
+            "cat",
+            "sort -k 2 -t :",
+        ] {
+            assert!(passes_through(&words(line)), "{line}");
+        }
+        for line in [
+            "head -n 5 f",
+            "grep -o x",
+            "grep -l x",
+            "sort -o f",
+            "cat f",
+            "sed s/a/b/",
+            "awk '{print $2}'",
+            "grep x f",
+        ] {
+            assert!(!passes_through(&words(line)), "{line}");
+        }
+    }
+}

@@ -13,6 +13,7 @@ mod hermes;
 mod hook;
 mod init;
 mod intent;
+mod names;
 mod notify;
 mod paths;
 mod pg;

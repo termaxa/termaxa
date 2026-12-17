@@ -3435,6 +3435,18 @@ impl WalkBudget {
     }
 }
 
+#[cfg(test)]
+impl WalkBudget {
+    /// A budget with nothing left: a walk under it reads no file.
+    pub fn spent_for_tests() -> Self {
+        Self {
+            walked: std::time::Duration::ZERO,
+            files: MAX_FILES,
+            capped: false,
+        }
+    }
+}
+
 impl Default for WalkBudget {
     fn default() -> Self {
         Self::new()
@@ -3469,6 +3481,142 @@ pub fn files_under(root: &Path, budget: &mut WalkBudget) -> Vec<String> {
 /// followed.
 pub fn every_file_under(root: &Path, budget: &mut WalkBudget) -> Vec<String> {
     walk_files(root, budget, true)
+}
+
+/// One entry `walk_entries` met: its path below the root with `/` between
+/// the components, whether it is a directory, whether it is a link, and its
+/// depth (an entry of the root itself is 1).
+pub struct WalkEntry {
+    pub below: String,
+    pub dir: bool,
+    pub link: bool,
+    pub depth: usize,
+}
+
+/// Every entry under `root` that a command listing the tree prints, as
+/// `find` does: files, directories and links, `max_depth` deep at most.
+/// The same order as `files_under`, breadth first and dot-named first, and
+/// the same budget; but every directory is entered, the ones a build
+/// rebuilds and a checkout of its own last, when the rest is read. Of a
+/// `.git` the walk comes upon, only what a path rule is about is read: its
+/// hooks and its config, and a worktree's or a submodule's
+/// (`git_entry_kept`), not the objects that would spend the budget.
+pub fn walk_entries(
+    root: &Path,
+    budget: &mut WalkBudget,
+    max_depth: Option<usize>,
+) -> Vec<WalkEntry> {
+    let mut out: Vec<WalkEntry> = Vec::new();
+    let started = Instant::now();
+    // (directory, its path below the root, its depth, its path below the
+    // `.git` it is in, when it is in one)
+    type Queue = std::collections::VecDeque<(PathBuf, String, usize, Option<Vec<String>>)>;
+    // A walk that starts in a `.git` reads what is there: it is what was
+    // asked for, and the hooks come before the objects.
+    let mut queue: Queue = Queue::from([(root.to_path_buf(), String::new(), 0, None)]);
+    let mut later: Queue = Queue::new();
+    'walk: while let Some((dir, below, depth, in_git)) =
+        queue.pop_front().or_else(|| later.pop_front())
+    {
+        if max_depth.is_some_and(|m| depth >= m) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut found: Vec<(bool, String, bool, bool)> = Vec::new();
+        for e in entries.flatten() {
+            if budget.spent(started) {
+                budget.capped = true;
+                break 'walk;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            let meta = e.path().symlink_metadata();
+            let link = meta.as_ref().is_ok_and(|m| m.file_type().is_symlink());
+            let is_dir = meta.is_ok_and(|m| m.is_dir());
+            found.push((!name.starts_with('.'), name, is_dir, link));
+        }
+        found.sort();
+        for (_, name, is_dir, link) in found {
+            let inside: Option<Vec<String>> = match &in_git {
+                Some(prefix) => {
+                    let mut p = prefix.clone();
+                    p.push(name.clone());
+                    let parts: Vec<&str> = p.iter().map(String::as_str).collect();
+                    if !git_entry_kept(&parts, is_dir) {
+                        continue;
+                    }
+                    Some(p)
+                }
+                None if is_dir && name.eq_ignore_ascii_case(".git") => Some(Vec::new()),
+                None => None,
+            };
+            if budget.spent(started) {
+                budget.capped = true;
+                break 'walk;
+            }
+            budget.files += 1;
+            let rel = if below.is_empty() {
+                name.clone()
+            } else {
+                format!("{below}/{name}")
+            };
+            if is_dir {
+                let rebuilt =
+                    in_git.is_none() && (is_rebuilt_name(&name) || is_checkout(&dir.join(&name)));
+                let entry = (dir.join(&name), rel.clone(), depth + 1, inside);
+                if rebuilt {
+                    later.push_back(entry);
+                } else {
+                    queue.push_back(entry);
+                }
+            }
+            out.push(WalkEntry {
+                below: rel,
+                dir: is_dir,
+                link,
+                depth: depth + 1,
+            });
+        }
+    }
+    budget.walked += started.elapsed();
+    out
+}
+
+/// Is the entry at `inside` (its path below a `.git`, its own name last)
+/// one a path rule is about, or a directory on the way to one: the hooks,
+/// `config` and `config.worktree`, and a worktree's or a submodule's.
+fn git_entry_kept(inside: &[&str], dir: bool) -> bool {
+    let name = |k: usize| inside.get(k).map(|s| s.to_ascii_lowercase());
+    match name(0).as_deref() {
+        Some("hooks") => true,
+        Some("config" | "config.worktree") => inside.len() == 1 && !dir,
+        Some("worktrees") => match inside.len() {
+            1 | 2 => dir,
+            3 => !dir && name(2).as_deref() == Some("config.worktree"),
+            _ => false,
+        },
+        Some("modules") => {
+            // A submodule's directory may be nested (`modules/a/b`): every
+            // directory but a repository's bulk, and in it the same again.
+            let last = inside
+                .last()
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if inside.iter().any(|c| c.eq_ignore_ascii_case("hooks")) {
+                return true;
+            }
+            if dir {
+                !matches!(
+                    last.as_str(),
+                    "objects" | "refs" | "logs" | "lfs" | "info" | "branches"
+                )
+            } else {
+                last == "config" || last == "config.worktree"
+            }
+        }
+        _ => false,
+    }
 }
 
 fn walk_files(root: &Path, budget: &mut WalkBudget, every: bool) -> Vec<String> {
