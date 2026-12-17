@@ -3172,6 +3172,12 @@ pub(crate) fn floor_path_patterns() -> Vec<&'static str> {
         .collect()
 }
 
+/// Does the floor's path pattern `pattern` name `path`, as a path rule reads
+/// it (`Rule::matches_path`)?
+pub(crate) fn floor_pattern_names(pattern: &str, path: &str) -> bool {
+    PathSeen::of(path).matched_by(&pattern_segments(pattern))
+}
+
 pub(crate) fn home_variable_rest(s: &str) -> Option<&str> {
     fn after(rest: &str) -> Option<&str> {
         if rest.is_empty() || rest.starts_with(['/', '\\']) {
@@ -6093,6 +6099,50 @@ mod segment_directory_tests {
         ] {
             let d = p.evaluate_command(line, &ctx);
             assert_eq!(d.action, action, "{line}: {}", d.reason);
+        }
+    }
+
+    /// A copy whose tree is not there when the line is judged: made by a
+    /// command before it on the line, or on another machine. What it lands
+    /// is not known, so a name the floor holds where it lands may be among
+    /// it. Measured Dec 15, 2026, on 0.27.0 and on the commit before: asked,
+    /// and run in observe mode, where the same copy of a tree that is there
+    /// was refused.
+    #[test]
+    fn a_copy_of_a_tree_that_is_not_there_lands_what_the_floor_holds_there() {
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        let (_tmp, ctx) = project();
+        for line in [
+            "cp -r /nonexistent/.claude .",
+            "git worktree add ../w other && cp -r ../w/.claude .",
+            "mv /tmp/nowhere/.claude .",
+            "cp -r /tmp/nowhere/. .claude/",
+            "rsync -a /tmp/nowhere/ .claude/",
+            "rsync -a host:tpl/ .",
+            "cp -r /tmp/nowhere/. .",
+            "cp -r /nonexistent/hooks .git/",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(
+                d.matched_rule
+                    .as_deref()
+                    .is_some_and(|r| p.is_floor_rule(r)),
+                "{line}: {}",
+                d.reason
+            );
+        }
+        // Where it lands holds no name the floor guards: as before.
+        for line in [
+            "cp -r /nonexistent/dist .",
+            "cp -r /nonexistent/assets wt/",
+            "mv /tmp/new-src wt/src",
+            "rsync -av host:backups/ ./restore/",
+            "cp -r /tmp/nowhere /tmp/x",
+            "cp /tmp/nowhere/x.md .claude/",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
         }
     }
 

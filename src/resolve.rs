@@ -2019,6 +2019,79 @@ fn guarded_files(
         .collect()
 }
 
+/// What a tree the gate cannot read may land at `place` (`landed`): each
+/// file the floor's path rules name where the project or the home directory
+/// keeps it (`.claude/settings.json`, `.mcp.json`, `~/.ssh/x`, `~/.bashrc`),
+/// and each of the gate's own files, that is at or below `place`. Anything
+/// may be among what lands, so each such name is: `cp -r X/. .claude/`
+/// lands a `settings.json` when X holds one, and `cp -r X/dist .` lands
+/// none of them.
+fn unknown_lands(place: &std::path::Path, ctx: &EvalContext) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = vec![ctx.root.clone()];
+    let home = delete::home_dir();
+    roots.extend(home.clone());
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut add = |p: PathBuf| {
+        if delete::is_inside(&p, place) && !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    for pattern in crate::policy::floor_path_patterns() {
+        let (bases, rest): (Vec<PathBuf>, &str) = if let Some(rest) = pattern.strip_prefix("*/") {
+            (roots.clone(), rest)
+        } else if let Some(rest) = pattern.strip_prefix("~/") {
+            (home.iter().cloned().collect(), rest)
+        } else if let Some(rest) = pattern.strip_prefix('/') {
+            (vec![PathBuf::from("/")], rest)
+        } else {
+            continue;
+        };
+        for base in bases {
+            let p = rest
+                .split('/')
+                .filter(|c| !c.is_empty())
+                .fold(base, |p, c| p.join(name_for(c)));
+            if crate::policy::floor_pattern_names(pattern, &p.to_string_lossy()) {
+                add(p);
+            }
+        }
+    }
+    for f in delete::gate_files().iter() {
+        add(f.clone());
+    }
+    out
+}
+
+/// A name a pattern's component matches: its wildcards made the least
+/// they can be (`settings*.json` is `settings.json`, `id_*` is `id_x`).
+fn name_for(component: &str) -> String {
+    let mut out = String::new();
+    let mut chars = component.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => {}
+            '?' => out.push('x'),
+            '[' => {
+                let mut first: Option<char> = None;
+                for d in chars.by_ref() {
+                    if d == ']' {
+                        break;
+                    }
+                    if first.is_none() && d != '!' && d != '^' {
+                        first = Some(d);
+                    }
+                }
+                out.extend(first);
+            }
+            _ => out.push(c),
+        }
+    }
+    if out.is_empty() || out.ends_with('/') {
+        out.push('x');
+    }
+    out
+}
+
 /// Is this tree one the reading does not enter: a directory a build
 /// rebuilds, inside the project, or git's own?
 fn not_read(tree: &std::path::Path, ctx: &EvalContext) -> bool {
@@ -2143,6 +2216,31 @@ fn landed(
             vec![(name.to_string(), on_disk(s, ctx))]
         };
         for (name, src) in items {
+            // A tree that is not there when the line is judged, made by a
+            // command before it on the line (`git worktree add ../w b &&
+            // cp -r ../w/.claude .`) or on another machine (`rsync -a
+            // host:tpl/ .`): what it lands is not known, and any file the
+            // floor names where it lands may be among it (Dec 2026; asked,
+            // and run in observe mode, where the same line with the tree
+            // there was refused).
+            let missing = src
+                .as_ref()
+                .is_none_or(|p| std::fs::symlink_metadata(p).is_err());
+            if missing && (whole_trees || cm.rsync.is_some()) {
+                let place = if (into || cm.rsync.is_some()) && !contents {
+                    joined(dest, &name)
+                } else {
+                    dest.to_string()
+                };
+                if let Some(place) = on_disk(&place, ctx) {
+                    for p in unknown_lands(&place, ctx) {
+                        let t = inside(p, TargetRole::Destination);
+                        if !out.contains(&t) {
+                            out.push(t);
+                        }
+                    }
+                }
+            }
             match src.filter(|p| p.is_dir()) {
                 Some(tree) => {
                     // `cp dir dest` without `-r` copies nothing.
