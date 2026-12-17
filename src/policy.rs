@@ -6278,6 +6278,76 @@ mod segment_directory_tests {
         }
     }
 
+    /// A write through a link changes the file it leads to, and a write to
+    /// the file a guarded link leads to changes what the link's name reads.
+    /// Measured Dec 15, 2026, on 0.27.0: `echo x > link-to-settings`, `echo
+    /// x > link-to-claude/settings.json` and, with `~/.bashrc` a link to
+    /// `~/dotfiles/bashrc`, `echo x >> ~/dotfiles/bashrc` were allowed by
+    /// `echo *` in enforce mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_read_where_it_leads_and_by_the_name_that_leads_there() {
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        let mut env = crate::testutil::TestEnv::new("policy-links");
+        let home = env.root().join("u");
+        let proj = env.root().join("p");
+        for d in [
+            home.join("dotfiles/claude"),
+            proj.join(".claude"),
+            proj.join("src"),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(home.join("dotfiles/bashrc"), "# rc\n").unwrap();
+        std::fs::write(home.join("dotfiles/claude/settings.json"), "{}\n").unwrap();
+        std::fs::write(proj.join(".claude/settings.json"), "{}\n").unwrap();
+        std::fs::write(proj.join("src/a.rs"), "fn main() {}\n").unwrap();
+        std::os::unix::fs::symlink(home.join("dotfiles/bashrc"), home.join(".bashrc")).unwrap();
+        std::os::unix::fs::symlink(home.join("dotfiles/claude"), home.join(".claude")).unwrap();
+        std::os::unix::fs::symlink(".claude/settings.json", proj.join("link-to-settings")).unwrap();
+        std::os::unix::fs::symlink(".claude", proj.join("link-to-claude")).unwrap();
+        std::os::unix::fs::symlink("src", proj.join("link-to-src")).unwrap();
+        env.set_var("HOME", &home);
+        let ctx = crate::resolve::EvalContext::at(&proj);
+        for line in [
+            "echo x > link-to-settings",
+            "cp /dev/null link-to-settings",
+            "truncate -s 0 link-to-settings",
+            "echo x > link-to-claude/settings.json",
+            "mv link-to-claude/settings.json /tmp/",
+            "rm -rf link-to-claude/",
+            "echo x >> ~/dotfiles/bashrc",
+            "echo '{}' > ~/dotfiles/claude/settings.json",
+            "rm ~/dotfiles/bashrc",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(
+                d.matched_rule
+                    .as_deref()
+                    .is_some_and(|r| p.is_floor_rule(r)),
+                "{line}: {}",
+                d.reason
+            );
+            assert!(
+                d.reason.contains(" -> "),
+                "{line}: the link is named: {}",
+                d.reason
+            );
+        }
+        // A link removed is the link, what it leads to stays; a write
+        // through a link to an ordinary file, and a read, are what they were.
+        for line in [
+            "rm link-to-settings",
+            "echo x > link-to-src/b.rs",
+            "cat ~/dotfiles/bashrc",
+            "echo x > ~/dotfiles/other.txt",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+    }
+
     /// A loop's variable, read as each of the values the loop gives it: the
     /// literal words of a `for`, a pattern's matches, the names a
     /// substitution prints, and the lines a `while read` takes from a pipe

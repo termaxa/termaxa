@@ -3154,6 +3154,18 @@ fn for_compare(p: &Path) -> PathBuf {
     }
 }
 
+/// `p` where it really is: each link on its way followed, as much of it as
+/// exists canonicalized and the rest put back, without Windows' `\\?\`
+/// prefix. The form `is_inside` compares in, in its own case.
+pub fn real_path(p: &Path) -> PathBuf {
+    let c = canonical_prefix(p);
+    let s = c.to_string_lossy().to_string();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) => PathBuf::from(rest),
+        None => c,
+    }
+}
+
 /// Canonicalize as much of `p` as exists, then re-append the rest.
 ///
 /// Walks up to the deepest ancestor that exists, canonicalizes THAT, and
