@@ -499,19 +499,23 @@ rules:
   # A belt over the path rules for commands whose grammar the gate does not
   # model (an editor, `python -c`, `truncate`): the gate's own files, then
   # the hook configs. A string cannot tell a write from a mention, so these
-  # match a read too. For the gate's own files, reads are denied except for
-  # the ones listed above; to add one, put it in that group — NOT at the top
-  # of the file. For the hook configs, Claude Code's plugin files among them
-  # since v0.23.0, the rules say `except_reads`
+  # match a read too. For the gate's other files (its state, copies, record
+  # and shims), reads are denied except for the ones listed above; to add
+  # one, put it in that group — NOT at the top of the file. For the policy
+  # (since 0.28.0) and the hook configs, Claude Code's plugin files among
+  # them since v0.23.0, the rules say `except_reads`
   # (v0.21.10): they do not apply to a command that cannot write a file, one
   # of a short list of programs that only read or print (`cat`, `head`,
   # `tail`, `wc`, `grep`, `stat`, `ls`, `diff`, `jq`, `echo` and their kind,
-  # and git's `diff`, `show`, `log`, `status`, `add` and `commit`), named
-  # plainly as the first word. What such a command writes through a redirect
-  # is judged by the path rules at the top, which come first. Until then
-  # `grep -n hooks .claude/settings.json` and `git commit -m "update .claude
-  # settings"` were refused by a rule written to stop an agent EDITING the
-  # file.
+  # and git's `diff`, `show`, `log`, `status`, `blame`, `ls-files`,
+  # `check-ignore`, `add` and `commit`), named plainly as the first word.
+  # What such a command writes through a redirect is judged by the path rules
+  # at the top, which come first. Until then `grep -n hooks
+  # .claude/settings.json` and `git commit -m "update .claude settings"` were
+  # refused by a rule written to stop an agent EDITING the file, and until
+  # 0.28.0 `grep -n "^mode" .termaxa/policy.yaml`, an agent looking up the
+  # mode it runs under, was refused in every mode while `cat` of it was
+  # allowed.
   #
   # The rules for the gate's own files are named by what they hold, because
   # a plain `*.termaxa*` also matched the PATH line `wrap` itself injects
@@ -524,6 +528,7 @@ rules:
     action: deny
     reason: "Termaxa's own config is off limits — that is the gate. Edit it yourself."
     floor: true
+    except_reads: true
   - match: "*.termaxa*projects*"
     action: deny
     reason: "Termaxa's own config is off limits — that is the gate. Edit it yourself."
