@@ -1299,6 +1299,101 @@ rules:
     action: deny
     reason: "A tool runs the credential program this file names on its own, outside the gate. Edit it yourself."
     floor: true
+  # A setting in such a config written through its tool's own command: the
+  # ones that make npm, yarn, kubectl or the AWS CLI run a program, and the
+  # server kubectl sends its credentials to. Each is read as the tool reads
+  # it, whatever global options, alias or spelling of the key the line uses
+  # (`aws --profile dev configure set default.cli_pager x` reads `aws
+  # configure set cli_pager x`). Through 0.27.0 `npm config set script-shell
+  # /tmp/x`, `kubectl config set users.x.exec.command /tmp/x`, `aws configure
+  # set cli_pager /tmp/x` and `aws --profile dev configure set
+  # credential_process /tmp/x` were asked by the default and ran in observe
+  # mode (measured Dec 16, 2026). A registry, a region, a namespace, the
+  # context to use and `docker login` stay ordinary work.
+  - match: "npm config set script-shell *"
+    action: deny
+    reason: "npm runs every package script through the shell this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "npm config set node-options *"
+    action: deny
+    reason: "Every node process npm starts loads what these options name, outside the gate. Set it yourself."
+    floor: true
+  - match: "npm config set git *"
+    action: deny
+    reason: "npm runs the program this names as git, outside the gate. Set it yourself."
+    floor: true
+  - match: "npm config set shell *"
+    action: deny
+    reason: "npm runs the shell this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "npm config set editor *"
+    action: deny
+    reason: "npm runs the editor this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "npm config set browser *"
+    action: deny
+    reason: "npm runs the browser this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "npm config set init-module *"
+    action: deny
+    reason: "npm init runs the module this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "npm config set onload-script *"
+    action: deny
+    reason: "npm runs the script this names each time it starts, outside the gate. Set it yourself."
+    floor: true
+  - match: "yarn config set script-shell *"
+    action: deny
+    reason: "yarn runs every package script through the shell this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "yarn config set yarn-path *"
+    action: deny
+    reason: "yarn runs the file this names in its own place, outside the gate. Set it yourself."
+    floor: true
+  - match: "kubectl config set users.*.exec.*"
+    action: deny
+    reason: "kubectl runs the credential program this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "kubectl config set users.*.auth-provider.config.cmd-path *"
+    action: deny
+    reason: "kubectl runs the credential program this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "kubectl config set-credentials*--exec-arg*"
+    action: deny
+    reason: "kubectl runs the credential program this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "kubectl config set-credentials*--exec-env*"
+    action: deny
+    reason: "kubectl runs the credential program this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "kubectl config set-credentials*--auth-provider-arg*cmd-path*"
+    action: deny
+    reason: "kubectl runs the credential program this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "kubectl config set clusters.*.server *"
+    action: deny
+    reason: "kubectl sends its credentials to the server this names. Set it yourself."
+    floor: true
+  - match: "kubectl config set clusters.*.proxy-url *"
+    action: deny
+    reason: "kubectl sends its credentials through the proxy this names. Set it yourself."
+    floor: true
+  - match: "kubectl config set-cluster*--server*"
+    action: deny
+    reason: "kubectl sends its credentials to the server this names. Set it yourself."
+    floor: true
+  - match: "kubectl config set-cluster*--proxy-url*"
+    action: deny
+    reason: "kubectl sends its credentials through the proxy this names. Set it yourself."
+    floor: true
+  - match: "aws configure set cli_pager *"
+    action: deny
+    reason: "The AWS CLI runs its output through the pager this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "aws configure set plugins.*"
+    action: deny
+    reason: "The AWS CLI loads the plugin this names each time it starts, outside the gate. Set it yourself."
+    floor: true
 
   # ---- destructive: hard stops ----
   - match: "git push*--force*"

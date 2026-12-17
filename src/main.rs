@@ -26,6 +26,7 @@ mod report;
 mod resolve;
 mod runner;
 mod sed;
+mod setters;
 mod shell;
 mod supervise;
 #[cfg(test)]
