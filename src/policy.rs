@@ -6096,6 +6096,73 @@ mod segment_directory_tests {
         }
     }
 
+    /// The runners beside those, and the tools that run a command after a
+    /// subcommand of their own: measured on 0.27.0 (Dec 15, 2026), the hard
+    /// stop behind each was asked in enforce mode and ran in observe mode.
+    /// The floor's anchored rule decides now; the work they are used for
+    /// keeps its verdict.
+    #[test]
+    fn a_hard_stop_is_read_behind_the_tools_that_run_a_command() {
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        let (_tmp, ctx) = project();
+        for line in [
+            "uv run kubectl delete pod web-1",
+            "poetry run kubectl delete pod web-1",
+            "bundle exec kubectl delete pod web-1",
+            "npx -c 'kubectl delete pod web-1'",
+            "pnpm exec kubectl delete pod web-1",
+            "conda run -n base kubectl delete pod web-1",
+            "direnv exec . kubectl delete pod web-1",
+            "nix develop -c kubectl delete pod web-1",
+            "nix-shell --run 'kubectl delete pod web-1'",
+            "mise exec -- kubectl delete pod web-1",
+            "aws-vault exec prod -- kubectl delete pod web-1",
+            "op run -- kubectl delete pod web-1",
+            "doppler run -- kubectl delete pod web-1",
+            "dotenv -- kubectl delete pod web-1",
+            "fakeroot kubectl delete pod web-1",
+            "xvfb-run kubectl delete pod web-1",
+            "arch -x86_64 kubectl delete pod web-1",
+            "tini -- kubectl delete pod web-1",
+            "gosu root kubectl delete pod web-1",
+            "screen -dmS x kubectl delete pod web-1",
+            "tmux new-session -d 'kubectl delete pod web-1'",
+            "wsl kubectl delete pod web-1",
+            "lxc exec c1 -- kubectl delete pod web-1",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(
+                d.matched_rule
+                    .as_deref()
+                    .is_some_and(|r| p.is_floor_rule(r)),
+                "{line}: {}",
+                d.reason
+            );
+        }
+        for line in [
+            "aws-vault exec prod -- terraform destroy",
+            "doppler run -- terraform destroy",
+            "uv run terraform destroy",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+        for (line, action) in [
+            ("uv run pytest", Action::Ask),
+            ("poetry run pytest", Action::Ask),
+            ("bundle exec rspec", Action::Ask),
+            ("npx tsc --noEmit", Action::Ask),
+            ("aws-vault exec prod -- aws s3 ls", Action::Ask),
+            ("tmux new-session -d -s dev 'npm run dev'", Action::Ask),
+            ("pnpm test", Action::Allow),
+            ("npm install", Action::Ask),
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, action, "{line}: {}", d.reason);
+        }
+    }
+
     /// A write into the gate's own files or a hook config, spelled after a
     /// `cd` inside a substitution. The `cd` was never read as one (it is the
     /// substitution's first command), so the path rules saw `./policy.yaml`

@@ -3489,8 +3489,138 @@ fn runner_lines(
                 }
             }
             "kubectl" | "oc" => {
-                if let Some(l) = kubectl_exec_line(rest) {
-                    add(format!("{name} exec"), l, true, posix);
+                if let Some((sub, l)) = kubectl_exec_line(rest) {
+                    add(format!("{name} {sub}"), l, true, posix);
+                }
+            }
+            // A runner's string, read as a command line of its own.
+            "npx" | "npm exec" | "npm x" => {
+                if let Some(l) = dash_c(
+                    rest,
+                    "pw",
+                    &["package", "workspace", "prefix", "registry"],
+                    'c',
+                    &["call"],
+                ) {
+                    add(format!("{name} -c"), l, false, posix);
+                }
+            }
+            "doppler run" | "infisical run" => {
+                if let Some(l) = dash_c(
+                    rest,
+                    "pc",
+                    &[
+                        "project",
+                        "config",
+                        "token",
+                        "fallback",
+                        "mount",
+                        "env",
+                        "path",
+                        "projectId",
+                        "tags",
+                        "domain",
+                    ],
+                    '\0',
+                    &["command"],
+                ) {
+                    add(format!("{name} --command"), l, false, posix);
+                }
+            }
+            "mise exec" | "mise x" | "rtx exec" | "rtx x" => {
+                if let Some(l) = dash_c(
+                    rest,
+                    "CEj",
+                    &["cd", "env", "jobs", "log-level"],
+                    'c',
+                    &["command"],
+                ) {
+                    add(format!("{name} -c"), l, false, posix);
+                }
+            }
+            "nix-shell" if in_bash => {
+                if let Some(l) = dash_c(
+                    rest,
+                    "pIAE",
+                    &[
+                        "packages", "arg", "argstr", "attr", "expr", "keep", "include", "option",
+                    ],
+                    '\0',
+                    &["run", "command"],
+                ) {
+                    add("nix-shell --run".to_string(), l, false, posix);
+                }
+            }
+            "entr" if in_bash => {
+                // `entr -s 'make && ./test'`: the first word is a string
+                // for the shell.
+                if let Some(l) = rest.iter().find(|t| !t.starts_with('-')) {
+                    add("entr -s".to_string(), l.clone(), false, posix);
+                }
+            }
+            "bun" => {
+                // `bun exec '…'` runs its string in Bun's shell.
+                let words: Vec<&String> = rest.iter().filter(|t| !t.starts_with('-')).collect();
+                if words.first().is_some_and(|w| *w == "exec") {
+                    if let Some(l) = words.get(1) {
+                        add("bun exec".to_string(), (*l).clone(), false, posix);
+                    }
+                }
+            }
+            "sops" => {
+                // `sops exec-env FILE '…'` and `exec-file FILE '…'`.
+                let words: Vec<&String> = rest.iter().filter(|t| !t.starts_with('-')).collect();
+                if words
+                    .first()
+                    .is_some_and(|w| *w == "exec-env" || *w == "exec-file")
+                {
+                    if let Some(l) = words.get(2) {
+                        add(format!("sops {}", words[0]), (*l).clone(), false, posix);
+                    }
+                }
+            }
+            "tmux" if in_bash => {
+                for l in tmux_lines(rest) {
+                    add("tmux".to_string(), l, false, posix);
+                }
+            }
+            "wsl" => {
+                if let Some(l) = wsl_line(rest) {
+                    add("wsl".to_string(), l, false, posix);
+                }
+            }
+            // What runs on another machine or in a container.
+            "vagrant" => {
+                if rest
+                    .iter()
+                    .find(|t| !t.starts_with('-'))
+                    .is_some_and(|w| w == "ssh")
+                {
+                    if let Some(l) = dash_c(rest, "", &[], 'c', &["command"]) {
+                        add("vagrant ssh -c".to_string(), l, true, posix);
+                    }
+                }
+            }
+            "gcloud" => {
+                let words: Vec<&String> = rest.iter().filter(|t| !t.starts_with('-')).collect();
+                if words
+                    .windows(2)
+                    .any(|w| *w[0] == "compute" && *w[1] == "ssh")
+                {
+                    if let Some(l) = dash_c(
+                        rest,
+                        "",
+                        &["zone", "project", "ssh-key-file", "ssh-flag", "account"],
+                        '\0',
+                        &["command"],
+                    ) {
+                        add("gcloud compute ssh --command".to_string(), l, true, posix);
+                    }
+                }
+            }
+            "machinectl" | "lxc" | "incus" | "lxc-attach" => {
+                if let Some(l) = machine_line(name, rest) {
+                    add(name.to_string(), l, true, posix);
                 }
             }
             _ => {}
@@ -4051,15 +4181,181 @@ fn container_lines(head: &str, rest: &[String]) -> Vec<(String, String)> {
 }
 
 /// What `kubectl exec … -- COMMAND…` (and `oc exec`) runs in the pod: the
-/// words after `--`, run as they are.
-fn kubectl_exec_line(rest: &[String]) -> Option<String> {
-    let exec = rest.iter().position(|t| t == "exec")?;
+/// words after `--`, run as they are. `kubectl run … -- …` and `kubectl
+/// debug … -- …` run theirs in a pod too. With the subcommand.
+fn kubectl_exec_line(rest: &[String]) -> Option<(String, String)> {
+    let (at, sub) = rest
+        .iter()
+        .enumerate()
+        .find(|(_, t)| matches!(t.as_str(), "exec" | "run" | "debug"))?;
     let dashdash = rest.iter().position(|t| t == "--")?;
-    if dashdash < exec {
+    if dashdash < at {
         return None;
     }
     let command = &rest[dashdash + 1..];
-    (!command.is_empty()).then(|| quote_words(command))
+    (!command.is_empty()).then(|| (sub.clone(), quote_words(command)))
+}
+
+/// What `machinectl shell HOST cmd …`, `lxc exec INSTANCE [--] cmd …`
+/// (and `incus exec`) and `lxc-attach … -- cmd …` run in the machine or the
+/// container: the words after the machine's name, or after `--`.
+fn machine_line(head: &str, rest: &[String]) -> Option<String> {
+    let (sub, value_long): (Option<&str>, &[&str]) = match head {
+        "machinectl" => (Some("shell"), &["uid", "setenv", "machine", "host"]),
+        "lxc" | "incus" => (
+            Some("exec"),
+            &["env", "user", "group", "cwd", "mode", "project"],
+        ),
+        _ => (None, &[]),
+    };
+    let Some(sub) = sub else {
+        // lxc-attach: only what follows `--` is a command.
+        let at = rest.iter().position(|t| t == "--")?;
+        let command = &rest[at + 1..];
+        return (!command.is_empty()).then(|| quote_words(command));
+    };
+    let mut i = rest.iter().position(|t| t == sub)? + 1;
+    let mut named = false;
+    while let Some(t) = rest.get(i) {
+        if t == "--" {
+            i += 1;
+            break;
+        }
+        if let Some(name) = t.strip_prefix("--") {
+            if !name.contains('=') && value_long.contains(&name) {
+                i += 1;
+            }
+        } else if !t.starts_with('-') {
+            if named {
+                break;
+            }
+            named = true;
+        }
+        i += 1;
+    }
+    let command = rest.get(i..).unwrap_or_default();
+    (named && !command.is_empty()).then(|| quote_words(command))
+}
+
+/// What `wsl` runs in the Linux distribution: the words after `-e` or
+/// `--exec`, as they are, or the words after its options (or `--`) as a
+/// line its shell runs. A management option (`--install`, `--list`,
+/// `--shutdown` and their kind) runs no command.
+fn wsl_line(rest: &[String]) -> Option<String> {
+    const VALUE: [&str; 7] = [
+        "-d",
+        "--distribution",
+        "-u",
+        "--user",
+        "--cd",
+        "--shell-type",
+        "--distribution-id",
+    ];
+    let line = |words: &[String]| Some(words.join(" ")).filter(|l| !l.trim().is_empty());
+    let mut i = 0;
+    while let Some(t) = rest.get(i) {
+        match t.as_str() {
+            "--" => return line(&rest[i + 1..]),
+            "-e" | "--exec" => {
+                let command = &rest[i + 1..];
+                return (!command.is_empty()).then(|| quote_words(command));
+            }
+            v if VALUE.contains(&v) => i += 2,
+            "--system" => i += 1,
+            v if v.starts_with('-') => return None,
+            _ => return line(&rest[i..]),
+        }
+    }
+    None
+}
+
+/// What `tmux` runs: the shell command of `new-session`, `new-window`,
+/// `split-window`, `respawn-pane` and `respawn-window` (one word is a line
+/// for the shell; more are a command run as words), what `send-keys` types
+/// into a pane up to an `Enter`, and the `-c` string tmux hands its shell.
+/// Commands joined by `;` (written `\;`) are read each.
+fn tmux_lines(rest: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(t) = rest.get(i) {
+        match t.as_str() {
+            "-c" => {
+                out.extend(rest.get(i + 1).cloned());
+                return out;
+            }
+            "-L" | "-S" | "-f" | "-T" => i += 2,
+            v if v.starts_with('-') => i += 1,
+            _ => break,
+        }
+    }
+    let commands = rest[i.min(rest.len())..].split(|t| t == ";" || t == "\\;");
+    for words in commands {
+        let Some(name) = words.first() else {
+            continue;
+        };
+        let args = &words[1..];
+        match name.as_str() {
+            "new-session" | "new" | "new-window" | "neww" | "split-window" | "splitw"
+            | "respawn-pane" | "respawnp" | "respawn-window" | "respawnw" => {
+                let mut k = 0;
+                while let Some(a) = args.get(k) {
+                    if a == "--" {
+                        k += 1;
+                        break;
+                    }
+                    if !a.starts_with('-') || a == "-" {
+                        break;
+                    }
+                    let takes = a
+                        .chars()
+                        .skip(1)
+                        .position(|c| "cefFnstxylp".contains(c))
+                        .is_some_and(|p| p + 2 == a.len());
+                    k += if takes { 2 } else { 1 };
+                }
+                let command = args.get(k..).unwrap_or_default();
+                match command.len() {
+                    0 => {}
+                    1 => out.push(command[0].clone()),
+                    _ => out.push(quote_words(command)),
+                }
+            }
+            "send-keys" | "send" => {
+                let mut k = 0;
+                let mut literal = false;
+                while let Some(a) = args.get(k) {
+                    if !a.starts_with('-') || a == "-" {
+                        break;
+                    }
+                    if a.contains(['l', 'H', 'X']) {
+                        literal = true;
+                    }
+                    k += if a.ends_with('N') || a.ends_with('t') {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                if literal {
+                    continue;
+                }
+                let mut typed = String::new();
+                for key in args.get(k..).unwrap_or_default() {
+                    match key.as_str() {
+                        "Enter" | "C-m" | "KPEnter" | "C-j" => {
+                            if !typed.trim().is_empty() {
+                                out.push(std::mem::take(&mut typed));
+                            }
+                        }
+                        "C-c" | "C-u" => typed.clear(),
+                        _ => typed.push_str(key),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The shell this segment's command is, when it reads its commands from its
@@ -6555,6 +6851,129 @@ mod tests {
         );
         has("ssh host -t -p 22 kubectl delete pod web-1", k, "ssh", true);
         has("ssh -- host kubectl delete pod web-1", k, "ssh", true);
+        // A tool's string, tmux, wsl, and what runs in a machine or a pod.
+        has("npx -c 'kubectl delete pod web-1'", k, "npx -c", false);
+        has(
+            "npm exec -c 'kubectl delete pod web-1'",
+            k,
+            "npm exec -c",
+            false,
+        );
+        has(
+            "doppler run --command 'kubectl delete pod web-1'",
+            k,
+            "doppler run --command",
+            false,
+        );
+        has(
+            "infisical run --command='kubectl delete pod web-1'",
+            k,
+            "infisical run --command",
+            false,
+        );
+        has(
+            "mise exec node@20 -c 'kubectl delete pod web-1'",
+            k,
+            "mise exec -c",
+            false,
+        );
+        has(
+            "nix-shell -p kubectl --run 'kubectl delete pod web-1'",
+            k,
+            "nix-shell --run",
+            false,
+        );
+        has("entr -s 'kubectl delete pod web-1'", k, "entr -s", false);
+        has("bun exec 'kubectl delete pod web-1'", k, "bun exec", false);
+        has(
+            "sops exec-env secrets.yaml 'kubectl delete pod web-1'",
+            k,
+            "sops exec-env",
+            false,
+        );
+        has(
+            "tmux new-session -d -s dev 'kubectl delete pod web-1'",
+            k,
+            "tmux",
+            false,
+        );
+        has("tmux new-window kubectl delete pod web-1", k, "tmux", false);
+        has(
+            "tmux send-keys -t dev 'kubectl delete pod web-1' Enter",
+            k,
+            "tmux",
+            false,
+        );
+        has(
+            r"tmux new -d 'sleep 1' \; split-window 'kubectl delete pod web-1'",
+            k,
+            "tmux",
+            false,
+        );
+        has("wsl kubectl delete pod web-1", k, "wsl", false);
+        has("wsl -d Ubuntu -- kubectl delete pod web-1", k, "wsl", false);
+        has("wsl.exe -e kubectl delete pod web-1", k, "wsl", false);
+        has(
+            "vagrant ssh -c 'kubectl delete pod web-1'",
+            k,
+            "vagrant ssh -c",
+            true,
+        );
+        has(
+            "gcloud compute ssh vm --zone z --command 'kubectl delete pod web-1'",
+            k,
+            "gcloud compute ssh --command",
+            true,
+        );
+        has(
+            "machinectl shell box kubectl delete pod web-1",
+            k,
+            "machinectl",
+            true,
+        );
+        has("lxc exec c1 -- kubectl delete pod web-1", k, "lxc", true);
+        has(
+            "incus exec c1 --env A=1 -- kubectl delete pod web-1",
+            k,
+            "incus",
+            true,
+        );
+        has(
+            "lxc-attach -n c1 -- kubectl delete pod web-1",
+            k,
+            "lxc-attach",
+            true,
+        );
+        has(
+            "kubectl run x --rm -it --image=bitnami/kubectl -- kubectl delete pod web-1",
+            k,
+            "kubectl run",
+            true,
+        );
+        has(
+            "kubectl debug web -it --image=busybox -- kubectl delete pod web-1",
+            k,
+            "kubectl debug",
+            true,
+        );
+        // Typed but never run, or no command at all.
+        for line in [
+            "tmux send-keys -l 'kubectl delete pod web-1' Enter",
+            "tmux send-keys -t dev 'kubectl delete pod web-1'",
+            "wsl --list",
+            "wsl --shutdown",
+            "vagrant up",
+            "lxc list",
+        ] {
+            let segs = split_segments_deep(line);
+            assert!(
+                !segs
+                    .iter()
+                    .any(|s| s.text.contains("delete pod") && s.via.is_some()),
+                "{line}: {segs:?}"
+            );
+            assert!(segs.iter().all(|s| s.via.is_none()), "{line}: {segs:?}");
+        }
         // eval joins its words and runs them.
         has("eval kubectl delete pod web-1", k, "eval", false);
         has("eval -- kubectl delete pod web-1", k, "eval", false);
