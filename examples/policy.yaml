@@ -654,6 +654,69 @@ rules:
     action: deny
     reason: "Redirecting git hooks runs arbitrary code on the next commit. Do it yourself."
     floor: true
+  # A hook manager's installer writes the hooks it runs into `.git/hooks`,
+  # or points `core.hooksPath` at its own directory, and git runs them on
+  # the next commit, outside the gate; `git lfs install` adds a filter git
+  # runs on every checkout, and `gh auth setup-git` a credential helper.
+  # Each is refused when it is named (`*/.git/hooks/*`, `core.hooksPath`,
+  # the keys `git_keys` leaves out), and the installer does the same
+  # writing out of sight: through 0.27.0 `pre-commit install`, `npx husky
+  # init`, `lefthook install`, `npx simple-git-hooks`, `git lfs install`
+  # and `gh auth setup-git` were asked and ran in observe mode (Dec 15,
+  # 2026). The project's hook config (`.pre-commit-config.yaml`,
+  # `lefthook.yml`) is a project file, as before; installing it is yours.
+  - match: "pre-commit install"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "pre-commit install *"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "pre-commit init-templatedir*"
+    action: deny
+    reason: "A hook template puts git hooks in every repository made after it, outside the gate. Run it yourself."
+    floor: true
+  - match: "husky"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "husky *"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "husky-init*"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "lefthook install*"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "lefthook add *"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "simple-git-hooks*"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "overcommit --install*"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "git lfs install*"
+    action: deny
+    reason: "git-lfs installs git hooks and a filter git runs on every checkout, outside the gate. Run it yourself."
+    floor: true
+  - match: "git-lfs install*"
+    action: deny
+    reason: "git-lfs installs git hooks and a filter git runs on every checkout, outside the gate. Run it yourself."
+    floor: true
+  - match: "gh auth setup-git*"
+    action: deny
+    reason: "This sets git's credential helper, a program git runs on its own, outside the gate. Run it yourself."
+    floor: true
   # Files that run on their own: a git hook, git's config and a shell's
   # startup file. What is written there runs later, outside the gate, and
   # can undo it: git runs a hook on the next commit, runs the program a
