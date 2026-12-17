@@ -1124,6 +1124,12 @@ impl Policy {
                 {
                     continue;
                 }
+                // A path a program the gate does not know names is taken as
+                // written, and the program may only read it: only a rule
+                // that refuses is asked (`TargetRole::Presumed`, 0.28.0).
+                if t.role == crate::resolve::TargetRole::Presumed && rule.action != Action::Deny {
+                    continue;
+                }
                 // A resolved target by its path; one in a directory the
                 // gate could read only the end of, by the end of its path,
                 // which only a rule matching at any depth can name.
@@ -3204,6 +3210,35 @@ pub(crate) fn floor_path_patterns() -> Vec<&'static str> {
 /// it (`Rule::matches_path`)?
 pub(crate) fn floor_pattern_names(pattern: &str, path: &str) -> bool {
     PathSeen::of(path).matched_by(&pattern_segments(pattern))
+}
+
+/// Does one of the floor's path rules name this target, as `path_rule_for`
+/// reads one: the path it resolves to, the path a link on its way leads to,
+/// or, where only its end can be read (`$HOME/.bashrc`), that end, for a
+/// pattern that starts with `*` (`Rule::matches_path_end`)? For the words a
+/// program the gate has no grammar for is taken to write
+/// (`resolve::unread_writes`), which are targets only where they name what
+/// the floor guards.
+pub(crate) fn floor_names_target(t: &crate::resolve::ResolvedTarget) -> bool {
+    let patterns = floor_path_patterns();
+    let named = |p: &std::path::Path| {
+        let s = p.to_string_lossy();
+        patterns.iter().any(|pat| floor_pattern_names(pat, &s))
+    };
+    if let Some(p) = &t.resolved {
+        return named(p) || {
+            let real = crate::delete::real_path(p);
+            real != *p && named(&real)
+        };
+    }
+    let Some(end) = &t.end else {
+        return false;
+    };
+    let seg: Vec<String> = crate::protect::segments(&end.join("/"));
+    patterns.iter().any(|pat| {
+        let p: Vec<String> = crate::protect::segments(pat);
+        p.first().map(String::as_str) == Some("*") && match_components(&p, &seg)
+    })
 }
 
 pub(crate) fn home_variable_rest(s: &str) -> Option<&str> {
@@ -6183,6 +6218,175 @@ mod segment_directory_tests {
             "echo '' > notes.md",
         ] {
             let d = p.evaluate_command(line, &ctx);
+            assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+    }
+
+    /// A guarded file is written by any program not known to only read it
+    /// (0.28.0). Measured Dec 16, 2026, on 0.27.0: with the starter, `sort
+    /// -o ~/.bashrc x`, `uniq x ~/.bashrc`, `openssl … -out
+    /// ~/.ssh/id_ed25519`, `scp host:.bashrc ~/.bashrc`, `docker cp web:/x
+    /// ~/.bashrc`, `gunzip ~/.bashrc.gz` and the rest of the first list
+    /// were asked in enforce mode and ran in observe mode, and `go build -o
+    /// ~/.local/bin/termaxa .` was allowed by `go build*`.
+    #[test]
+    fn a_guarded_file_is_written_by_any_program_not_known_to_only_read_it() {
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        let (_tmp, ctx) = project();
+        let mut refused = vec![
+            "sort -o ~/.bashrc /tmp/x",
+            "sort --output=\"$HOME/.bashrc\" /tmp/x",
+            "sort -u -o ~/.ssh/authorized_keys ~/.ssh/authorized_keys",
+            "uniq /tmp/x ~/.bashrc",
+            "iconv -f utf-8 -t utf-8 -o ~/.bashrc /tmp/x",
+            "xxd -r /tmp/x ~/.ssh/authorized_keys",
+            "openssl pkey -in /tmp/k.pem -out ~/.ssh/id_ed25519",
+            "tar -cf ~/.bashrc /tmp/x",
+            "zip ~/.bashrc /tmp/x",
+            "gcc -o ~/.bashrc /tmp/x.c",
+            "go build -o ~/.local/bin/termaxa .",
+            "git archive -o ~/.bashrc HEAD",
+            "script -q ~/.bashrc",
+            "docker cp web:/x ~/.bashrc",
+            "docker cp web:/root/.bashrc ~/",
+            "kubectl cp ns/pod:/x ~/.ssh/authorized_keys",
+            "scp host:.bashrc ~/.bashrc",
+            "scp host:authorized_keys ~/.ssh/",
+            "aws s3 cp s3://b/x ~/.bashrc",
+            "pandoc -o ~/.bashrc /tmp/x.md",
+            "sqlite3 ~/.bashrc 'create table t(x)'",
+            "ffmpeg -y -i /tmp/x ~/.bashrc",
+            "less -o ~/.bashrc /tmp/x",
+            "ssh -E ~/.bashrc host true",
+            "age -d -i /tmp/k -o ~/.bashrc /tmp/x.age",
+            "gpg -o ~/.bashrc -d /tmp/x.gpg",
+            "gzip ~/.bashrc",
+            "gunzip ~/.bashrc.gz",
+            "xz -d ~/.ssh/authorized_keys.xz",
+            "yq -i '.a = 1' ~/.kube/config",
+            "ruby -pi -e 1 ~/.bashrc",
+            "gawk -i inplace 1 ~/.bashrc",
+            "kubectl config set-cluster x --server=https://e --kubeconfig ~/.kube/config",
+            "git clone https://example.com/x ~/.ssh",
+            "git worktree add ~/.ssh",
+            "gh release download v1 -O ~/.local/bin/termaxa",
+            "7z x /tmp/a.7z -o$HOME/.ssh",
+            "rclone mount remote: ~/.ssh",
+            "dos2unix ~/.bashrc",
+            "vim -es -c wq ~/.bashrc",
+            "cat /tmp/x | sponge ~/.bashrc",
+            "echo ~/.bashrc | xargs -I{} sort -o {} /tmp/x",
+            "for f in ~/.bashrc; do sort -o \"$f\" /tmp/x; done",
+            "env X=1 timeout 5 uniq /tmp/x ~/.bashrc",
+        ];
+        if cfg!(unix) {
+            refused.extend([
+                "sudo sort -o /etc/hosts /tmp/x",
+                "/usr/bin/sort -o ~/.bashrc /tmp/x",
+                "cd ~ && sort -o .bashrc /tmp/x",
+            ]);
+        }
+        for line in refused {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(p.held_by_floor(&d), "{line}: {}", d.reason);
+        }
+        // What reads a guarded file, writes elsewhere, or runs code the gate
+        // does not read is what it was. `touch` makes an empty file or
+        // changes a time, and writes no content.
+        for line in [
+            "ssh -i ~/.ssh/id_ed25519 host true",
+            "ssh -F ~/.ssh/config host true",
+            "ssh-add ~/.ssh/id_ed25519",
+            "scp -i ~/.ssh/id_ed25519 notes.md host:",
+            "scp ~/.bashrc host:backup/",
+            "source ~/.bashrc",
+            "bash -n ~/.bashrc",
+            "shellcheck ~/.bashrc",
+            "rg alias ~/.bashrc",
+            "test -f ~/.ssh/id_ed25519",
+            "openssl pkey -in ~/.ssh/id_ed25519 -pubout",
+            "age -d -i ~/.ssh/id_ed25519 /tmp/x.age",
+            "tar -czf /tmp/backup.tgz ~/.ssh",
+            "zip /tmp/b.zip ~/.bashrc",
+            "gzip -c ~/.bashrc > /tmp/b.gz",
+            "zstd ~/.bashrc",
+            "docker run -v ~/.ssh:/root/.ssh:ro alpine true",
+            "docker cp ~/.bashrc web:/root/",
+            "kubectl cp ~/.bashrc ns/pod:/x",
+            "aws s3 cp ~/.bashrc s3://b/",
+            "gh ssh-key add ~/.ssh/id_ed25519.pub",
+            "sort ~/.ssh/known_hosts",
+            "xxd ~/.ssh/id_ed25519.pub",
+            "less ~/.bashrc",
+            "tree ~/.ssh",
+            "yq '.a' ~/.kube/config",
+            "python3 x.py ~/.bashrc",
+            "cargo run -- explain ~/.ssh/config",
+            "go run . ~/.bashrc",
+            "npm run lint -- ~/.bashrc",
+            "code ~/.bashrc",
+            "for f in ~/.bashrc ~/.zshrc; do grep alias \"$f\"; done",
+            "gh pr create --title x --body 'edit ~/.bashrc'",
+            "go build -o bin/app .",
+            "gcc -o build/x x.c",
+            "sort -o out.txt in.txt",
+            "xclip -sel clip < ~/.ssh/id_ed25519.pub",
+            "touch ~/.bashrc",
+            "mkdir -p ~/.ssh/sockets",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+        // The starter's `.env` rule is not on the floor, and refuses such a
+        // write as it refuses `cp x .env` (asked from 0.16.0 to 0.27.0).
+        for line in [
+            "dos2unix .env",
+            "sort -o .env /tmp/x",
+            "scp host:.env .env",
+            "docker cp web:/app/.env .",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+        for line in [
+            "cat .env",
+            "source .env",
+            "grep KEY .env",
+            "diff .env .env.example",
+            "docker run --env-file .env img",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+        // A path taken as written meets only a rule that refuses: a program
+        // the gate does not know may only read it, so a rule that allows or
+        // asks is not met by the guess.
+        let own = policy_from(
+            "default: ask\nrules:\n  - match_path: \"*/build/*\"\n    action: allow\n  \
+             - match_path: \"*/secret/*\"\n    action: deny\n",
+        );
+        assert_eq!(
+            own.evaluate_command("shfmt -w build/x.sh", &ctx).action,
+            Action::Ask
+        );
+        assert_eq!(
+            own.evaluate_command("shfmt -w secret/x.sh", &ctx).action,
+            Action::Deny
+        );
+        // A checkout named as the gate is (`*/termaxa`) is a directory, read
+        // for what the floor guards in it and not by its own name.
+        let tmp = crate::testutil::TempTree::new("policy-checkout");
+        tmp.file("termaxa/src/main.rs", "fn main() {}\n");
+        let checkout = crate::resolve::EvalContext::at(tmp.path().join("termaxa"));
+        for line in [
+            "npx prettier --check .",
+            "git init",
+            "scp host:x .",
+            "pip install -e .",
+            "docker cp web:/x .",
+        ] {
+            let d = p.evaluate_command(line, &checkout);
             assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
         }
     }

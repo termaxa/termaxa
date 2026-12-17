@@ -269,6 +269,12 @@ pub enum TargetRole {
     /// from before `termaxa init` has no hook config and no policy. So only
     /// a rule on the floor is asked (`path_rule_for`). Read since 0.28.0.
     BroughtIn,
+    /// Taken as written: a path named by a program the gate has no grammar
+    /// for and does not know to only read (`resolve::unread_writes`), such
+    /// as `dos2unix ~/.bashrc`. The program may only read it, so only a rule
+    /// that refuses is asked, and no rule that asks or allows is met by a
+    /// guess (`path_rule_for`). Read since 0.28.0.
+    Presumed,
 }
 
 impl TargetRole {
@@ -288,6 +294,7 @@ impl TargetRole {
             TargetRole::Stashed => "taken into a stash",
             TargetRole::Changed => "its permissions changed",
             TargetRole::BroughtIn => "changed to what git brings in",
+            TargetRole::Presumed => "taken as written",
         }
     }
 
@@ -300,6 +307,7 @@ impl TargetRole {
                 | TargetRole::Stashed
                 | TargetRole::Changed
                 | TargetRole::BroughtIn
+                | TargetRole::Presumed
         )
     }
 }
@@ -570,6 +578,7 @@ pub fn command_contents(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget>
 /// `command_contents` with the gate's files given (`delete::gate_files`).
 fn contents_with(segment: &str, ctx: &EvalContext, gate: &[PathBuf]) -> Vec<ResolvedTarget> {
     let mut out = tree_contents(segment, ctx);
+    out.extend(unread_writes(segment, ctx));
     let mut named: Vec<ResolvedTarget> = own_targets(segment, ctx);
     for (line, file) in gate_lookups(segment, gate) {
         for t in own_targets(&line, ctx) {
@@ -3588,6 +3597,1332 @@ fn unpacked_for_rules(ex: &Extract, ctx: &EvalContext, out: &mut Vec<ResolvedTar
     }
 }
 
+/// What a program writes that no grammar of the gate reads, for the path
+/// rules (0.28.0). Measured on 0.27.0 (Dec 16, 2026): `sort -o ~/.bashrc
+/// x`, `uniq x ~/.bashrc`, `openssl pkey … -out ~/.ssh/id_ed25519`, `scp
+/// host:.bashrc ~/.bashrc`, `tar -cf ~/.bashrc x`, `docker cp web:/x
+/// ~/.bashrc`, `gunzip ~/.bashrc.gz` and some twenty more were asked by the
+/// default in enforce mode and ran in observe mode, and `go build -o
+/// ~/.local/bin/termaxa .` was allowed by `go build*`, where `cp x
+/// ~/.bashrc` and `cp x ~/.local/bin/termaxa` are refused on the floor;
+/// `sort -o .env x` and `dos2unix .env` were asked where `cp x .env` is
+/// refused, from 0.16.0.
+///
+/// Two readings. A program that reads the files it is given and writes one
+/// that an option, a place among its operands or a name made from one names
+/// is read for that one (`written_by_option`): `sort -o`, `openssl -out`,
+/// `scp`'s destination, `tar`'s archive when it makes one, a container's
+/// `cp`, `gunzip`'s file without its suffix. What it writes is a target,
+/// whatever the file, and a copy into a directory writes the copied file's
+/// name there. Any other program is taken to write each path its words name
+/// (`paths_named`, `TargetRole::Presumed`, which only a rule that refuses
+/// is asked about), unless it is known to write none of the files its words
+/// name, runs code the gate does not read (an interpreter, a shell, a build
+/// or test runner: a script is not read, SECURITY.md says), or is read by a
+/// grammar of its own (`writes_what_it_names`). What only reads is listed,
+/// because what writes cannot all be listed.
+fn unread_writes(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
+    let mut out = Vec::new();
+    let mut segs = crate::shell::split_segments_deep(segment);
+    segs.truncate(1);
+    for seg in segs.into_iter().filter(|s| !s.elsewhere) {
+        let tokens = crate::delete::tokenize_words(seg.command());
+        let Some((head, at)) = crate::delete::resolve_head(&tokens) else {
+            continue;
+        };
+        let args = &tokens[at + 1..];
+        let here = ctx.for_operands(&seg);
+        let file = |w: &str| !w.is_empty() && w != "-" && !w.starts_with("/dev/");
+        // A directory is written into, and is a target where the floor
+        // guards all of it (`~/.ssh`, `/etc`): a name the floor guards for
+        // a file is not one for a directory (`*/termaxa` is the gate, and
+        // the checkout it is built in is not).
+        let into = |w: &str, out: &mut Vec<ResolvedTarget>| {
+            let probe = format!("{}/x", w.trim_end_matches(['/', '\\']));
+            if crate::policy::floor_names_target(&target(&probe, TargetRole::Destination, &here)) {
+                out.push(target(w, TargetRole::Destination, &here));
+            }
+        };
+        let is_dir = |t: &ResolvedTarget| t.resolved.as_ref().is_some_and(|p| p.is_dir());
+        if let Some(written) = written_by_option(&head, args) {
+            for w in written.files.iter().filter(|w| file(w)) {
+                let t = target(w, TargetRole::Destination, &here);
+                if is_dir(&t) {
+                    into(w, &mut out);
+                } else {
+                    out.push(t);
+                }
+            }
+            for w in written.dirs.iter().filter(|w| file(w)) {
+                into(w, &mut out);
+            }
+            if let Some((sources, dest)) = written.copied.filter(|(_, d)| file(d)) {
+                let t = target(&dest, TargetRole::Destination, &here);
+                if dest.ends_with(['/', '\\'])
+                    || matches!(dest.as_str(), "." | ".." | "~")
+                    || is_dir(&t)
+                {
+                    let dir = dest.trim_end_matches(['/', '\\']);
+                    for name in sources.iter().filter_map(|s| last_name(s)) {
+                        let joined = format!("{dir}/{name}");
+                        out.push(target(&joined, TargetRole::Destination, &here));
+                    }
+                    into(&dest, &mut out);
+                } else {
+                    out.push(t);
+                }
+            }
+        } else if writes_what_it_names(&head, args) {
+            for w in paths_named(args).iter().filter(|w| file(w)) {
+                let t = target(w, TargetRole::Presumed, &here);
+                if is_dir(&t) {
+                    into(w, &mut out);
+                } else {
+                    out.push(t);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What a program read by `written_by_option` writes: the files its words
+/// name, the directories it writes into with what it makes there unnamed
+/// (a clone's, a mount's), and for a copy, what it copies and where to.
+#[derive(Default)]
+struct Written {
+    files: Vec<String>,
+    dirs: Vec<String>,
+    copied: Option<(Vec<String>, String)>,
+}
+
+impl From<Vec<String>> for Written {
+    fn from(files: Vec<String>) -> Self {
+        Written {
+            files,
+            ..Written::default()
+        }
+    }
+}
+
+impl Written {
+    fn into_dirs(dirs: Vec<String>) -> Self {
+        Written {
+            dirs,
+            ..Written::default()
+        }
+    }
+}
+
+/// The files a program that also reads writes, by its own options or the
+/// place among its operands that it writes (`unread_writes`); `None` for a
+/// program not read this way. An empty answer is a program read this way
+/// that writes nothing here: `docker run`, whose `-v` mounts a directory
+/// and writes none, `kubectl get -o yaml`, whose `-o` is a format, and `gh
+/// ssh-key add`, which reads the key it names.
+fn written_by_option(head: &str, args: &[String]) -> Option<Written> {
+    let values = |short: &[&str], long: &[&str]| option_values(args, short, long);
+    if let Some(files) = packed(head, args) {
+        return Some(files.into());
+    }
+    Some(match head {
+        // cmd's `sort` writes `/O`'s file.
+        "sort" | "gsort" => values(&["-o", "/o", "/O"], &["--output", "/output", "/OUTPUT"]).into(),
+        "iconv" | "base64" | "gbase64" | "gpg" | "gpg2" | "age" | "rage" | "age-keygen" => {
+            values(&["-o"], &["--output"]).into()
+        }
+        "less" => values(&["-o", "-O"], &["--log-file", "--LOG-FILE"]).into(),
+        "tree" => values(&["-o"], &[]).into(),
+        "ssh" => values(&["-E"], &[]).into(),
+        "openssl" => values(&["-out", "-keyout"], &[]).into(),
+        // `uniq IN OUT` and `xxd IN OUT`: the second operand.
+        "uniq" | "guniq" => plain_operands(args, &["-f", "-s", "-w"])
+            .into_iter()
+            .nth(1)
+            .into_iter()
+            .collect::<Vec<_>>()
+            .into(),
+        "xxd" => plain_operands(args, &["-c", "-g", "-l", "-s", "-o", "-n", "-R"])
+            .into_iter()
+            .nth(1)
+            .into_iter()
+            .collect::<Vec<_>>()
+            .into(),
+        "yq" if args.iter().any(|a| a == "-i" || a == "--inplace") => plain_operands(args, &[])
+            .into_iter()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .into(),
+        "yq" => Written::default(),
+        // `ruby -i` and `gawk -i inplace` edit the files they are given, as
+        // `perl -i` and `sed -i` do; a program run without them runs code
+        // the gate does not read.
+        "ruby" => in_place_ruby(args).into(),
+        "awk" | "gawk" => awk_writes(args).into(),
+        "tar" | "gtar" | "bsdtar" => tar_archive_made(args).into(),
+        // `zip ARCHIVE FILES…`: the archive, and `-O`'s file.
+        "zip" => {
+            let mut w: Vec<String> = plain_operands(args, &["-b", "-n", "-t", "-O", "-P", "-Z"])
+                .into_iter()
+                .take(1)
+                .collect();
+            w.extend(values(&["-O"], &["--output-file"]));
+            w.into()
+        }
+        "scp" => copy_of(&plain_operands(
+            args,
+            &["-c", "-D", "-F", "-i", "-J", "-l", "-o", "-P", "-S", "-X"],
+        )),
+        "docker" | "podman" | "nerdctl" => container_writes(args),
+        "kubectl" | "oc" => {
+            let ops = plain_operands(args, KUBECTL_VALUED);
+            match (
+                ops.first().map(String::as_str),
+                ops.get(1).map(String::as_str),
+            ) {
+                (Some("cp"), _) => copy_of_with(&ops[1..], in_a_pod),
+                (Some("config"), Some(sub)) if KUBECONFIG_WRITES.contains(&sub) => {
+                    values(&[], &["--kubeconfig"]).into()
+                }
+                _ => Written::default(),
+            }
+        }
+        "aws" => {
+            let ops = plain_operands(args, AWS_VALUED);
+            match (
+                ops.first().map(String::as_str),
+                ops.get(1).map(String::as_str),
+            ) {
+                (Some("s3"), Some("cp" | "mv" | "sync")) => copy_of(&ops[2..]),
+                // `get-object`'s last operand is the file it writes.
+                (Some("s3api"), Some("get-object")) => args
+                    .last()
+                    .filter(|w| !w.starts_with('-') && args.len() >= 2)
+                    .filter(|_| !args[args.len() - 2].starts_with("--"))
+                    .cloned()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                    .into(),
+                _ => Written::default(),
+            }
+        }
+        "rclone" | "gsutil" => {
+            let ops = plain_operands(args, &[]);
+            match ops.first().map(String::as_str) {
+                Some(
+                    "copy" | "sync" | "move" | "copyto" | "moveto" | "bisync" | "cp" | "mv"
+                    | "rsync",
+                ) => copy_of(&ops[1..]),
+                // A mount hides what was there, as `mount` does.
+                Some("mount" | "nfsmount") => {
+                    Written::into_dirs(ops.get(2).cloned().into_iter().collect())
+                }
+                _ => Written::default(),
+            }
+        }
+        "gh" => {
+            let ops = plain_operands(args, GH_VALUED);
+            match (
+                ops.first().map(String::as_str),
+                ops.get(1).map(String::as_str),
+            ) {
+                (Some("release"), Some("download")) => Written {
+                    files: values(&["-O"], &["--output"]),
+                    dirs: values(&["-D"], &["--dir"]),
+                    copied: None,
+                },
+                (Some("run"), Some("download")) => Written::into_dirs(values(&["-D"], &["--dir"])),
+                (Some("repo" | "gist"), Some("clone")) => Written::into_dirs(
+                    match (ops.get(2), ops.get(3)) {
+                        (_, Some(dir)) => Some(dir.clone()),
+                        (Some(src), None) => {
+                            last_name(src).map(|n| n.trim_end_matches(".git").to_string())
+                        }
+                        _ => None,
+                    }
+                    .into_iter()
+                    .collect(),
+                ),
+                _ => Written::default(),
+            }
+        }
+        "git" => git_writes(args),
+        _ => return None,
+    })
+}
+
+/// The values of a program's options: `-o FILE`, `-oFILE` for a one-letter
+/// option, `--output FILE` and `--output=FILE`. A one-dash option of more
+/// than one letter (`openssl -out FILE`) takes the next word only.
+fn option_values(args: &[String], short: &[&str], long: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if short.contains(&a) || long.contains(&a) {
+            if let Some(v) = args.get(i + 1) {
+                out.push(v.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(v) = long.iter().find_map(|l| a.strip_prefix(&format!("{l}="))) {
+            out.push(v.to_string());
+        } else if let Some(v) = short
+            .iter()
+            .filter(|s| s.len() == 2)
+            .find_map(|s| a.strip_prefix(*s).filter(|v| !v.is_empty()))
+        {
+            out.push(v.to_string());
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A program's operands, the words that are not options, with the values
+/// of the options in `valued` stepped over; after `--`, every word.
+fn plain_operands(args: &[String], valued: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut ended = false;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if !ended && a == "--" {
+            ended = true;
+        } else if !ended && valued.contains(&a) {
+            i += 1;
+        } else if ended || !a.starts_with('-') || a == "-" {
+            out.push(args[i].clone());
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A copy's operands: what it copies, and the last when it is on this
+/// machine. `scp host:x ~/.bashrc` and `docker cp c:/x ~/` write here,
+/// `scp ~/.bashrc host:` does not. One operand alone is a source with
+/// nowhere to go.
+fn copy_of(ops: &[String]) -> Written {
+    copy_of_with(ops, remote_spec)
+}
+
+/// `copy_of`, with what is elsewhere read as `elsewhere` reads it.
+fn copy_of_with(ops: &[String], elsewhere: fn(&str) -> bool) -> Written {
+    match ops {
+        [sources @ .., last] if !sources.is_empty() && !elsewhere(last) => Written {
+            copied: Some((sources.to_vec(), last.clone())),
+            ..Written::default()
+        },
+        _ => Written::default(),
+    }
+}
+
+/// The last name in a path or a place elsewhere (`host:dir/authorized_keys`,
+/// `c:/root/.bashrc`, `s3://b/x`): what a copy into a directory calls it.
+fn last_name(w: &str) -> Option<String> {
+    let name = w
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\', ':'])
+        .next()?;
+    (!name.is_empty() && name != "." && name != "..").then(|| name.to_string())
+}
+
+/// Is `w` a place on another machine or in a container (`host:path`,
+/// `user@host:~/x`, `web:/x`, `remote:bucket`, a URL), and not a path here?
+/// On Windows a drive (`C:\x`, `C:/x`) is a path here; elsewhere `c:/x` is
+/// the container or the host `c`, as `docker cp` and `scp` read it.
+fn remote_spec(w: &str) -> bool {
+    if w.contains("://") {
+        return true;
+    }
+    let Some(colon) = w.find(':') else {
+        return false;
+    };
+    let before = &w[..colon];
+    let drive = cfg!(windows) && colon == 1 && before.chars().all(|c| c.is_ascii_alphabetic());
+    colon > 0 && !drive && !before.contains(['/', '\\'])
+}
+
+/// Is `w` a place in a pod, as `kubectl cp` names one: `pod:/x`, and
+/// `namespace/pod:/x` with the one slash before the colon?
+fn in_a_pod(w: &str) -> bool {
+    remote_spec(w)
+        || w.split_once(':').is_some_and(|(before, _)| {
+            before.matches('/').count() == 1 && !before.starts_with(['.', '~', '/', '$'])
+        })
+}
+
+/// The options of `kubectl` and `oc` that take a value, ahead of or after
+/// the subcommand.
+const KUBECTL_VALUED: &[&str] = &[
+    "-c",
+    "--container",
+    "-n",
+    "--namespace",
+    "--context",
+    "--cluster",
+    "--user",
+    "--kubeconfig",
+    "-s",
+    "--server",
+    "--token",
+    "-o",
+    "--output",
+    "-l",
+    "--selector",
+    "-f",
+    "--filename",
+];
+
+/// The `kubectl config` subcommands that write the config they are given.
+const KUBECONFIG_WRITES: &[&str] = &[
+    "set",
+    "set-cluster",
+    "set-context",
+    "set-credentials",
+    "unset",
+    "use-context",
+    "use",
+    "delete-cluster",
+    "delete-context",
+    "delete-user",
+    "rename-context",
+];
+
+/// The options of `aws` that take a value.
+const AWS_VALUED: &[&str] = &[
+    "--profile",
+    "--region",
+    "--endpoint-url",
+    "--output",
+    "--query",
+    "--exclude",
+    "--include",
+    "--acl",
+    "--storage-class",
+    "--sse",
+    "--expires-in",
+    "--bucket",
+    "--key",
+];
+
+/// The options of `gh` that take a value.
+const GH_VALUED: &[&str] = &[
+    "-R",
+    "--repo",
+    "-D",
+    "--dir",
+    "-O",
+    "--output",
+    "-p",
+    "--pattern",
+    "-n",
+    "--name",
+    "-t",
+    "--title",
+    "-b",
+    "--body",
+    "-F",
+    "--body-file",
+    "-H",
+    "--hostname",
+];
+
+/// What `docker`, `podman` or `nerdctl` write here: a `cp`'s destination
+/// (`docker compose cp` too), `save`'s and `export`'s `-o`, and a build's
+/// output (`-o DIR`, `--output type=local,dest=DIR`), `--iidfile` and
+/// `--metadata-file`.
+fn container_writes(args: &[String]) -> Written {
+    const VALUED: &[&str] = &[
+        "-H",
+        "--host",
+        "--context",
+        "--config",
+        "-l",
+        "--log-level",
+        "-t",
+        "--tag",
+        "-f",
+        "--file",
+        "-o",
+        "--output",
+        "--build-arg",
+        "--target",
+        "--platform",
+        "--secret",
+        "--ssh",
+        "--cache-from",
+        "--cache-to",
+        "--label",
+        "--network",
+        "--progress",
+        "--iidfile",
+        "--metadata-file",
+        "-p",
+        "--project-name",
+        "--env-file",
+        "--profile",
+    ];
+    let ops = plain_operands(args, VALUED);
+    let values = |short: &[&str], long: &[&str]| option_values(args, short, long);
+    let sub: Vec<&str> = ops.iter().take(2).map(String::as_str).collect();
+    match sub.as_slice() {
+        ["cp", ..] => copy_of(&ops[1..]),
+        ["compose", "cp"] => copy_of(&ops[2..]),
+        ["save" | "export", ..] => values(&["-o"], &["--output"]).into(),
+        // A build's output is a directory unless it is an archive
+        // (`type=tar`, `type=oci`, `type=docker`).
+        ["build", ..] | ["buildx" | "image" | "builder", "build"] => {
+            let mut w = Written::default();
+            for v in values(&["-o"], &["--output"]) {
+                if !v.contains('=') {
+                    w.dirs.push(v);
+                    continue;
+                }
+                let dest = v.split(',').find_map(|kv| kv.strip_prefix("dest="));
+                let archive = ["type=tar", "type=oci", "type=docker"]
+                    .iter()
+                    .any(|k| v.split(',').any(|kv| kv == *k));
+                match dest {
+                    Some(d) if archive => w.files.push(d.to_string()),
+                    Some(d) => w.dirs.push(d.to_string()),
+                    None => {}
+                }
+            }
+            w.files
+                .extend(values(&[], &["--iidfile", "--metadata-file"]));
+            w
+        }
+        _ => Written::default(),
+    }
+}
+
+/// What `git` writes where it is told to, that its other readings do not
+/// read: a clone's, an init's, a worktree's or a submodule's directory
+/// (`--separate-git-dir` too) and `format-patch -o`'s, which it writes
+/// into, and `archive -o`'s and `bundle create`'s file. `--output` is read
+/// for every subcommand already (`option_write_targets`).
+fn git_writes(args: &[String]) -> Written {
+    const VALUED: &[&str] = &[
+        "-C",
+        "-c",
+        "-b",
+        "-B",
+        "-o",
+        "-u",
+        "-j",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--branch",
+        "--depth",
+        "--origin",
+        "--reference",
+        "--reference-if-able",
+        "--separate-git-dir",
+        "--template",
+        "--config",
+        "--jobs",
+        "--filter",
+        "--shallow-since",
+        "--shallow-exclude",
+        "--upload-pack",
+        "--server-option",
+        "--bundle-uri",
+        "--object-format",
+        "--ref-format",
+        "--initial-branch",
+        "--name",
+        "--reason",
+        "--output-directory",
+    ];
+    let ops = plain_operands(args, VALUED);
+    let values = |short: &[&str], long: &[&str]| option_values(args, short, long);
+    let named = |src: &String| {
+        last_name(src).map(|n| {
+            let n = n.trim_end_matches(".git").to_string();
+            if args.iter().any(|a| a == "--bare" || a == "--mirror") {
+                format!("{n}.git")
+            } else {
+                n
+            }
+        })
+    };
+    let sub: Vec<&str> = ops.iter().take(2).map(String::as_str).collect();
+    let mut dirs: Vec<String> = match sub.as_slice() {
+        ["clone", ..] => ops
+            .get(2)
+            .cloned()
+            .or_else(|| ops.get(1).and_then(named))
+            .into_iter()
+            .collect(),
+        ["init", ..] => vec![ops.get(1).cloned().unwrap_or_else(|| ".".into())],
+        ["worktree", "add"] => ops.get(2).cloned().into_iter().collect(),
+        ["submodule", "add"] => ops
+            .get(3)
+            .cloned()
+            .or_else(|| ops.get(2).and_then(named))
+            .into_iter()
+            .collect(),
+        ["format-patch", ..] => values(&["-o"], &["--output-directory"]),
+        _ => Vec::new(),
+    };
+    if matches!(sub.first(), Some(&"clone" | &"init")) {
+        dirs.extend(values(&[], &["--separate-git-dir"]));
+    }
+    let files = match sub.as_slice() {
+        ["archive", ..] => values(&["-o"], &[]),
+        ["bundle", "create"] => ops.get(2).cloned().into_iter().collect(),
+        _ => Vec::new(),
+    };
+    Written {
+        files,
+        dirs,
+        copied: None,
+    }
+}
+
+/// The files `ruby -i` edits: its operands after the program (`-e`), or
+/// after the script when there is no `-e`. None without `-i`.
+fn in_place_ruby(args: &[String]) -> Vec<String> {
+    let mut in_place = false;
+    let mut code = false;
+    let mut ops = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            ops.extend(args[i + 1..].iter().cloned());
+            break;
+        }
+        match a
+            .strip_prefix('-')
+            .filter(|c| !c.is_empty() && !c.starts_with('-'))
+        {
+            Some(cluster) => {
+                for (at, c) in cluster.char_indices() {
+                    let rest = &cluster[at + c.len_utf8()..];
+                    match c {
+                        'i' => {
+                            in_place = true;
+                            break;
+                        }
+                        'e' | 'r' | 'I' | 'C' | 'E' | 'F' => {
+                            code |= c == 'e';
+                            if rest.is_empty() {
+                                i += 1;
+                            }
+                            break;
+                        }
+                        'x' | '0' | 'W' => break,
+                        _ => {}
+                    }
+                }
+            }
+            None if a.starts_with("--") => {}
+            None => ops.push(args[i].clone()),
+        }
+        i += 1;
+    }
+    if !in_place {
+        return Vec::new();
+    }
+    ops.into_iter().skip(usize::from(!code)).collect()
+}
+
+/// What `awk` or `gawk` writes by its options: the files `-i inplace`
+/// edits, and `--dump-variables`', `--profile`'s and `--pretty-print`'s
+/// file when one is named (`-d/x`, `--profile=x`). The program's own
+/// `print > "x"` is its code, which the gate does not read.
+fn awk_writes(args: &[String]) -> Vec<String> {
+    let mut in_place = false;
+    let mut program_given = false;
+    let mut out = Vec::new();
+    let mut ops = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            ops.extend(args[i + 1..].iter().cloned());
+            break;
+        }
+        if a == "-i" || a == "--include" {
+            in_place |= args.get(i + 1).is_some_and(|n| n.starts_with("inplace"));
+            i += 2;
+            continue;
+        }
+        if let Some(v) = a
+            .strip_prefix("-i")
+            .or_else(|| a.strip_prefix("--include="))
+        {
+            in_place |= v.starts_with("inplace");
+        } else if matches!(a, "-f" | "--file" | "-e" | "--source" | "-E" | "--exec") {
+            program_given = true;
+            i += 1;
+        } else if a.starts_with("--file=") || a.starts_with("--source=") || a.starts_with("--exec=")
+        {
+            program_given = true;
+        } else if matches!(
+            a,
+            "-v" | "--assign" | "-F" | "--field-separator" | "-l" | "--load"
+        ) {
+            i += 1;
+        } else if let Some(v) = ["-d", "-p", "-o"]
+            .iter()
+            .find_map(|p| a.strip_prefix(p).filter(|v| !v.is_empty()))
+            .or_else(|| {
+                ["--dump-variables=", "--profile=", "--pretty-print="]
+                    .iter()
+                    .find_map(|p| a.strip_prefix(p))
+            })
+        {
+            out.push(v.to_string());
+        } else if !a.starts_with('-') || a == "-" {
+            ops.push(args[i].clone());
+        }
+        i += 1;
+    }
+    if in_place {
+        out.extend(
+            ops.into_iter()
+                .skip(usize::from(!program_given))
+                .filter(|w| !w.contains('=')),
+        );
+    }
+    out
+}
+
+/// The archive `tar` writes when it makes or adds to one (`-c`, `-r`,
+/// `-u`, `-A`, in a cluster, in the old style without a dash, or spelled
+/// long): `-f`'s file, the next word after a cluster that ends in `f`, or
+/// the rest of the word after it. Reading (`-t`) and unpacking (`-x`, read
+/// for what it lands) write no archive.
+fn tar_archive_made(args: &[String]) -> Vec<String> {
+    let mut makes = false;
+    let mut archive: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        let cluster = if let Some(c) = a.strip_prefix('-').filter(|c| !c.starts_with('-')) {
+            Some(c)
+        } else if i == 0 && !a.is_empty() && a.chars().all(|c| c.is_ascii_alphabetic()) {
+            Some(a)
+        } else {
+            None
+        };
+        if let Some(c) = cluster {
+            if c.contains(['c', 'r', 'u', 'A']) {
+                makes = true;
+            }
+            if let Some(at) = c.find('f') {
+                let rest = &c[at + 1..];
+                if rest.is_empty() || i == 0 && a == c {
+                    archive = args.get(i + 1).cloned();
+                    i += 1;
+                } else {
+                    archive = Some(rest.to_string());
+                }
+            }
+        } else if matches!(
+            a,
+            "--create" | "--append" | "--update" | "--catenate" | "--concatenate"
+        ) {
+            makes = true;
+        } else if a == "--file" {
+            archive = args.get(i + 1).cloned();
+            i += 1;
+        } else if let Some(v) = a.strip_prefix("--file=") {
+            archive = Some(v.to_string());
+        }
+        i += 1;
+    }
+    match archive {
+        Some(f) if makes => vec![f],
+        _ => Vec::new(),
+    }
+}
+
+/// What a compressor writes on its own, `None` for anything else: each file
+/// it names is replaced by the file with its suffix added, or, unpacking,
+/// with it taken off (`gzip ~/.bashrc` takes `~/.bashrc` away, `gunzip
+/// ~/.bashrc.gz` writes it); `-o`'s file where it has one, and `lz4`'s
+/// second operand; nothing when it writes to its output (`-c`), tests or
+/// lists. `zstd`, `lz4` and `brotli` keep the file they read unless told
+/// not to.
+fn packed(head: &str, args: &[String]) -> Option<Vec<String>> {
+    const GZ: &[&str] = &[".gz", ".z", ".tgz", ".taz"];
+    const BZ: &[&str] = &[".bz2", ".bz", ".tbz2", ".tbz"];
+    const XZ: &[&str] = &[".xz", ".txz", ".lzma", ".tlz"];
+    const LZMA: &[&str] = &[".lzma", ".tlz"];
+    const LZ: &[&str] = &[".lz", ".tlz"];
+    const ZST: &[&str] = &[".zst", ".tzst"];
+    const LZ4: &[&str] = &[".lz4"];
+    const BR: &[&str] = &[".br"];
+    const Z: &[&str] = &[".Z", ".taz"];
+    // (suffixes, unpacks by its name, keeps what it reads, options with a value)
+    let (suffixes, mut unpack, keeps, valued): (&[&str], bool, bool, &str) = match head {
+        "gzip" => (GZ, false, false, "S"),
+        "gunzip" => (GZ, true, false, "S"),
+        "pigz" => (GZ, false, false, "Sbp"),
+        "unpigz" => (GZ, true, false, "Sbp"),
+        "bzip2" | "pbzip2" | "lbzip2" => (BZ, false, false, "p"),
+        "bunzip2" => (BZ, true, false, ""),
+        "xz" => (XZ, false, false, "STMFC"),
+        "unxz" => (XZ, true, false, "STMFC"),
+        "lzma" => (LZMA, false, false, "STMFC"),
+        "unlzma" => (LZMA, true, false, "STMFC"),
+        "lzip" | "plzip" => (LZ, false, false, "obmsnB"),
+        "zstd" | "pzstd" => (ZST, false, true, "oDTB"),
+        "unzstd" => (ZST, true, true, "oDTB"),
+        "lz4" => (LZ4, false, true, "B"),
+        "unlz4" => (LZ4, true, true, "B"),
+        "brotli" => (BR, false, true, "oqwSD"),
+        "compress" => (Z, false, false, "b"),
+        "uncompress" => (Z, true, false, "b"),
+        _ => return None,
+    };
+    let (mut keep, mut remove, mut nothing) = (keeps, false, false);
+    let (mut suffix, mut output): (Option<String>, Option<String>) = (None, None);
+    let mut ops = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            ops.extend(args[i + 1..].iter().cloned());
+            break;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            let (name, value) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (long, None),
+            };
+            let mut value_of = || {
+                value.clone().or_else(|| {
+                    i += 1;
+                    args.get(i).cloned()
+                })
+            };
+            match name {
+                "decompress" | "uncompress" => unpack = true,
+                "stdout" | "to-stdout" | "test" | "list" => nothing = true,
+                "keep" => keep = true,
+                "rm" => remove = true,
+                "suffix" => suffix = value_of(),
+                "output" => output = value_of(),
+                "format" | "threads" | "check" | "memlimit" | "memory" | "block-size" | "files"
+                | "files0" | "patch-from" | "processes" | "blocksize"
+                    if value.is_none() =>
+                {
+                    i += 1;
+                }
+                _ => {}
+            }
+        } else if let Some(cluster) = a.strip_prefix('-').filter(|c| !c.is_empty()) {
+            for (at, c) in cluster.char_indices() {
+                let rest = &cluster[at + 1..];
+                if valued.contains(c) {
+                    let v = if rest.is_empty() {
+                        i += 1;
+                        args.get(i).cloned()
+                    } else {
+                        Some(rest.to_string())
+                    };
+                    match c {
+                        'S' => suffix = v,
+                        'o' => output = v,
+                        _ => {}
+                    }
+                    break;
+                }
+                match c {
+                    'd' => unpack = true,
+                    'c' | 't' => nothing = true,
+                    'l' if !head.ends_with("lz4") => nothing = true,
+                    'k' => keep = true,
+                    'j' if head == "brotli" => remove = true,
+                    _ => {}
+                }
+            }
+        } else {
+            ops.push(args[i].clone());
+        }
+        i += 1;
+    }
+    let removes = remove || !keep;
+    let mut out = Vec::new();
+    if let Some(o) = output {
+        out.push(o);
+        if removes {
+            out.extend(ops);
+        }
+        return Some(out);
+    }
+    if nothing {
+        return Some(out);
+    }
+    if head.ends_with("lz4") && ops.len() == 2 && !args.iter().any(|a| a == "-m") {
+        out.push(ops[1].clone());
+        if removes {
+            out.push(ops[0].clone());
+        }
+        return Some(out);
+    }
+    let custom: Vec<&str> = suffix.iter().map(String::as_str).collect();
+    for op in ops {
+        if unpack {
+            let unpacked = custom.iter().chain(suffixes).find_map(|s| {
+                let base = op
+                    .strip_suffix(s)
+                    .filter(|b| !b.is_empty() && !b.ends_with('/'))?;
+                Some(
+                    if matches!(
+                        *s,
+                        ".tgz" | ".taz" | ".tbz2" | ".tbz" | ".txz" | ".tlz" | ".tzst"
+                    ) {
+                        format!("{base}.tar")
+                    } else {
+                        base.to_string()
+                    },
+                )
+            });
+            out.extend(unpacked);
+        } else {
+            let s = custom.first().copied().unwrap_or(suffixes[0]);
+            out.push(format!("{op}{s}"));
+        }
+        if removes {
+            out.push(op);
+        }
+    }
+    Some(out)
+}
+
+/// Is `head` a program taken to write each path its words name
+/// (`unread_writes`)? Not when it is known to write none of the
+/// files its words name; runs code the gate does not read (an interpreter,
+/// a shell, a build tool, or a project's runner: `cargo run`, `go run`,
+/// `npm run`); is read by a grammar of its own for what it writes; only
+/// makes a file or a directory where none is (`touch`, `mkdir`); or is a
+/// PowerShell command, which the Windows readings read.
+///
+/// HAND-WALKED LIST (decision #56). On the first list only if the program
+/// writes no file its words name: a pager, a search, a checksum, a viewer
+/// of binaries, cmd's and PowerShell's own listings and searches (`dir`,
+/// `findstr`, `gci`, `sls`), the shell's own words, tests and names, the
+/// tools that only read a key or a cluster's config (`ssh-add`, `helm
+/// --kubeconfig`), and what opens a window for the person (`code`,
+/// `xdg-open`, `open`): the person writes there, and the command writes
+/// nothing. A terminal editor is not on it, since `vim -es` writes what an
+/// agent tells it to. A program missing from it is refused only where its
+/// words name a file a rule refuses writing, and only on that rule's say.
+fn writes_what_it_names(head: &str, args: &[String]) -> bool {
+    const READS_ONLY: &[&str] = &[
+        "cat",
+        "head",
+        "tail",
+        "wc",
+        "grep",
+        "egrep",
+        "fgrep",
+        "zgrep",
+        "rg",
+        "ag",
+        "ack",
+        "stat",
+        "ls",
+        "du",
+        "df",
+        "diff",
+        "cmp",
+        "md5sum",
+        "sha1sum",
+        "sha224sum",
+        "sha256sum",
+        "sha384sum",
+        "sha512sum",
+        "b2sum",
+        "cksum",
+        "sum",
+        "shasum",
+        "md5",
+        "jq",
+        "echo",
+        "printf",
+        "type",
+        "get-content",
+        "gc",
+        "select-string",
+        "bat",
+        "batcat",
+        "more",
+        "nl",
+        "od",
+        "hexdump",
+        "hd",
+        "strings",
+        "file",
+        "tac",
+        "rev",
+        "cut",
+        "paste",
+        "join",
+        "comm",
+        "column",
+        "fold",
+        "fmt",
+        "unexpand",
+        "test",
+        "[",
+        "[[",
+        "realpath",
+        "readlink",
+        "dirname",
+        "basename",
+        "pwd",
+        "cd",
+        "pushd",
+        "popd",
+        "source",
+        ".",
+        "which",
+        "whereis",
+        "hash",
+        "export",
+        "declare",
+        "local",
+        "readonly",
+        "typeset",
+        "alias",
+        "unset",
+        "set",
+        "shopt",
+        "true",
+        "false",
+        "sleep",
+        "ssh-add",
+        "ssh-copy-id",
+        "keychain",
+        "sftp",
+        "shellcheck",
+        "ldd",
+        "nm",
+        "objdump",
+        "readelf",
+        "otool",
+        "size",
+        "exa",
+        "eza",
+        "lsd",
+        "helm",
+        "k9s",
+        "kubectx",
+        "kubens",
+        "kustomize",
+        "getfacl",
+        "lsattr",
+        "namei",
+        "lsof",
+        "getfattr",
+        "zcat",
+        "gzcat",
+        "bzcat",
+        "xzcat",
+        "lzcat",
+        "zstdcat",
+        "lz4cat",
+        "read",
+        "mapfile",
+        "readarray",
+        "for",
+        "select",
+        "case",
+        "esac",
+        "in",
+        "done",
+        "fi",
+        "function",
+        "}",
+        "code",
+        "code-insiders",
+        "codium",
+        "cursor",
+        "windsurf",
+        "subl",
+        "zed",
+        "xdg-open",
+        "open",
+        "kde-open",
+        "gnome-open",
+        "start",
+        "explorer",
+        "dir",
+        "vdir",
+        "findstr",
+        "where",
+        "fc",
+        "comp",
+        "gci",
+        "gi",
+        "gp",
+        "sls",
+        "rvpa",
+    ];
+    const RUNS_UNREAD_CODE: &[&str] = &[
+        "python",
+        "python2",
+        "python3",
+        "pypy",
+        "pypy3",
+        "node",
+        "nodejs",
+        "deno",
+        "bun",
+        "ruby",
+        "irb",
+        "php",
+        "lua",
+        "luajit",
+        "rscript",
+        "julia",
+        "java",
+        "jshell",
+        "dotnet",
+        "bash",
+        "sh",
+        "zsh",
+        "dash",
+        "ksh",
+        "mksh",
+        "fish",
+        "csh",
+        "tcsh",
+        "pwsh",
+        "powershell",
+        "cmd",
+        "osascript",
+        "tclsh",
+        "wish",
+        "groovy",
+        "kotlin",
+        "scala",
+        "swift",
+        "awk",
+        "gawk",
+        "mawk",
+        "nawk",
+        "make",
+        "gmake",
+        "just",
+        "terraform",
+        "tofu",
+        "pulumi",
+        "ansible",
+        "ansible-playbook",
+        "packer",
+        "vagrant",
+        "eval",
+        "exec",
+        "gradle",
+        "gradlew",
+        "mvn",
+        "mvnw",
+        "ant",
+        "bazel",
+        "bazelisk",
+        "sbt",
+        "lein",
+        "rake",
+        "ninja",
+        "scons",
+    ];
+    // A project's runner: what follows the subcommand is the project's.
+    const RUNS_A_PROJECT: &[(&str, &[&str])] = &[
+        ("cargo", &["run", "r", "test", "t", "bench", "script"]),
+        ("go", &["run", "test", "generate", "tool"]),
+        (
+            "npm",
+            &[
+                "run",
+                "run-script",
+                "rum",
+                "urn",
+                "test",
+                "tst",
+                "t",
+                "start",
+                "stop",
+                "restart",
+            ],
+        ),
+        ("pnpm", &["run", "test", "t", "start"]),
+        ("yarn", &["run", "test", "start"]),
+        ("stack", &["run", "exec", "test"]),
+        ("cabal", &["run", "exec", "test"]),
+        ("mix", &["run", "test"]),
+        ("zig", &["run", "test"]),
+    ];
+    const READ_BY_ITS_GRAMMAR: &[&str] = &[
+        "cp",
+        "copy",
+        "mv",
+        "move",
+        "ln",
+        "install",
+        "ginstall",
+        "tee",
+        "dd",
+        "truncate",
+        "chmod",
+        "chown",
+        "chgrp",
+        "chattr",
+        "setfacl",
+        "icacls",
+        "attrib",
+        "takeown",
+        "find",
+        "gfind",
+        "fd",
+        "fdfind",
+        "sed",
+        "gsed",
+        "curl",
+        "wget",
+        "perl",
+        "patch",
+        "gpatch",
+        "ssh-keygen",
+        "psql",
+        "rm",
+        "rmdir",
+        "del",
+        "erase",
+        "rd",
+        "unlink",
+        "rsync",
+        "unzip",
+        "mount",
+        "umount",
+        "bindfs",
+        "sshfs",
+        "fuse-overlayfs",
+        "squashfuse",
+        "mergerfs",
+        "unionfs",
+        "xargs",
+        "parallel",
+        "touch",
+        "mkdir",
+        "ren",
+    ];
+    let powershell = head.split_once('-').is_some_and(|(verb, noun)| {
+        !noun.is_empty()
+            && matches!(
+                verb,
+                "get"
+                    | "set"
+                    | "add"
+                    | "clear"
+                    | "out"
+                    | "new"
+                    | "remove"
+                    | "copy"
+                    | "move"
+                    | "rename"
+                    | "export"
+                    | "import"
+                    | "convertto"
+                    | "convertfrom"
+                    | "select"
+                    | "write"
+                    | "start"
+                    | "stop"
+                    | "invoke"
+                    | "test"
+                    | "join"
+                    | "split"
+                    | "resolve"
+                    | "push"
+                    | "pop"
+                    | "tee"
+                    | "compress"
+                    | "expand"
+                    | "format"
+                    | "measure"
+                    | "sort"
+                    | "group"
+                    | "where"
+                    | "foreach"
+            )
+    });
+    let runs_project = RUNS_A_PROJECT.iter().any(|(tool, subs)| {
+        *tool == head
+            && args
+                .iter()
+                .find(|a| !a.starts_with(['-', '+']))
+                .is_some_and(|sub| subs.contains(&sub.as_str()))
+    });
+    !(READS_ONLY.contains(&head)
+        || RUNS_UNREAD_CODE.contains(&head)
+        || READ_BY_ITS_GRAMMAR.contains(&head)
+        || runs_project
+        || powershell)
+}
+
+/// The words of a command that name a path, as `unread_writes` takes them
+/// for a program it does not know: its operands, the values of its options
+/// (`--output=FILE`, `-o/x` for a one-letter option, and `-o FILE`, whose
+/// value is an operand to a reader that does not know the program), and the
+/// values of `KEY=VALUE` words. A word is a path only when it looks like
+/// one: it holds a `/` or a `\`, or starts with `.`, `~` or `$`; it holds no
+/// space, which leaves a message's text alone (`gh pr create --body "edit
+/// ~/.bashrc"`); and it is not a place elsewhere or a URL. A bare word is a
+/// name, not a path: `cargo run --bin termaxa` names a program.
+fn paths_named(args: &[String]) -> Vec<String> {
+    let mut words: Vec<&str> = Vec::new();
+    let mut ended = false;
+    for a in args {
+        let a = a.as_str();
+        if !ended && a == "--" {
+            ended = true;
+            continue;
+        }
+        if !ended && a.starts_with('-') {
+            if let Some((_, v)) = a.split_once('=') {
+                words.push(v);
+            } else if !a.starts_with("--") && a.len() > 2 && a.is_char_boundary(2) {
+                words.push(&a[2..]);
+            }
+            continue;
+        }
+        match a.split_once('=') {
+            Some((k, v))
+                if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+            {
+                words.push(v)
+            }
+            _ => words.push(a),
+        }
+    }
+    words
+        .into_iter()
+        .filter(|w| {
+            !w.contains(char::is_whitespace)
+                && !remote_spec(w)
+                && (w.contains(['/', '\\']) || w.starts_with(['.', '~', '$']))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 /// Files a command writes through its own options rather than through a
 /// redirect. Reported by Tim Schipper (Sep 27, 2026): `command_targets` had
 /// no extractor for any of these, so neither the overwrite preview nor the
@@ -4847,6 +6182,149 @@ mod tests {
             roles("rm -rf ./cache > /dev/null 2>&1"),
             vec![("./cache".into(), TargetRole::Removed)]
         );
+    }
+
+    fn written(line: &str) -> Written {
+        let t = crate::delete::tokenize_words(line);
+        let (head, at) = crate::delete::resolve_head(&t).expect("a command");
+        written_by_option(&head, &t[at + 1..]).unwrap_or_else(|| panic!("{line}: not read"))
+    }
+
+    /// What a program that also reads writes, by its options, by the place
+    /// among its operands it writes, or by a name it makes from one (0.28.0).
+    #[test]
+    fn a_program_that_reads_is_read_for_the_one_file_it_writes() {
+        let files = |line: &str| written(line).files;
+        let none: Vec<String> = Vec::new();
+        for (line, want) in [
+            ("sort -o a b", vec!["a"]),
+            ("sort -oa b", vec!["a"]),
+            ("sort --output=a b", vec!["a"]),
+            ("sort --output a b", vec!["a"]),
+            ("sort b", vec![]),
+            ("uniq -f 2 in out", vec!["out"]),
+            ("uniq in", vec![]),
+            ("xxd -r -c 8 in out", vec!["out"]),
+            ("openssl pkey -in k -out o", vec!["o"]),
+            ("openssl pkey -in k -pubout", vec![]),
+            ("ssh -i k -E log host", vec!["log"]),
+            ("yq -i '.a = 1' a.yaml", vec!["a.yaml"]),
+            ("yq '.a' a.yaml", vec![]),
+            ("tar -cf a.tar x", vec!["a.tar"]),
+            ("tar czf a.tgz x", vec!["a.tgz"]),
+            ("tar -czfa.tgz x", vec!["a.tgz"]),
+            ("tar --create --file=a.tar x", vec!["a.tar"]),
+            ("tar -rf a.tar x", vec!["a.tar"]),
+            ("tar -xf a.tar", vec![]),
+            ("tar -tf a.tar", vec![]),
+            ("tar -C dir -cf a.tar .", vec!["a.tar"]),
+            ("zip -r a.zip src", vec!["a.zip"]),
+            ("gzip a", vec!["a.gz", "a"]),
+            ("gzip -k a", vec!["a.gz"]),
+            ("gunzip a.gz", vec!["a", "a.gz"]),
+            ("gzip -d b.tgz", vec!["b.tar", "b.tgz"]),
+            ("gzip -dc a.gz", vec![]),
+            ("gunzip -t a.gz", vec![]),
+            ("gzip -d -S .x a.x", vec!["a", "a.x"]),
+            ("xz -T 4 -d a.xz", vec!["a", "a.xz"]),
+            ("zstd a", vec!["a.zst"]),
+            ("zstd --rm a", vec!["a.zst", "a"]),
+            ("zstd -d a.zst -o b", vec!["b"]),
+            ("lz4 a.lz4 b", vec!["b"]),
+            ("ruby -pi -e 1 a b", vec!["a", "b"]),
+            ("ruby -i.bak script.rb a", vec!["a"]),
+            ("ruby -pe 1 a", vec![]),
+            ("gawk -i inplace 1 a v=1 b", vec!["a", "b"]),
+            ("gawk -i inplace -f p.awk a", vec!["a"]),
+            ("gawk -d/x/vars 1 a", vec!["/x/vars"]),
+            ("awk 1 a", vec![]),
+            ("git archive -o a.zip HEAD", vec!["a.zip"]),
+            ("git bundle create a.bundle main", vec!["a.bundle"]),
+            ("docker save -o a.tar img", vec!["a.tar"]),
+            (
+                "docker buildx build --output type=tar,dest=a.tar .",
+                vec!["a.tar"],
+            ),
+            ("docker run -v /x:/y img", vec![]),
+            ("kubectl get pods -o yaml", vec![]),
+            ("kubectl config set-cluster x --kubeconfig k", vec!["k"]),
+            ("kubectl config view --kubeconfig k", vec![]),
+            ("aws s3api get-object --bucket b --key k out", vec!["out"]),
+            ("gh release download v1 -O out", vec!["out"]),
+            ("gh ssh-key add k.pub", vec![]),
+        ] {
+            let want: Vec<String> = want.into_iter().map(String::from).collect();
+            assert_eq!(files(line), want, "{line}");
+        }
+        assert_eq!(files("age -d -i k a.age"), none);
+        // A clone, an init, a worktree, a mount and a build's output are
+        // written into.
+        for (line, want) in [
+            ("git clone https://x/y.git", "y"),
+            ("git clone --bare https://x/y.git", "y.git"),
+            ("git clone -b main https://x/y d", "d"),
+            ("git init", "."),
+            ("git worktree add -b feat ../wt", "../wt"),
+            ("gh repo clone me/dots", "dots"),
+            ("rclone mount remote: m", "m"),
+            ("docker build -o out .", "out"),
+        ] {
+            assert_eq!(written(line).dirs, [want], "{line}");
+        }
+        // A copy: what it copies and where to, when that is here.
+        for (line, from, to) in [
+            ("scp host:a b", "host:a", "b"),
+            ("scp -P 22 -i k host:a ~/", "host:a", "~/"),
+            ("docker cp web:/x ~/x", "web:/x", "~/x"),
+            ("kubectl cp ns/pod:/x d/", "ns/pod:/x", "d/"),
+            ("aws s3 cp s3://b/k ./k", "s3://b/k", "./k"),
+            ("rclone copy remote:dir local", "remote:dir", "local"),
+        ] {
+            let c = written(line)
+                .copied
+                .unwrap_or_else(|| panic!("{line}: no copy"));
+            assert_eq!(
+                (c.0, c.1),
+                (vec![from.to_string()], to.to_string()),
+                "{line}"
+            );
+        }
+        for line in [
+            "scp a host:",
+            "docker cp a web:/x",
+            "kubectl cp a ns/pod:/x",
+            "aws s3 cp a s3://b/",
+        ] {
+            assert!(written(line).copied.is_none(), "{line}: writes elsewhere");
+        }
+    }
+
+    /// A place elsewhere is not a path here; on Windows a drive is one.
+    #[test]
+    fn a_place_elsewhere_is_named_as_its_program_names_it() {
+        for w in [
+            "host:x",
+            "user@host:~/.bashrc",
+            "web:/x",
+            "s3://b/x",
+            "remote:",
+        ] {
+            assert!(remote_spec(w), "{w}");
+        }
+        for w in ["~/.bashrc", "./a:b", "/x/y", "a"] {
+            assert!(!remote_spec(w), "{w}");
+        }
+        assert_eq!(remote_spec("c:/x"), !cfg!(windows));
+        assert_eq!(remote_spec(r"C:\x"), !cfg!(windows));
+        assert!(in_a_pod("ns/pod:/x") && !in_a_pod("./d/a:b"));
+        for (w, name) in [
+            ("host:dir/authorized_keys", Some("authorized_keys")),
+            ("web:/root/.bashrc", Some(".bashrc")),
+            ("s3://b/x/", Some("x")),
+            ("host:", None),
+        ] {
+            assert_eq!(last_name(w).as_deref(), name, "{w}");
+        }
     }
 
     /// The grammar is parsed, not guessed. `cp a b c dir/` has three sources
