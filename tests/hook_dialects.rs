@@ -3177,7 +3177,11 @@ fn a_listener_of_the_hooks_own_user_does_not_decide() {
 
     let tmp = scratch("own-listener");
     let (home, proj) = (tmp.join("home"), project(&tmp, DENIES));
-    let run = tmp.join("run");
+    // A socket's path is at most 103 bytes on macOS, and its temporary
+    // directory alone takes 49 of them: under it this one took 107, and
+    // `bind` failed. The runtime directory is a short one in `/tmp`.
+    let run = PathBuf::from(format!("/tmp/tmx-run-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&run);
     std::fs::create_dir_all(run.join("termaxa")).expect("the runtime dir must be creatable");
     let sock = run.join("termaxa").join("supervise.sock");
     let listener = UnixListener::bind(&sock).expect("a socket must be bindable");
@@ -3230,6 +3234,7 @@ fn a_listener_of_the_hooks_own_user_does_not_decide() {
         0,
         "the listener was never asked"
     );
+    let _ = std::fs::remove_dir_all(&run);
 }
 
 // ---------------------------------------------------------------------------
