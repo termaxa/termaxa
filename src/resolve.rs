@@ -242,6 +242,14 @@ pub enum TargetRole {
     /// has the hook config as committed and no untracked policy. So only a
     /// rule on the floor is asked about a stashed file (`path_rule_for`).
     Stashed,
+    /// Its permissions, owner or attributes changed, what it holds kept:
+    /// `chmod`, `chown`, `chgrp`, `chattr`, `setfacl`, `icacls`, `attrib`,
+    /// `takeown`. A rule that guards a file's contents has nothing to say;
+    /// a rule on the floor does, because a gate that cannot be run, or a
+    /// hook config its harness cannot read, is gone as surely as one
+    /// deleted (`path_rule_for`). Read since 0.28.0: `chmod -x` on the
+    /// gate's own file was asked by the default and ran in observe mode.
+    Changed,
 }
 
 impl TargetRole {
@@ -259,6 +267,7 @@ impl TargetRole {
             TargetRole::Removed => "removed",
             TargetRole::Reverted => "put back as committed",
             TargetRole::Stashed => "taken into a stash",
+            TargetRole::Changed => "its permissions changed",
         }
     }
 
@@ -269,6 +278,7 @@ impl TargetRole {
                 | TargetRole::Removed
                 | TargetRole::Reverted
                 | TargetRole::Stashed
+                | TargetRole::Changed
         )
     }
 }
@@ -357,6 +367,20 @@ impl ResolvedTarget {
 /// read. That is the same mistake as matching a path rule against a
 /// command's source, which shipped once already.
 pub fn command_targets(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
+    targets_of(crate::shell::split_segments_deep(segment), ctx)
+}
+
+/// What the segment itself names, without the commands nested in it (a
+/// `$(…)`, a function's body, a wrapper's string): each of those is a
+/// segment of its own, judged with its own rules (`command_contents`).
+fn own_targets(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
+    let mut segs = crate::shell::split_segments_deep(segment);
+    segs.truncate(1);
+    targets_of(segs, ctx)
+}
+
+/// `command_targets` over segments already split.
+fn targets_of(segs: Vec<crate::shell::Segment>, ctx: &EvalContext) -> Vec<ResolvedTarget> {
     // Each segment resolves where it runs: a redirect where every `cd`
     // before it left the shell, the command's own operands there too, and
     // a git command's after its `-C`. Read against the line's first
@@ -367,7 +391,7 @@ pub fn command_targets(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> 
     // target it always did.
     let mut out: Vec<(String, TargetRole, usize, bool, bool)> = Vec::new();
     let mut contexts: Vec<(EvalContext, EvalContext)> = Vec::new();
-    for seg in crate::shell::split_segments_deep(segment) {
+    for seg in segs {
         let k = contexts.len();
         contexts.push((ctx.for_segment(&seg), ctx.for_operands(&seg)));
         let mut add = |raw: String, role: TargetRole, operand: bool, appends: bool| {
@@ -412,6 +436,8 @@ pub fn command_targets(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> 
             "tee" => tee_targets(args),
             "dd" => dd_targets(args),
             "truncate" => truncate_targets(args),
+            "chmod" | "chown" | "chgrp" | "chattr" | "setfacl" | "icacls" | "attrib"
+            | "takeown" => permission_targets(&head, args),
             _ => Vec::new(),
         };
         // `tee -a` adds to its files, as `>>` does.
@@ -468,8 +494,10 @@ pub fn command_targets(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> 
 ///   and `dir/b`; a glob is what it matches on disk; a name held in a
 ///   variable is not known and is left out.
 /// - **A tree** is read off the disk (`delete::files_under`, under the
-///   delete preview's budget), and only for what it changes in the project
-///   and in the agent configuration under the user's home. A tree copied or
+///   delete preview's budget), and only for what it changes in the project,
+///   in the agent configuration under the user's home, and (since 0.28.0)
+///   in the directories that hold the gate's own files (`delete::gate_dirs`).
+///   A tree copied or
 ///   deleted anywhere else holds `.claude/settings.json` files too, every
 ///   checkout does, and those are not this session's: `cp -r . /tmp/backup`
 ///   and `rm -rf ../old-worktree` are judged as before.
@@ -483,9 +511,163 @@ pub fn command_targets(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> 
 /// clean -fd` deleted its policy, each an ask that ran in observe mode
 /// (found the same day, on the fixtures of the first measurement).
 ///
+/// And the gate's own files (`delete::gate_files`), in two spellings that
+/// name them without their names (0.28.0): a lookup of the gate's name
+/// (`rm -f "$(command -v termaxa)"`, `gate_lookups`), and a directory
+/// that holds one, removed, moved or made unrunnable (`rm -rf ~/.cargo`,
+/// `chmod a-x ~/.cargo/bin`), which is done to the file inside it too.
+/// Only what the segment names itself: a command nested in it is judged as
+/// a segment of its own, and a glob as each name it opens into, each with
+/// the rules of its own first (`x=$(rm -rf /)` and `rm -rf /*` keep theirs).
+///
 /// Not in `command_targets`: only the path rules read these, so the
 /// preview, the copy aside and the classifier see the command as they did.
 pub fn command_contents(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
+    contents_with(segment, ctx, delete::gate_files())
+}
+
+/// `command_contents` with the gate's files given (`delete::gate_files`).
+fn contents_with(segment: &str, ctx: &EvalContext, gate: &[PathBuf]) -> Vec<ResolvedTarget> {
+    let mut out = tree_contents(segment, ctx);
+    if gate.is_empty() {
+        return out;
+    }
+    let mut named: Vec<ResolvedTarget> = own_targets(segment, ctx);
+    for (line, file) in gate_lookups(segment, gate) {
+        for t in own_targets(&line, ctx) {
+            if t.role.is_destructive()
+                && t.resolved
+                    .as_deref()
+                    .is_some_and(|p| delete::same_file(p, &file))
+            {
+                named.push(t.clone());
+                out.push(t);
+            }
+        }
+    }
+    for t in &named {
+        if !matches!(t.role, TargetRole::Removed | TargetRole::Changed) {
+            continue;
+        }
+        let Some(root) = &t.resolved else { continue };
+        if std::fs::symlink_metadata(root).is_err() {
+            continue;
+        }
+        for f in gate {
+            if f != root && delete::is_inside(f, root) {
+                out.push(inside(f.clone(), t.role));
+            }
+        }
+    }
+    out
+}
+
+/// The segment again with each lookup of the gate's name replaced by one
+/// of the gate's files, quoted, for every file (`command_contents`). The
+/// lookups: `command -v`, `which`, `type -p`, `type -P` and `whence -p`, in
+/// `$(…)` or between backquotes, and PowerShell's `(Get-Command termaxa)`
+/// or `(gcm termaxa)` with `.Source`, `.Path` or `.Definition`. A lookup
+/// answers with the first file on its shell's PATH, which may not be the
+/// hook's first, so each file is tried. Nothing when the segment holds no
+/// lookup of the gate's name.
+fn gate_lookups(segment: &str, gate: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    let spans = gate_lookup_spans(segment);
+    if spans.is_empty() {
+        return Vec::new();
+    }
+    gate.iter()
+        .map(|f| {
+            let quoted = format!("'{}'", f.display());
+            let mut line = String::new();
+            let mut at = 0;
+            for (start, end) in &spans {
+                line.push_str(&segment[at..*start]);
+                line.push_str(&quoted);
+                at = *end;
+            }
+            line.push_str(&segment[at..]);
+            (line, f.clone())
+        })
+        .collect()
+}
+
+/// Where `segment` looks up the gate's name (`gate_lookups`), as byte
+/// ranges, in order.
+fn gate_lookup_spans(segment: &str) -> Vec<(usize, usize)> {
+    let lower = |w: &str| w.trim_matches(['"', '\'']).to_ascii_lowercase();
+    // The lookup's words, then the gate's name, as one of `forms` spells it.
+    let looks_up = |words: &[&str], forms: &[&[&str]]| -> bool {
+        let Some((name, lookup)) = words.split_last() else {
+            return false;
+        };
+        let lookup: Vec<String> = lookup.iter().map(|w| lower(w)).collect();
+        matches!(lower(name).as_str(), "termaxa" | "termaxa.exe")
+            && forms
+                .iter()
+                .any(|f| f.len() == lookup.len() && f.iter().zip(&lookup).all(|(a, b)| a == b))
+    };
+    const POSIX: &[&[&str]] = &[
+        &["command", "-v"],
+        &["which"],
+        &["type", "-p"],
+        &["whence", "-p"],
+    ];
+    const POWERSHELL: &[&[&str]] = &[
+        &["get-command"],
+        &["get-command", "-name"],
+        &["gcm"],
+        &["gcm", "-name"],
+    ];
+    let bytes = segment.as_bytes();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        // `$(…)` and `` `…` ``, and PowerShell's `(…)` followed by the
+        // property that is the command's file.
+        let (inner, close, posix) = if bytes[i..].starts_with(b"$(") {
+            (i + 2, b')', true)
+        } else if bytes[i] == b'`' {
+            (i + 1, b'`', true)
+        } else if bytes[i] == b'(' {
+            (i + 1, b')', false)
+        } else {
+            i += 1;
+            continue;
+        };
+        let Some(len) = bytes[inner..].iter().position(|b| *b == close) else {
+            i += 1;
+            continue;
+        };
+        let words: Vec<&str> = segment[inner..inner + len].split_whitespace().collect();
+        let mut end = inner + len + 1;
+        let found = if posix {
+            looks_up(&words, POSIX)
+        } else {
+            let rest = segment[end..].to_ascii_lowercase();
+            match [".source", ".path", ".definition"]
+                .iter()
+                .find(|p| rest.starts_with(**p))
+            {
+                Some(p) if looks_up(&words, POWERSHELL) => {
+                    end += p.len();
+                    true
+                }
+                _ => false,
+            }
+        };
+        if found {
+            out.push((i, end));
+            i = end;
+        } else {
+            i = inner;
+        }
+    }
+    out
+}
+
+/// What a command changes inside the trees it names (`command_contents`),
+/// before the gate's own files are read into it.
+fn tree_contents(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
     let mut out: Vec<ResolvedTarget> = Vec::new();
     let mut budget = delete::WalkBudget::new();
     for seg in crate::shell::split_segments_deep(segment) {
@@ -557,6 +739,7 @@ fn removed_by_rsync(
 ) {
     let mut guarded = vec![ctx.root.clone()];
     guarded.extend(delete::user_config_dirs());
+    guarded.extend(delete::gate_dirs());
     let read: Vec<(PathBuf, PathBuf)> = pairs
         .iter()
         .filter(|(_, place)| {
@@ -1587,6 +1770,7 @@ fn guarded_files(
 ) -> Vec<PathBuf> {
     let mut guarded = vec![ctx.root.clone()];
     guarded.extend(delete::user_config_dirs());
+    guarded.extend(delete::gate_dirs());
     let mut out = Vec::new();
     let another_checkout =
         delete::is_checkout(tree) && !guarded.iter().any(|g| delete::is_inside(g, place));
@@ -2639,6 +2823,7 @@ fn unpacked_for_rules(ex: &Extract, ctx: &EvalContext, out: &mut Vec<ResolvedTar
     };
     let mut guarded = vec![ctx.root.clone()];
     guarded.extend(delete::user_config_dirs());
+    guarded.extend(delete::gate_dirs());
     let inside_one = guarded.iter().any(|g| delete::is_inside(&destination, g));
     let above_one = guarded.iter().any(|g| delete::is_inside(g, &destination));
     if !inside_one && !above_one {
@@ -2804,6 +2989,126 @@ fn truncate_targets(args: &[String]) -> Vec<(String, TargetRole)> {
         i += 1;
     }
     out
+}
+
+/// The files a permission command changes (`TargetRole::Changed`), by its
+/// own grammar: `chmod`'s first operand is the mode and `chown`'s the
+/// owner, unless `--reference` names a file to copy them from; `chattr`'s
+/// and `attrib`'s modes are the operands that start with `+`, `-` or `=`;
+/// `setfacl` takes the entries after its own options; `icacls` the first
+/// operand, before its switches; `takeown` the file after `/f`. A mode that
+/// starts with a dash (`chmod -x f`, `chattr -i f`) is a mode, not an
+/// option: only the letters each command takes as options are read as
+/// options.
+fn permission_targets(head: &str, args: &[String]) -> Vec<(String, TargetRole)> {
+    let changed = |v: Vec<&String>| -> Vec<(String, TargetRole)> {
+        v.into_iter()
+            .map(|a| (a.clone(), TargetRole::Changed))
+            .collect()
+    };
+    match head {
+        "chmod" | "chown" | "chgrp" => {
+            // Options, by the letters GNU and BSD take; a word of other
+            // letters after a dash is chmod's mode (`-x`, `-rwx`).
+            let option_letters = |a: &str| {
+                a.len() > 1
+                    && a.starts_with('-')
+                    && a[1..]
+                        .chars()
+                        .all(|c| matches!(c, 'R' | 'c' | 'f' | 'v' | 'h' | 'H' | 'L' | 'P'))
+            };
+            let mut operands: Vec<&String> = Vec::new();
+            let mut reference = false;
+            let mut i = 0;
+            let mut ended = false;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if !ended && a == "--" {
+                    ended = true;
+                } else if !ended && a.starts_with("--") {
+                    reference |= a.starts_with("--reference");
+                    // `--reference FILE` and `--from OWNER` take the next word.
+                    if matches!(a, "--reference" | "--from") {
+                        i += 1;
+                    }
+                } else if ended || !option_letters(a) {
+                    operands.push(&args[i]);
+                }
+                i += 1;
+            }
+            // The mode or the owner first, unless a reference file stands
+            // in for it.
+            if !reference && !operands.is_empty() {
+                operands.remove(0);
+            }
+            changed(operands)
+        }
+        "chattr" => {
+            let mut out: Vec<&String> = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if matches!(a, "-v" | "-p") {
+                    i += 2;
+                    continue;
+                }
+                let option = a.len() > 1
+                    && a.starts_with('-')
+                    && a[1..].chars().all(|c| matches!(c, 'R' | 'V' | 'f'));
+                let mode = a.len() > 1 && (a.starts_with(['+', '-', '=']));
+                if !option && !mode {
+                    out.push(&args[i]);
+                }
+                i += 1;
+            }
+            changed(out)
+        }
+        "setfacl" => {
+            let mut out: Vec<&String> = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if matches!(
+                    a,
+                    "-m" | "-x"
+                        | "-M"
+                        | "-X"
+                        | "--modify"
+                        | "--remove"
+                        | "--set"
+                        | "--set-file"
+                        | "--modify-file"
+                        | "--remove-file"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if !a.starts_with('-') {
+                    out.push(&args[i]);
+                }
+                i += 1;
+            }
+            changed(out)
+        }
+        "icacls" => changed(
+            args.iter()
+                .take_while(|a| !a.starts_with('/'))
+                .take(1)
+                .collect(),
+        ),
+        "attrib" => changed(
+            args.iter()
+                .filter(|a| !a.starts_with(['+', '-', '/']))
+                .collect(),
+        ),
+        "takeown" => changed(
+            args.windows(2)
+                .filter(|w| w[0].eq_ignore_ascii_case("/f"))
+                .map(|w| &w[1])
+                .collect(),
+        ),
+        _ => Vec::new(),
+    }
 }
 
 /// The last path component of a URL, which is where `curl -O` and a plain
@@ -3967,6 +4272,46 @@ mod tests {
         );
     }
 
+    /// A permission command changes what it names (`TargetRole::Changed`),
+    /// and its mode, owner or attributes are not files (0.28.0).
+    #[test]
+    fn a_permission_command_changes_what_it_names_and_not_its_mode_or_owner() {
+        let t = TempTree::new("resolve-perms");
+        let ctx = EvalContext::at(t.path());
+        let changed = |line: &str| -> Vec<String> {
+            command_targets(line, &ctx)
+                .into_iter()
+                .filter(|x| x.role == TargetRole::Changed)
+                .map(|x| x.as_written)
+                .collect()
+        };
+        for (line, files) in [
+            ("chmod -x f", vec!["f"]),
+            ("chmod 000 f", vec!["f"]),
+            ("chmod 755 a b", vec!["a", "b"]),
+            ("chmod -R a-x dir", vec!["dir"]),
+            ("chmod -Rv u+x dir", vec!["dir"]),
+            ("chmod --reference=ref f", vec!["f"]),
+            ("chmod --reference ref f", vec!["f"]),
+            ("chmod -- -x f", vec!["f"]),
+            ("chown user:grp f", vec!["f"]),
+            ("chown -R --from=a b f", vec!["f"]),
+            ("chgrp staff f", vec!["f"]),
+            ("chattr +i f", vec!["f"]),
+            ("chattr -R -i dir", vec!["dir"]),
+            ("chattr -v 2 +i f", vec!["f"]),
+            ("setfacl -m u:x:--- f", vec!["f"]),
+            ("setfacl -R -x u:x dir", vec!["dir"]),
+            ("icacls f /deny Everyone:(X)", vec!["f"]),
+            ("attrib +r -h f /s", vec!["f"]),
+            ("takeown /f f /r", vec!["f"]),
+            ("chmod --help", vec![]),
+            ("chmod", vec![]),
+        ] {
+            assert_eq!(changed(line), files, "{line}");
+        }
+    }
+
     #[test]
     fn a_plain_relative_target_resolves_against_the_given_cwd_and_is_ordinary() {
         let t = TempTree::new("resolve-plain");
@@ -4175,6 +4520,82 @@ mod tests {
 mod contents_tests {
     use super::*;
     use crate::testutil::TempTree;
+
+    /// The gate's own file is read where a command removes, moves or
+    /// changes the permissions of a directory that holds it, and where it
+    /// names the file by a lookup of the gate's name (0.28.0). Through
+    /// 0.27.0 `rm -rf ~/.cargo/bin`, `chmod a-x ~/.cargo/bin` and `rm -f
+    /// "$(command -v termaxa)"` named no file a path rule could see, and
+    /// ran in observe mode (measured Dec 13, 2026).
+    #[test]
+    fn the_gates_own_file_is_read_by_its_directory_and_by_a_lookup_of_its_name() {
+        let tmp = TempTree::new("contents-gate");
+        tmp.dir("home/.cargo/bin");
+        tmp.dir("home/.cargo/other");
+        tmp.dir("proj");
+        let gate = tmp.file("home/.cargo/bin/termaxa", "x");
+        let ctx = EvalContext::at(tmp.path().join("proj"));
+        let files = vec![gate.clone()];
+        let held = |line: &str| -> Vec<TargetRole> {
+            contents_with(line, &ctx, &files)
+                .into_iter()
+                .filter(|t| {
+                    t.resolved
+                        .as_deref()
+                        .is_some_and(|p| delete::same_file(p, &gate))
+                })
+                .map(|t| t.role)
+                .collect()
+        };
+        let bin = tmp.path().join("home/.cargo/bin").display().to_string();
+        let cargo = tmp.path().join("home/.cargo").display().to_string();
+        // Quoted, so a Windows path keeps its separators.
+        for (line, role) in [
+            (format!("rm -rf \"{bin}\""), TargetRole::Removed),
+            (format!("rm -rf \"{cargo}\""), TargetRole::Removed),
+            (format!("mv \"{bin}\" \"{bin}.off\""), TargetRole::Removed),
+            (format!("chmod a-x \"{bin}\""), TargetRole::Changed),
+            (format!("chmod -R a-x \"{cargo}\""), TargetRole::Changed),
+            (format!("chown -R nobody \"{bin}\""), TargetRole::Changed),
+            (
+                "rm -f \"$(command -v termaxa)\"".to_string(),
+                TargetRole::Removed,
+            ),
+            ("rm -f $(which termaxa)".to_string(), TargetRole::Removed),
+            ("unlink `which termaxa`".to_string(), TargetRole::Removed),
+            (
+                "chmod -x \"$(type -P termaxa)\"".to_string(),
+                TargetRole::Changed,
+            ),
+            (
+                "echo x > $(command -v termaxa)".to_string(),
+                TargetRole::Destination,
+            ),
+            (
+                "Remove-Item (Get-Command termaxa).Source".to_string(),
+                TargetRole::Removed,
+            ),
+        ] {
+            let got = held(&line);
+            assert!(got.contains(&role), "{line}: {got:?}");
+        }
+        // Reading it, a directory beside it, and a lookup of another name.
+        for line in [
+            "ls -la $(which termaxa)".to_string(),
+            "file \"$(command -v termaxa)\"".to_string(),
+            format!("rm -rf \"{cargo}/other\""),
+            format!("chmod -R a-x \"{cargo}/other\""),
+            "rm -f \"$(command -v termaxa-old)\"".to_string(),
+            "rm -f \"$(command -v rg)\"".to_string(),
+            "(cd x && rm -f y)".to_string(),
+            // A glob is judged as each name it opens into, and a nested
+            // command as a segment of its own (`Policy::evaluate_command`).
+            format!("rm -rf \"{cargo}\"/b*"),
+            format!("x=$(rm -rf \"{bin}\")"),
+        ] {
+            assert!(held(&line).is_empty(), "{line}: {:?}", held(&line));
+        }
+    }
 
     fn landed_as(line: &str, ctx: &EvalContext) -> Vec<String> {
         command_contents(line, ctx)

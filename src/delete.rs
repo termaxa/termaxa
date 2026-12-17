@@ -2530,6 +2530,116 @@ pub fn user_config_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// The names a shell runs for `termaxa` from a directory on PATH, in the
+/// order a Windows shell tries them (`PATHEXT`, then PowerShell's `.ps1`;
+/// Git Bash's extension-less name first), or the bare name elsewhere.
+pub(crate) fn termaxa_names(pathext: Option<&str>) -> Vec<String> {
+    if !cfg!(windows) {
+        return vec!["termaxa".to_string()];
+    }
+    let mut names = vec!["termaxa".to_string()];
+    let exts = pathext.unwrap_or(".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC");
+    for e in exts.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+        names.push(format!("termaxa{}", e.to_ascii_lowercase()));
+    }
+    names.push("termaxa.ps1".to_string());
+    names
+}
+
+/// Every file named `termaxa` a hook that calls the gate by name could run,
+/// in PATH order: the first is the one it runs.
+pub(crate) fn termaxa_on_path(
+    path: Option<&std::ffi::OsStr>,
+    pathext: Option<&str>,
+) -> Vec<PathBuf> {
+    let Some(path) = path else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = Vec::new();
+    for dir in std::env::split_paths(path) {
+        for name in termaxa_names(pathext) {
+            let candidate = dir.join(&name);
+            if !candidate.is_file() || !runnable(&candidate) {
+                continue;
+            }
+            if !out.iter().any(|seen| same_file(seen, &candidate)) {
+                out.push(candidate);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn runnable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn runnable(_: &Path) -> bool {
+    true
+}
+
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// The gate's own files: the program answering now, and every file named
+/// `termaxa` a hook that calls the gate by name could run
+/// (`termaxa_on_path`), each as found and as its links resolve. The path
+/// rules on the floor name them by their names (`*/termaxa`, `*/termaxa.exe`
+/// and their kind); what this adds is where they are, so a command that
+/// removes, moves or changes the permissions of a directory holding one is
+/// read as doing it to the file (`resolve::command_contents`). Read once
+/// per process: a hook call is one.
+pub fn gate_files() -> &'static [PathBuf] {
+    static FILES: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    FILES.get_or_init(|| {
+        // PATH's first: a lookup of the gate's name answers with it.
+        let mut found = termaxa_on_path(
+            std::env::var_os("PATH").as_deref(),
+            std::env::var("PATHEXT").ok().as_deref(),
+        );
+        found.extend(std::env::current_exe().ok());
+        let mut out: Vec<PathBuf> = Vec::new();
+        for f in found {
+            // Windows' verbatim prefix off a drive path, so a reason names
+            // the file as it is written.
+            let real = f.canonicalize().ok().map(|r| {
+                let s = r.to_string_lossy().to_string();
+                match s.strip_prefix(r"\\?\") {
+                    Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+                    _ => r,
+                }
+            });
+            for p in std::iter::once(f).chain(real) {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    })
+}
+
+/// The directories that hold the gate's files (`gate_files`). A tree
+/// copied, moved or unpacked into one, or removed from one, is read for
+/// what it lands there or takes, as the agents' configuration directories
+/// are (`user_config_dirs`): `cp -r x/. ~/.cargo/bin/` lands a `termaxa`.
+pub fn gate_dirs() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for d in gate_files().iter().filter_map(|f| f.parent()) {
+        if !out.iter().any(|seen| seen == d) {
+            out.push(d.to_path_buf());
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // formatting
 // ---------------------------------------------------------------------------

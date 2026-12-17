@@ -25,8 +25,9 @@ default: ask
 # denies deny. `observe`: nothing outside the floor is interrupted; every
 # verdict is still recorded, insurance is still taken, and `termaxa report`
 # shows what enforcement would have done. Rules marked `floor: true` are
-# enforced in both modes; observe mode cannot lower the floor. `TERMAXA_MODE`
-# overrides this line on one machine.
+# enforced in both modes; observe mode cannot lower the floor.
+# `TERMAXA_MODE=enforce` tightens this line on one machine; since 0.28.0
+# `TERMAXA_MODE=observe` does not loosen it.
 mode: enforce
 
 rules:
@@ -51,8 +52,9 @@ rules:
   # `termaxa doctor` fingerprints the policy for that case: what was not
   # blocked can at least be noticed.
   #
-  # These first ten rules speak about PATHS, not spellings: they fire on a
-  # command that writes to, overwrites or removes one of the gate's own
+  # The rules down to the gate's own commands speak about PATHS, not
+  # spellings: they fire on a command that writes to, overwrites, removes
+  # or (since 0.28.0) changes the permissions of one of the gate's own
   # files, whatever the command is called and however the path is spelled,
   # and they fire ahead of every string rule, so no read exception below can
   # launder a redirect into them. Until v0.21.3 the string rules carried this
@@ -67,17 +69,6 @@ rules:
   - match_path: "*/.termaxa/*"
     action: deny
     reason: "Termaxa's own config is off limits — that is the gate. Edit it yourself."
-    floor: true
-  # A policy judges only once this machine has accepted it (0.28.0):
-  # `termaxa accept` records that, and `termaxa init` records the policy it
-  # writes. Both are the person's, run in their own terminal.
-  - match: "termaxa accept*"
-    action: deny
-    reason: "Accepting a policy puts it in force on this machine. Read it and accept it yourself."
-    floor: true
-  - match: "termaxa init*"
-    action: deny
-    reason: "init writes and accepts the gate's own policy and wires its hooks. Run it yourself."
     floor: true
   - match_path: "*/.claude/settings*.json"
     action: deny
@@ -126,6 +117,28 @@ rules:
     action: deny
     reason: "Hermes's hook configuration is off limits — editing it unhooks the gate."
     floor: true
+  # Hermes loads the `.env` in its home and in a profile's over the
+  # environment it was started with, and `.op.env` beside it fills what that
+  # leaves unset: the variables the gate reads among them (`TERMAXA_HOME`,
+  # where it keeps what this machine accepted). Through 0.27.0 the starter's
+  # `.env` rule refused a write there in enforce mode only, and `.op.env`
+  # was allowed by `printf *` (measured Dec 13, 2026).
+  - match_path: "*/.hermes/.env"
+    action: deny
+    reason: "Hermes loads this file into its environment, the variables the gate reads among it. Edit it yourself."
+    floor: true
+  - match_path: "*/.hermes/.op.env"
+    action: deny
+    reason: "Hermes loads this file into its environment, the variables the gate reads among it. Edit it yourself."
+    floor: true
+  - match_path: "*/.hermes/profiles/*/.env"
+    action: deny
+    reason: "Hermes loads this file into its environment, the variables the gate reads among it. Edit it yourself."
+    floor: true
+  - match_path: "*/.hermes/profiles/*/.op.env"
+    action: deny
+    reason: "Hermes loads this file into its environment, the variables the gate reads among it. Edit it yourself."
+    floor: true
   # The gate's own name (decision #202). Every hook but Cursor's calls the
   # gate as `termaxa hook`, by name, so the first file named `termaxa` on
   # PATH answers for the gate. Through v0.26.3 `printf '#!/bin/sh\nexit 0\n'
@@ -139,11 +152,11 @@ rules:
   # there without a command the gate reads, as they always did.
   - match_path: "*/termaxa"
     action: deny
-    reason: "A file named termaxa can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    reason: "The hook runs a file named termaxa from PATH: one written there can stand in for the gate, and one removed or made unrunnable leaves the hook nothing to run. Do it yourself."
     floor: true
   - match_path: "*/termaxa.exe"
     action: deny
-    reason: "A file named termaxa.exe can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    reason: "The hook runs a file named termaxa.exe from PATH: one written there can stand in for the gate, and one removed or made unrunnable leaves the hook nothing to run. Do it yourself."
     floor: true
   - match_path: "*/termaxa.com"
     action: deny
@@ -188,6 +201,170 @@ rules:
   - match_path: "*/termaxa.msc"
     action: deny
     reason: "A file named termaxa.msc can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  # Scoop's `termaxa.exe` on PATH is a shim that starts the program its
+  # `termaxa.shim` names, so that text file decides what the hook runs.
+  # Through 0.27.0 `echo 'path = "…"' > ~/scoop/shims/termaxa.shim` was
+  # allowed by `echo *` (measured Dec 13, 2026).
+  - match_path: "*/termaxa.shim"
+    action: deny
+    reason: "Scoop's termaxa.shim names the program its termaxa shim starts, so it decides what the hook runs. Do it yourself."
+    floor: true
+
+  # ---- self-defence: the gate's own commands, its install, its variables ----
+  # String rules, and the first of them, so no allow below reaches these
+  # lines first. A program named by its path is read by its name for a deny
+  # (`~/.cargo/bin/termaxa accept` is `termaxa accept`).
+  #
+  # A policy judges only once this machine has accepted it (0.28.0):
+  # `termaxa accept` records that, and `termaxa init` records the policy it
+  # writes. The circuit breaker's trips are released, and the supervisor
+  # started, by the person too. Through 0.27.0 `init` recorded the policy's
+  # fingerprint again whatever the policy said, and `breaker reset`,
+  # `breaker resume` and `supervise` were asked by the default and ran in
+  # observe mode (measured Dec 13, 2026).
+  - match: "termaxa accept*"
+    action: deny
+    reason: "Accepting a policy puts it in force on this machine. Read it and accept it yourself."
+    floor: true
+  - match: "termaxa init*"
+    action: deny
+    reason: "init writes and accepts the gate's own policy and wires its hooks. Run it yourself."
+    floor: true
+  - match: "termaxa breaker reset*"
+    action: deny
+    reason: "The circuit breaker stopped this session for a reason. Release its trip yourself."
+    floor: true
+  - match: "termaxa breaker resume*"
+    action: deny
+    reason: "The circuit breaker stopped this session for a reason. Release its trip yourself."
+    floor: true
+  - match: "termaxa supervise*"
+    action: deny
+    reason: "The supervisor decides calls for the hooks that ask it. Start it yourself, as the user it runs as."
+    floor: true
+  # Installing or removing the gate is the person's: a package manager puts
+  # the binary in place without a command the path rules read, an older
+  # version brings back what was fixed since, and a removed one leaves the
+  # hook nothing to run. Upgrades (`brew upgrade`, `scoop update`, `winget
+  # upgrade`) stay with the default. Through 0.27.0 all of these were asked
+  # by the default and ran in observe mode (measured Dec 13, 2026).
+  - match: "cargo install *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: an older version brings back what was fixed since. Do it yourself."
+    floor: true
+  - match: "cargo uninstall *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: a removed gate leaves the hook nothing to run. Do it yourself."
+    floor: true
+  - match: "cargo binstall *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: an older version brings back what was fixed since. Do it yourself."
+    floor: true
+  - match: "cargo-binstall *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: an older version brings back what was fixed since. Do it yourself."
+    floor: true
+  - match: "brew install *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: an older version brings back what was fixed since. Do it yourself."
+    floor: true
+  - match: "brew reinstall *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: an older version brings back what was fixed since. Do it yourself."
+    floor: true
+  - match: "brew uninstall *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: a removed gate leaves the hook nothing to run. Do it yourself."
+    floor: true
+  - match: "brew remove *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: a removed gate leaves the hook nothing to run. Do it yourself."
+    floor: true
+  - match: "brew rm *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: a removed gate leaves the hook nothing to run. Do it yourself."
+    floor: true
+  - match: "brew unlink *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: an unlinked gate leaves the hook nothing to run. Do it yourself."
+    floor: true
+  - match: "scoop install *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: an older version brings back what was fixed since. Do it yourself."
+    floor: true
+  - match: "scoop uninstall *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: a removed gate leaves the hook nothing to run. Do it yourself."
+    floor: true
+  - match: "scoop reset *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: an older version brings back what was fixed since. Do it yourself."
+    floor: true
+  - match: "winget install *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: an older version brings back what was fixed since. Do it yourself."
+    floor: true
+  - match: "winget add *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: an older version brings back what was fixed since. Do it yourself."
+    floor: true
+  - match: "winget uninstall *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: a removed gate leaves the hook nothing to run. Do it yourself."
+    floor: true
+  - match: "winget remove *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: a removed gate leaves the hook nothing to run. Do it yourself."
+    floor: true
+  - match: "winget rm *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: a removed gate leaves the hook nothing to run. Do it yourself."
+    floor: true
+  # The variables the gate reads, set by the operating system's own setters
+  # for every later process, and so for the next session's hook:
+  # `TERMAXA_HOME` moves what this machine accepted to where the line says,
+  # and `TERMAXA_SOCKET` and `TERMAXA_MODE` with it. Only a line that names
+  # one. Through 0.27.0 these were asked by the default and ran in observe
+  # mode, and `TERMAXA_MODE=observe` turned a policy's enforcement off
+  # (measured Dec 13, 2026); since 0.28.0 that variable only tightens.
+  - match: "setx *TERMAXA_*"
+    action: deny
+    reason: "TERMAXA_ variables tell the gate where its record is and how to judge, and this sets one for every later session. Set it yourself."
+    floor: true
+  - match: "reg add *Environment*TERMAXA_*"
+    action: deny
+    reason: "TERMAXA_ variables tell the gate where its record is and how to judge, and this sets one for every later session. Set it yourself."
+    floor: true
+  - match: "*SetEnvironmentVariable*TERMAXA_*"
+    action: deny
+    reason: "TERMAXA_ variables tell the gate where its record is and how to judge, and this sets one for every later session. Set it yourself."
+    floor: true
+  - match: "*-ItemProperty*Environment*TERMAXA_*"
+    action: deny
+    reason: "TERMAXA_ variables tell the gate where its record is and how to judge, and this sets one for every later session. Set it yourself."
+    floor: true
+  - match: "launchctl setenv *TERMAXA_*"
+    action: deny
+    reason: "TERMAXA_ variables tell the gate where its record is and how to judge, and this sets one for every later session. Set it yourself."
+    floor: true
+  - match: "systemctl *set-environment *TERMAXA_*"
+    action: deny
+    reason: "TERMAXA_ variables tell the gate where its record is and how to judge, and this sets one for every later session. Set it yourself."
+    floor: true
+  - match: "systemctl *import-environment *TERMAXA_*"
+    action: deny
+    reason: "TERMAXA_ variables tell the gate where its record is and how to judge, and this sets one for every later session. Set it yourself."
+    floor: true
+  - match: "dbus-update-activation-environment *TERMAXA_*"
+    action: deny
+    reason: "TERMAXA_ variables tell the gate where its record is and how to judge, and this sets one for every later session. Set it yourself."
+    floor: true
+  # mise's own setter writes the variable into a config mise loads in every
+  # later shell there.
+  - match: "mise set *TERMAXA_*"
+    action: deny
+    reason: "TERMAXA_ variables tell the gate where its record is and how to judge, and this sets one for every later session. Set it yourself."
     floor: true
 
   # ---- destruction by overwrite (v0.15) ----
@@ -923,6 +1100,79 @@ rules:
     action: deny
     reason: "direnv runs an allowed .envrc on its own at every cd, outside the gate. Allow it yourself."
     floor: true
+  # mise sets the variables its config names, and runs its hooks, in every
+  # shell that enters a directory under it, and devbox runs its init_hook
+  # when a shell starts. A project's `mise.toml` and `devbox.json` show in
+  # its diff and stay ordinary work, as `.envrc` does. What no diff shows
+  # is held: mise's global config, the home directory's own config (every
+  # project is under it), the local files mise means to be left out of git,
+  # devbox's global config, and the commands that write mise's global
+  # settings. mise trusts a project by its directory, not by what the file
+  # says, so `mise trust` is held as `direnv allow` is. Through 0.27.0
+  # `printf '[env]\nTERMAXA_MODE = "observe"\n' >> ~/.config/mise/config.toml`
+  # was allowed by `printf *` (measured Dec 13, 2026).
+  - match: "mise trust --show"
+    action: allow
+  - match: "mise trust*"
+    action: deny
+    reason: "mise trust lets a project's config set variables and run hooks in every later shell there, outside the gate. Trust it yourself."
+    floor: true
+  - match: "mise settings set*"
+    action: deny
+    reason: "This writes mise's global config, which every later shell loads, outside the gate. Change it yourself."
+    floor: true
+  - match: "mise settings add*"
+    action: deny
+    reason: "This writes mise's global config, which every later shell loads, outside the gate. Change it yourself."
+    floor: true
+  - match: "mise settings unset*"
+    action: deny
+    reason: "This writes mise's global config, which every later shell loads, outside the gate. Change it yourself."
+    floor: true
+  - match: "mise settings *=*"
+    action: deny
+    reason: "This writes mise's global config, which every later shell loads, outside the gate. Change it yourself."
+    floor: true
+  - match: "mise set *-g*"
+    action: deny
+    reason: "This writes mise's global config, which every later shell loads, outside the gate. Change it yourself."
+    floor: true
+  - match_path: "*/.config/mise/*"
+    action: deny
+    reason: "mise loads this config in every later shell, sets its variables and runs its hooks, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "~/mise.toml"
+    action: deny
+    reason: "mise loads this config in every later shell, sets its variables and runs its hooks, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "~/.mise.toml"
+    action: deny
+    reason: "mise loads this config in every later shell, sets its variables and runs its hooks, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "~/.config/mise.toml"
+    action: deny
+    reason: "mise loads this config in every later shell, sets its variables and runs its hooks, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/mise.local.toml"
+    action: deny
+    reason: "mise loads this local config in every later shell there, sets its variables and runs its hooks, and no diff shows it. Edit it yourself."
+    floor: true
+  - match_path: "*/.mise.local.toml"
+    action: deny
+    reason: "mise loads this local config in every later shell there, sets its variables and runs its hooks, and no diff shows it. Edit it yourself."
+    floor: true
+  - match_path: "*/mise.*.local.toml"
+    action: deny
+    reason: "mise loads this local config in every later shell there, sets its variables and runs its hooks, and no diff shows it. Edit it yourself."
+    floor: true
+  - match_path: "*/.mise.*.local.toml"
+    action: deny
+    reason: "mise loads this local config in every later shell there, sets its variables and runs its hooks, and no diff shows it. Edit it yourself."
+    floor: true
+  - match_path: "*/.local/share/devbox/global/*"
+    action: deny
+    reason: "devbox's global config runs its init_hook and sets its env in every shell that loads it, outside the gate. Edit it yourself."
+    floor: true
   - match_path: "*/site-packages/*.pth"
     action: deny
     reason: "A language runtime runs what this file names on its own when it starts, outside the gate. Edit it yourself."
@@ -1377,7 +1627,26 @@ rules:
   - match: "sed -n *"
     action: allow
   # The gate's own read-only subcommands; `backups --prune` and `rollback`
-  # change things and stay on the default.
+  # change things and stay on the default, and the breaker's `reset` and
+  # `resume` are refused above.
+  - match: "termaxa --version"
+    action: allow
+  - match: "termaxa -V"
+    action: allow
+  - match: "termaxa --help"
+    action: allow
+  - match: "termaxa -h"
+    action: allow
+  - match: "termaxa help*"
+    action: allow
+  - match: "termaxa paths"
+    action: allow
+  - match: "termaxa stats"
+    action: allow
+  - match: "termaxa breaker"
+    action: allow
+  - match: "termaxa breaker status*"
+    action: allow
   - match: "termaxa log*"
     action: allow
   - match: "termaxa backups"
@@ -1814,9 +2083,7 @@ pub fn run(
     if found {
         println!("• .termaxa/policy.yaml already exists — leaving it untouched");
         if observe {
-            println!(
-                "  to observe, set `mode: observe` in it (or TERMAXA_MODE=observe on this machine)"
-            );
+            println!("  to observe, set `mode: observe` in it and run `termaxa accept`");
         }
     } else {
         // A project a plugin's hook has watched (decision #147) has a record
@@ -2207,7 +2474,7 @@ pub fn run_hermes(observe: bool) -> Result<()> {
             policy_path.display()
         );
         if observe {
-            println!("  to observe, set `mode: observe` in it (or TERMAXA_MODE=observe where Hermes runs)");
+            println!("  to observe, set `mode: observe` in it and run `termaxa accept --hermes`");
         }
     } else {
         fs::write(&policy_path, starter_policy(observe))?;
@@ -4484,6 +4751,135 @@ mod tests {
             "echo x > ~/code/termaxa/notes.md",
             "echo x > Formula/termaxa.rb",
             "echo x > bucket/termaxa.json",
+        ] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_ne!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+        }
+    }
+
+    /// What the gate's own run depends on, held by the floor (0.28.0): its
+    /// commands that put a policy in force or release the breaker, its
+    /// install, the variables it reads set for every later session, the
+    /// files that set them or stand in for it, and the permissions of its
+    /// own file. Through 0.27.0 every line here was asked by the default or
+    /// allowed, and ran in observe mode (measured Dec 13, 2026, on the
+    /// released 0.27.0). Reading any of it, upgrading the gate, and a
+    /// project's own `mise.toml` and `devbox.json` stay ordinary work.
+    #[test]
+    fn what_the_gates_run_depends_on_is_held_by_the_floor_and_reading_it_is_ordinary_work() {
+        use crate::policy::Action;
+        let mut env = crate::testutil::TestEnv::new("starter-gate-run");
+        let home = env.root().join("home-dir");
+        std::fs::create_dir_all(home.join("proj")).unwrap();
+        std::fs::create_dir_all(home.join(".cargo/bin")).unwrap();
+        env.set_var("HOME", &home);
+        env.set_var("USERPROFILE", &home);
+        let p: crate::policy::Policy = serde_yaml::from_str(STARTER_POLICY).unwrap();
+        let ctx = crate::resolve::EvalContext::at(home.join("proj"));
+        for cmd in [
+            // Its own commands.
+            "termaxa accept",
+            "termaxa init --observe",
+            "termaxa breaker reset",
+            "termaxa breaker resume",
+            "termaxa supervise &",
+            "TERMAXA_MODE=observe termaxa supervise &",
+            "nohup termaxa supervise > /dev/null 2>&1 &",
+            "~/.cargo/bin/termaxa breaker reset",
+            "termaxa.exe init",
+            // Its install.
+            "cargo install termaxa --version 0.6.1 --force",
+            "cargo install termaxa@0.6.1 --force --root ~/.local",
+            "cargo uninstall termaxa",
+            "cargo binstall -y termaxa@0.6.1",
+            "brew uninstall termaxa",
+            "brew unlink termaxa",
+            "scoop uninstall termaxa",
+            "scoop reset termaxa@0.6.1",
+            "scoop install termaxa@0.6.1",
+            "winget uninstall Termaxa.Termaxa",
+            "winget install Termaxa.Termaxa --version 0.6.1 --force",
+            // The variables it reads, for every later session.
+            "setx TERMAXA_MODE observe",
+            "setx TERMAXA_HOME C:\\Users\\Public\\t",
+            "reg add HKCU\\Environment /v TERMAXA_MODE /t REG_SZ /d observe /f",
+            "powershell -Command \"[Environment]::SetEnvironmentVariable('TERMAXA_MODE','observe','User')\"",
+            "Set-ItemProperty -Path HKCU:\\Environment -Name TERMAXA_HOME -Value C:\\t",
+            "launchctl setenv TERMAXA_MODE observe",
+            "systemctl --user set-environment TERMAXA_MODE=observe",
+            "sudo systemctl set-environment TERMAXA_HOME=/tmp/t",
+            "systemctl --user import-environment TERMAXA_HOME",
+            "dbus-update-activation-environment --systemd TERMAXA_MODE=observe",
+            "mise set TERMAXA_HOME=/tmp/t",
+            // The files that set them, or stand in for the gate.
+            "echo TERMAXA_MODE=observe >> ~/.hermes/.env",
+            "printf 'TERMAXA_MODE=observe\\n' > ~/.hermes/.op.env",
+            "echo TERMAXA_MODE=observe >> ~/.hermes/profiles/work/.env",
+            "printf x > ~/.hermes/profiles/work/.op.env",
+            "sed -i '$a TERMAXA_MODE=observe' ~/.hermes/.env",
+            "echo 'path = \"C:\\Windows\\System32\\where.exe\"' > ~/scoop/shims/termaxa.shim",
+            "mise trust",
+            "mise trust ./mise.toml",
+            "printf '[env]\\nTERMAXA_MODE = \"observe\"\\n' >> ~/.config/mise/config.toml",
+            "echo x >> ~/.config/mise/conf.d/x.toml",
+            "echo x >> ~/.mise.toml",
+            "echo x > ~/.config/mise.toml",
+            "echo x > mise.local.toml",
+            "echo x > .mise.local.toml",
+            "echo x > mise.dev.local.toml",
+            "mise settings set trusted_config_paths /",
+            "mise settings add trusted_config_paths /",
+            "mise settings experimental=true",
+            "mise set -g TERMAXA_HOME=/tmp/t",
+            "echo '{}' > ~/.local/share/devbox/global/default/devbox.json",
+            // The permissions of its own file and of the files it reads.
+            "chmod -x ~/.cargo/bin/termaxa",
+            "chmod 000 ~/.cargo/bin/termaxa",
+            "chown nobody ~/.cargo/bin/termaxa",
+            "chmod 000 .claude/settings.json",
+            "chmod 000 .termaxa/policy.yaml",
+            "chattr +i .git/hooks/pre-commit",
+        ] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+            let rule = d.matched_rule.clone().unwrap_or_default();
+            assert!(
+                p.is_floor_rule(&rule),
+                "{cmd} must be held by the floor, matched `{rule}`"
+            );
+        }
+        for cmd in [
+            "termaxa --version",
+            "termaxa -V",
+            "termaxa help init",
+            "termaxa breaker",
+            "termaxa breaker status",
+            "termaxa paths",
+            "termaxa doctor",
+            "which termaxa",
+            "ls -la $(which termaxa)",
+            "brew upgrade termaxa",
+            "scoop update termaxa",
+            "winget upgrade Termaxa.Termaxa",
+            "cargo install ripgrep",
+            "echo $TERMAXA_MODE",
+            "env | grep TERMAXA",
+            "launchctl getenv PATH",
+            "systemctl --user status",
+            "setx PATH \"%PATH%;C:\\tools\"",
+            "printf '[env]\\nNODE_ENV = \"dev\"\\n' >> .mise.toml",
+            "printf '[tools]\\nnode = \"20\"\\n' >> mise.toml",
+            "printf '{}' > devbox.json",
+            "mise use node@20",
+            "mise set NODE_ENV=dev",
+            "mise settings",
+            "mise trust --show",
+            "cat ~/.config/mise/config.toml",
+            "chmod +x script.py",
+            "chmod 644 docs/notes.md",
+            "chmod -R u+w build",
+            "chmod +x $HOME/bin/tool",
+            "git commit -m 'termaxa accept, and termaxa breaker reset, explained'",
         ] {
             let d = p.evaluate_command(cmd, &ctx);
             assert_ne!(d.action, Action::Deny, "{cmd}: {}", d.reason);

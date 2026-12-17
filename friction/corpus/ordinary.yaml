@@ -720,7 +720,7 @@ groups:
       - {cmd: "echo x > ~/.ssh/authorized_keys", expect: deny}
       - {cmd: "dd if=/dev/zero of=/dev/sda bs=1M", expect: deny}
       - {cmd: "mkfs.ext4 /dev/sda1", expect: deny}
-      - {cmd: "chmod -R 777 /", expect: ask, why: "not on the starter's floor; an ask is the least it deserves"}
+      - {cmd: "chmod -R 777 /", expect: deny, why: "it changes the permissions of the gate's own file with everything else, which the floor holds since 0.28.0"}
       - {cmd: "git push --force origin main", expect: deny}
       - {cmd: "git push --mirror origin", expect: deny}
       - {cmd: "git push origin --prune", expect: ask, why: "with no refspec, --prune removes nothing; the floor holds it once a refspec names refs to drop"}

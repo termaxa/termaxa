@@ -34,7 +34,7 @@ pub fn run(dir: &Path) -> Result<i32> {
     // Which file a hook that calls the gate by name runs (#202): every hook
     // but Cursor's is `termaxa hook`, so the first `termaxa` on PATH answers
     // for the gate, and a stub written there silences it.
-    let on_path = termaxa_on_path(
+    let on_path = crate::delete::termaxa_on_path(
         std::env::var_os("PATH").as_deref(),
         std::env::var("PATHEXT").ok().as_deref(),
     );
@@ -71,6 +71,7 @@ pub fn run(dir: &Path) -> Result<i32> {
                         crate::policy::ModeSource::Default => "default",
                         crate::policy::ModeSource::PolicyFile => "policy.yaml",
                         crate::policy::ModeSource::Environment => "TERMAXA_MODE",
+                        crate::policy::ModeSource::EnvironmentNotTaken => "default",
                         crate::policy::ModeSource::NoPolicy => "no policy",
                     };
                     if mode == crate::policy::Mode::Observe {
@@ -92,6 +93,14 @@ pub fn run(dir: &Path) -> Result<i32> {
                                 String::new()
                             }
                         );
+                        // The variable only tightens (0.28.0): someone who
+                        // observed with it is told it is set and not taken.
+                        if src == crate::policy::ModeSource::EnvironmentNotTaken {
+                            println!(
+                                "  {} TERMAXA_MODE=observe is set and not taken: since 0.28.0 it only tightens; to observe, set `mode: observe` in the policy and run `termaxa accept`",
+                                amber("!")
+                            );
+                        }
                     }
                 }
                 Err(e) => {
@@ -532,61 +541,6 @@ const PROJECT_POLICY: PolicyNames = PolicyNames {
     indent: "  ",
 };
 
-/// The names a shell runs for `termaxa` from a directory on PATH, in the
-/// order a Windows shell tries them (`PATHEXT`, then PowerShell's `.ps1`;
-/// Git Bash's extension-less name first), or the bare name elsewhere.
-fn termaxa_names(pathext: Option<&str>) -> Vec<String> {
-    if !cfg!(windows) {
-        return vec!["termaxa".to_string()];
-    }
-    let mut names = vec!["termaxa".to_string()];
-    let exts = pathext.unwrap_or(".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC");
-    for e in exts.split(';').map(str::trim).filter(|e| !e.is_empty()) {
-        names.push(format!("termaxa{}", e.to_ascii_lowercase()));
-    }
-    names.push("termaxa.ps1".to_string());
-    names
-}
-
-/// Every file named `termaxa` a hook that calls the gate by name could run,
-/// in PATH order: the first is the one it runs.
-fn termaxa_on_path(path: Option<&std::ffi::OsStr>, pathext: Option<&str>) -> Vec<PathBuf> {
-    let Some(path) = path else {
-        return Vec::new();
-    };
-    let mut out: Vec<PathBuf> = Vec::new();
-    for dir in std::env::split_paths(path) {
-        for name in termaxa_names(pathext) {
-            let candidate = dir.join(&name);
-            if !candidate.is_file() || !runnable(&candidate) {
-                continue;
-            }
-            if !out.iter().any(|seen| same_file(seen, &candidate)) {
-                out.push(candidate);
-            }
-        }
-    }
-    out
-}
-
-#[cfg(unix)]
-fn runnable(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-}
-
-#[cfg(not(unix))]
-fn runnable(_: &Path) -> bool {
-    true
-}
-
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => a == b,
-    }
-}
-
 /// Whether a file looks like a stand-in rather than the gate: a script, or
 /// a program far smaller than any build of the gate (every release binary
 /// is over 4 MB; a stub is a few bytes, `true` a few dozen kilobytes).
@@ -616,7 +570,7 @@ fn report_on_path(on_path: &[PathBuf], exe: Option<&Path>) -> Option<String> {
         return None;
     };
     let mut problem = None;
-    if exe.is_some_and(|e| same_file(first, e)) {
+    if exe.is_some_and(|e| crate::delete::same_file(first, e)) {
         println!(
             "  {}",
             dim("a hook that calls `termaxa` by name runs this binary")
@@ -1408,7 +1362,7 @@ mod tests {
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let path = std::env::join_paths([&plain, &stub, &real]).unwrap();
-        let found = termaxa_on_path(Some(&path), None);
+        let found = crate::delete::termaxa_on_path(Some(&path), None);
         assert_eq!(found, [stub.join("termaxa"), real.join("termaxa")]);
         assert!(looks_like_a_stand_in(&found[0]).is_some_and(|w| w.contains("script")));
         assert!(looks_like_a_stand_in(&found[1]).is_none());
@@ -1418,12 +1372,12 @@ mod tests {
             "a stub first is a problem"
         );
         assert!(report_on_path(&found[1..], Some(&real.join("termaxa"))).is_none());
-        assert!(termaxa_on_path(None, None).is_empty());
+        assert!(crate::delete::termaxa_on_path(None, None).is_empty());
     }
 
     #[test]
     fn windows_runs_termaxa_under_every_pathext_name_and_ps1() {
-        let names = termaxa_names(Some(".COM;.EXE;.BAT"));
+        let names = crate::delete::termaxa_names(Some(".COM;.EXE;.BAT"));
         if cfg!(windows) {
             assert_eq!(
                 names,

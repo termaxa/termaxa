@@ -16,7 +16,7 @@ pub fn run(paths: &crate::paths::Paths, argv: &[String]) -> Result<i32> {
     // As in the hook: the file once this machine has accepted it, the
     // starter until then.
     let policy = Policy::load_accepted(&paths.policy_file(), &paths.state_dir)?;
-    if let Some(note) = policy.unaccepted_note() {
+    if let Some(note) = policy.notes() {
         eprintln!("{}", crate::ui::dim(&format!("ℹ{note}")));
     }
     let ctx =
