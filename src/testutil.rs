@@ -394,6 +394,13 @@ impl TestEnv {
 
         let previous_home = std::env::var_os("TERMAXA_HOME");
         std::env::set_var("TERMAXA_HOME", tree.path().join("home"));
+        // `XDG_CONFIG_HOME` moves what the floor guards under `.config`
+        // (0.28.0), and a machine may set it: CI's Ubuntu runner does, and
+        // `.config/other/settings.json` was then read as inside it. A test
+        // starts without it; one that means it to be set sets it
+        // (`set_var`), and the guard gives the machine's back.
+        let previous_vars = vec![("XDG_CONFIG_HOME", std::env::var_os("XDG_CONFIG_HOME"))];
+        std::env::remove_var("XDG_CONFIG_HOME");
         HELD.with(|held| held.set(held.get() + 1));
 
         let watch = real_state_root().map(|dir| {
@@ -408,7 +415,7 @@ impl TestEnv {
             previous_cwd: None,
             previous_path: None,
             previous_claude: None,
-            previous_vars: Vec::new(),
+            previous_vars,
             watch,
         }
     }
