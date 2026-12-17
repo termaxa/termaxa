@@ -2149,10 +2149,12 @@ pub fn run(
     let policy_path = termaxa_dir.join("policy.yaml");
     let found = policy_path.exists();
     if found {
-        println!("• .termaxa/policy.yaml already exists — leaving it untouched");
-        if observe {
-            println!("  to observe, set `mode: observe` in it and run `termaxa accept`");
-        }
+        say_found(
+            ".termaxa/policy.yaml",
+            &policy_path,
+            observe,
+            "termaxa accept",
+        );
     } else {
         // A project a plugin's hook has watched (decision #147) has a record
         // of what the starter would have asked, and the rules that record
@@ -2537,13 +2539,12 @@ pub fn run_hermes(observe: bool) -> Result<()> {
     let policy_path = paths.policy_file();
     let found = policy_path.exists();
     if found {
-        println!(
-            "• {} already exists — leaving it untouched",
-            policy_path.display()
+        say_found(
+            &policy_path.display().to_string(),
+            &policy_path,
+            observe,
+            "termaxa accept --hermes",
         );
-        if observe {
-            println!("  to observe, set `mode: observe` in it and run `termaxa accept --hermes`");
-        }
     } else {
         fs::write(&policy_path, starter_policy(observe))?;
         let mode = if observe { ", observe mode" } else { "" };
@@ -2670,12 +2671,31 @@ fn at_a_terminal() -> bool {
     }
 }
 
-/// Hash the policy and store the baseline in the project's state dir.
-/// Returns the short form for display, or `None` if the policy could not be
-/// read (which `doctor` will report on its own terms).
-///
-/// Takes the state dir rather than resolving it, so the test does not have to
-/// go through `$TERMAXA_HOME`.
+/// What `init` says of a policy it finds and leaves as it is: the mode the
+/// file keeps, so that `--observe` is not taken for having set it, and how
+/// to change it. Until Dec 15, 2026, `init --observe` in a project with a
+/// policy said it left the file untouched and how to observe, and nothing of
+/// the mode the file kept; the person asked for it to say the mode had not
+/// changed. A file that does not read as a policy is named without a mode.
+fn say_found(shown: &str, policy_path: &Path, observe: bool, accept: &str) {
+    let mode = crate::policy::Policy::load(policy_path)
+        .ok()
+        .map(|p| p.mode);
+    match mode {
+        Some(m) => println!(
+            "• {shown} already exists (mode: {}) — leaving it untouched",
+            m.as_str()
+        ),
+        None => println!("• {shown} already exists — leaving it untouched"),
+    }
+    if observe && mode != Some(crate::policy::Mode::Observe) {
+        let stays = mode
+            .map(|m| format!("its mode stays `{}`: ", m.as_str()))
+            .unwrap_or_default();
+        println!("  {stays}to observe, set `mode: observe` in it and run `{accept}`");
+    }
+}
+
 /// Whether a policy found already there is in force on this machine, and
 /// how to put it in force when it is not.
 fn say_accepted(state_dir: &Path, policy_path: &Path, fix: &str) {
@@ -2774,6 +2794,12 @@ pub fn accept(dir: &Path, hermes: bool) -> Result<i32> {
     Ok(0)
 }
 
+/// Hash the policy and store the baseline in the project's state dir.
+/// Returns the short form for display, or `None` if the policy could not be
+/// read (which `doctor` will report on its own terms).
+///
+/// Takes the state dir rather than resolving it, so the test does not have to
+/// go through `$TERMAXA_HOME`.
 fn record_fingerprint(state_dir: &Path, policy_path: &Path) -> Result<Option<String>> {
     let Some(hash) = crate::fingerprint::of_file(policy_path) else {
         return Ok(None);

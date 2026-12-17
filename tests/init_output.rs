@@ -42,8 +42,13 @@ fn controlled_path(root: &Path) -> PathBuf {
 }
 
 fn init_in(home: &Path, dir: &Path, bin: &Path) -> String {
+    init_with(home, dir, bin, &[])
+}
+
+fn init_with(home: &Path, dir: &Path, bin: &Path, args: &[&str]) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_termaxa"))
         .arg("init")
+        .args(args)
         .current_dir(dir)
         .env("TERMAXA_HOME", home)
         .env("NO_COLOR", "1")
@@ -297,6 +302,55 @@ fn init_at_a_terminal_writes_only_what_the_person_accepted() {
     assert_eq!(verdict(&home, &proj, "npm run build"), "allow");
     assert_eq!(verdict(&home, &proj, "npx prisma generate"), "ask");
     assert_eq!(verdict(&home, &proj, "npm run build && rm -rf /"), "deny");
+}
+
+/// A policy `init` finds is left as it is, and `init` names the mode it
+/// keeps, so that `--observe` is not taken for having set it, and says how to
+/// change it (Dec 15, 2026). Only `--observe` is told how, and only where the
+/// file does not observe already.
+#[test]
+fn init_names_the_mode_of_a_policy_it_leaves_alone() {
+    let tmp = scratch("found-mode");
+    let bin = controlled_path(&tmp);
+    let home = tmp.join("home");
+    let policy = "version: 1\ndefault: ask\nrules: []\n";
+
+    let enforced = tmp.join("enforced");
+    std::fs::create_dir_all(enforced.join(".termaxa")).expect("a project with a policy");
+    std::fs::write(enforced.join(".termaxa").join("policy.yaml"), policy).expect("its policy");
+    let out = init_with(&home, &enforced, &bin, &["--observe"]);
+    assert!(
+        out.contains(".termaxa/policy.yaml already exists (mode: enforce)"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "its mode stays `enforce`: to observe, set `mode: observe` in it and run `termaxa accept`"
+        ),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(enforced.join(".termaxa").join("policy.yaml")).unwrap(),
+        policy,
+        "the file is left as it was"
+    );
+    let out = init_in(&home, &enforced, &bin);
+    assert!(out.contains("already exists (mode: enforce)"), "{out}");
+    assert!(
+        !out.contains("to observe"),
+        "only --observe is told how: {out}"
+    );
+
+    let observed = tmp.join("observed");
+    std::fs::create_dir_all(observed.join(".termaxa")).expect("a project with a policy");
+    std::fs::write(
+        observed.join(".termaxa").join("policy.yaml"),
+        format!("mode: observe\n{policy}"),
+    )
+    .expect("its policy");
+    let out = init_with(&home, &observed, &bin, &["--observe"]);
+    assert!(out.contains("already exists (mode: observe)"), "{out}");
+    assert!(!out.contains("to observe"), "nothing to change: {out}");
 }
 
 /// `init` accepts the policy it writes, and only that one: a policy already
