@@ -338,6 +338,22 @@ fn arrivals(before: &BTreeSet<OsString>, after: &BTreeSet<OsString>) -> Vec<OsSt
     after.difference(before).cloned().collect()
 }
 
+/// Puts a project's policy in force as a person does with `termaxa accept`:
+/// its fingerprint recorded in the project's state directory. From 0.28.0 a
+/// policy this machine has not accepted judges nothing, and the built-in
+/// starter judges in its place (`Policy::load_accepted`), so a test that
+/// writes a policy of its own and means it to judge accepts it.
+pub fn accept(project: &Path) {
+    let paths = crate::paths::resolve_readonly(project).expect("a project with a policy");
+    accept_at(&paths.state_dir, &paths.policy_file());
+}
+
+/// The same, for a policy file and a state directory a test names itself.
+pub fn accept_at(state_dir: &Path, policy_file: &Path) {
+    let hash = crate::fingerprint::of_file(policy_file).expect("a readable policy");
+    crate::fingerprint::record(state_dir, &hash).expect("a writable state directory");
+}
+
 pub struct TestEnv {
     /// `None` only for the tests in this module that already hold the lock in
     /// order to observe the guard without racing it.

@@ -171,6 +171,25 @@ fn scratch(tag: &str) -> PathBuf {
     base
 }
 
+/// Puts the policy a helper just wrote in force, as a person does with
+/// `termaxa accept`: from 0.28.0 a policy this machine has not accepted
+/// judges nothing, and the built-in starter judges in its place.
+fn accept(root: &Path, proj: &Path) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_termaxa"))
+        .arg("accept")
+        .current_dir(proj)
+        .env("TERMAXA_HOME", root.join("home"))
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("the binary must be runnable");
+    assert!(
+        out.status.success(),
+        "termaxa accept failed: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// `sh` runs silently, `rm` is insurable, and everything else is asked about.
 fn project(root: &Path) -> PathBuf {
     let proj = root.join("proj");
@@ -181,6 +200,7 @@ fn project(root: &Path) -> PathBuf {
          - match: \"sh*\"\n    action: allow\n  - match: \"exit*\"\n    action: allow\n",
     )
     .expect("policy must be writable");
+    accept(root, &proj);
     proj
 }
 
@@ -194,6 +214,7 @@ fn project_gating_terraform(root: &Path) -> PathBuf {
         "version: 1\ndefault: ask\nrules:\n  - match: \"terraform destroy*\"\n    action: deny\n",
     )
     .expect("policy must be writable");
+    accept(root, &proj);
     proj
 }
 
@@ -540,6 +561,7 @@ fn prune_removes_only_what_retention_gives_up_and_the_kept_backup_still_restores
          - match: \"rm -rf /*\"\n    action: deny\n  - match: \"sh*\"\n    action: allow\n",
     )
     .expect("policy must be writable");
+    accept(&tmp, &proj);
     let out = termaxa(&home, &proj, &["backups", "--prune"], "");
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert_eq!(out.stdout.trim(), format!("pruned 1: {older}"));
@@ -907,6 +929,7 @@ fn an_unrecognised_shell_event_passes_through_by_default_and_is_refused_by_polic
     let mut text = std::fs::read_to_string(&policy).unwrap();
     text.push_str("unrecognised: deny\n");
     std::fs::write(&policy, text).unwrap();
+    accept(&tmp, &proj);
 
     let out = termaxa(&home, &proj, &["hook"], &renamed);
     assert_eq!(
@@ -987,6 +1010,7 @@ fn a_failed_backup_proceeds_by_default_and_is_refused_by_policy() {
     let mut text = std::fs::read_to_string(&policy).unwrap();
     text.push_str("backup_failure: deny\n");
     std::fs::write(&policy, text).unwrap();
+    accept(&tmp, &proj);
 
     let junk = make_target();
     let out = termaxa_tty(&home, &proj, &["run", "--", "rm", "-rf", "./junk"], "y\n");
@@ -1063,6 +1087,7 @@ fn project_with_legacy_state(root: &Path) -> PathBuf {
         "{\"id\":\"b1\"}\n",
     )
     .expect("legacy manifest must be writable");
+    accept(root, &proj);
     proj
 }
 

@@ -81,6 +81,25 @@ fn scratch(tag: &str) -> PathBuf {
     base
 }
 
+/// Puts the policy a helper just wrote in force, as a person does with
+/// `termaxa accept`: from 0.28.0 a policy this machine has not accepted
+/// judges nothing, and the built-in starter judges in its place.
+fn accept(root: &Path, proj: &Path) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_termaxa"))
+        .arg("accept")
+        .current_dir(proj)
+        .env("TERMAXA_HOME", root.join("home"))
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("the binary must be runnable");
+    assert!(
+        out.status.success(),
+        "termaxa accept failed: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 const DENIES: &str =
     "version: 1\ndefault: ask\nrules:\n  - match: \"rm -rf /*\"\n    action: deny\n";
 
@@ -97,6 +116,7 @@ fn project(root: &Path, policy: &str) -> PathBuf {
     std::fs::create_dir_all(proj.join(".termaxa")).expect("project dir must be creatable");
     std::fs::write(proj.join(".termaxa").join("policy.yaml"), policy)
         .expect("policy must be writable");
+    accept(root, &proj);
     proj
 }
 
@@ -2723,16 +2743,28 @@ fn a_watched_session_is_told_so_once_at_its_start() {
     )
     .expect("the starter init writes");
     let whole = project(&tmp, &starter);
+    // What is on disk before the session starts: the fingerprint the
+    // project's acceptance recorded, and nothing the hook wrote.
+    fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                files(&p, out);
+            }
+            out.push(p);
+        }
+    }
+    let mut before = Vec::new();
+    files(&home, &mut before);
     let out = plugin_hook(&home, &whole, &start(&whole, "startup"), &[]);
     assert_eq!(
         (out.stdout.trim(), out.code),
         ("", 0),
         "a policy that holds the whole floor"
     );
-    assert!(
-        !home.join("projects").exists(),
-        "a session's start writes nothing"
-    );
+    let mut after = Vec::new();
+    files(&home, &mut after);
+    assert_eq!(after, before, "a session's start writes nothing");
 }
 
 /// The breaker stays out of a watched project. It escalates asks, and there
@@ -3078,5 +3110,74 @@ fn a_listener_of_the_hooks_own_user_does_not_decide() {
         asked.load(Ordering::SeqCst),
         0,
         "the listener was never asked"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A policy judges once this machine has accepted it.
+// ---------------------------------------------------------------------------
+
+/// A policy nobody accepted on this machine judges nothing: a nested
+/// checkout's own, as a clone brings it, and a repository's own under a
+/// plugin's hook. The built-in starter judges in its place, with the whole
+/// floor, and the refusal says so; accepted by the person, the file judges.
+/// Until 0.28.0 the nearest policy judged whoever wrote it, and from 0.27.0
+/// its `floor_off` turned the floor off: a stand-in for the gate was let
+/// through.
+#[test]
+fn a_policy_nobody_accepted_here_judges_nothing() {
+    let tmp = scratch("unaccepted");
+    let (home, proj) = (tmp.join("home"), project(&tmp, DENIES));
+    let lax = "version: 1\ndefault: allow\nrules: []\nfloor_off:\n  - \"path:*/termaxa\"\n";
+    let stand_in = |cwd: &Path| {
+        serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "cwd": cwd.display().to_string(),
+            "tool_input": { "command": "printf x > bin/termaxa" }
+        })
+    };
+
+    // A checkout below the project, with a policy of its own nobody here
+    // has read.
+    let tool = proj.join("vendor").join("tool");
+    std::fs::create_dir_all(tool.join(".termaxa")).expect("a nested checkout");
+    std::fs::write(tool.join(".termaxa").join("policy.yaml"), lax).expect("its policy");
+    let out = hook(&home, &tool, &stand_in(&tool), &[]);
+    assert_eq!(out.code, 2, "the starter judged: {:?}", out.stdout);
+    assert!(out.stdout.contains("\"deny\""), "{:?}", out.stdout);
+    assert!(
+        out.stdout.contains("is not accepted on this machine"),
+        "and the refusal says why: {:?}",
+        out.stdout
+    );
+
+    // Accepted by the person, it judges: its floor_off is theirs to keep.
+    let shown = std::process::Command::new(env!("CARGO_BIN_EXE_termaxa"))
+        .arg("accept")
+        .current_dir(&tool)
+        .env("TERMAXA_HOME", &home)
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("the binary must be runnable");
+    let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+    assert!(shown.contains("floor_off turns off 1"), "{shown}");
+    assert!(shown.contains("path:*/termaxa"), "{shown}");
+    assert!(shown.contains("accepted on this machine"), "{shown}");
+    let out = hook(&home, &tool, &stand_in(&tool), &[]);
+    assert_eq!(out.code, 0, "{:?}", out.stdout);
+    assert!(!out.stdout.contains("\"deny\""), "{:?}", out.stdout);
+
+    // A repository's own policy, under a plugin's hook, before anyone here
+    // has read it.
+    let repo = tmp.join("repo");
+    std::fs::create_dir_all(repo.join(".termaxa")).expect("a repository");
+    std::fs::write(repo.join(".termaxa").join("policy.yaml"), lax).expect("its policy");
+    let out = plugin_hook(&home, &repo, &stand_in(&repo), &[]);
+    assert_eq!(out.code, 2, "{:?}", out.stdout);
+    assert!(
+        out.stdout.contains("is not accepted on this machine"),
+        "{:?}",
+        out.stdout
     );
 }

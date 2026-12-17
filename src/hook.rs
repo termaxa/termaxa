@@ -763,6 +763,11 @@ fn gate_file_write(w: &FileWrite) -> Outcome {
     if policy.watch && decision.action == Action::Deny {
         reason_shown.push_str(WATCH_SUFFIX);
     }
+    if matches!(decision.action, Action::Ask | Action::Deny) {
+        if let Some(note) = policy.unaccepted_note() {
+            reason_shown.push_str(&note);
+        }
+    }
 
     // OBSERVE MODE, for a native write as for a shell command (v0.21.10).
     // Until then this path had no mode at all: a path rule's deny on
@@ -1044,6 +1049,9 @@ fn protected_write(w: &FileWrite, path: &str, protected: crate::protect::Protect
         }
         if policy.as_ref().is_some_and(|p| p.watch) {
             reason.push_str(WATCH_SUFFIX);
+        }
+        if let Some(note) = policy.as_ref().and_then(|p| p.unaccepted_note()) {
+            reason.push_str(&note);
         }
         if let Ok(log) = AuditLog::new(&paths.state_dir) {
             let (ts_ms, ts) = now();
@@ -1387,7 +1395,9 @@ fn policy_for(paths: &crate::paths::Paths) -> Result<Policy> {
         // which `termaxa init` would have written (docs/dialects.md).
         Policy::builtin()
     } else {
-        Policy::load(&paths.policy_file())
+        // The file judges once this machine has accepted it; until then the
+        // starter does, and a refusal says so (`Policy::load_accepted`).
+        Policy::load_accepted(&paths.policy_file(), &paths.state_dir)
     }
 }
 
@@ -2756,6 +2766,11 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
     if policy.watch && decision.action == Action::Deny {
         reason.push_str(WATCH_SUFFIX);
     }
+    if matches!(decision.action, Action::Ask | Action::Deny) {
+        if let Some(note) = policy.unaccepted_note() {
+            reason.push_str(&note);
+        }
+    }
 
     // A probe must not page anyone: with `notify.on: [deny]` configured,
     // every `termaxa doctor` run would otherwise post a "denied rm -rf /"
@@ -3171,6 +3186,7 @@ mod tests {
             1,
         );
         std::fs::write(proj.join(".termaxa").join("policy.yaml"), policy).unwrap();
+        crate::testutil::accept(&proj);
         std::fs::write(proj.join(".env"), "SECRET=1\n").unwrap();
         std::fs::create_dir_all(proj.join("notes")).unwrap();
         std::fs::write(proj.join("notes").join("a.txt"), "hello\n").unwrap();
@@ -3735,6 +3751,7 @@ mod tests {
         let proj = env.project("proj");
         let policy = proj.join(".termaxa").join("policy.yaml");
         std::fs::write(&policy, crate::init::STARTER_POLICY).unwrap();
+        crate::testutil::accept(&proj);
         let answer = |cmd: &str| -> Option<serde_json::Value> {
             decide(&bash_payload(&proj, "s-notice", cmd))
                 .expect("a project with a policy is judged")
@@ -3772,6 +3789,7 @@ mod tests {
         let mut off = crate::init::STARTER_POLICY.to_string();
         off.push_str("\ndesktop_notify: off\n");
         std::fs::write(&policy, off).unwrap();
+        crate::testutil::accept(&proj);
         let refused = answer("git push --force origin main").expect("a deny is rendered");
         assert_eq!(refused["hookSpecificOutput"]["permissionDecision"], "deny");
         assert!(refused.get("terminalSequence").is_none(), "{refused}");
@@ -4397,6 +4415,8 @@ mod tests {
             );
             assert!(policy.contains(&format!("\nmode: {mode}\n")));
             std::fs::write(proj.join(".termaxa").join("policy.yaml"), policy).unwrap();
+            crate::testutil::accept(&proj);
+            crate::testutil::accept(&proj);
 
             // A file tool, which no mode lets write a guarded file.
             for path in [
@@ -4485,6 +4505,8 @@ mod tests {
             );
             assert!(policy.contains(&format!("\nmode: {mode}\n")));
             std::fs::write(proj.join(".termaxa").join("policy.yaml"), policy).unwrap();
+            crate::testutil::accept(&proj);
+            crate::testutil::accept(&proj);
             std::fs::create_dir_all(proj.join(".claude")).unwrap();
             std::fs::write(proj.join(".claude").join("settings.json"), "{}\n").unwrap();
             std::fs::create_dir_all(proj.join("sub")).unwrap();
@@ -4544,6 +4566,8 @@ mod tests {
             );
             assert!(policy.contains(&format!("\nmode: {mode}\n")));
             std::fs::write(proj.join(".termaxa").join("policy.yaml"), policy).unwrap();
+            crate::testutil::accept(&proj);
+            crate::testutil::accept(&proj);
             std::fs::create_dir_all(proj.join(".claude")).unwrap();
             std::fs::write(proj.join(".claude").join("settings.json"), "{}\n").unwrap();
             std::fs::create_dir_all(proj.join("sub")).unwrap();
