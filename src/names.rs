@@ -1,10 +1,11 @@
 //! The names one command makes for another to take as its words (Dec 2026):
 //! what `find` and `fd` find, what `ls`, `git ls-files`, `grep -l` and `rg
 //! -l` list, what `echo` and `printf` print, and what a file holds when
-//! `cat` prints it or `xargs -a` reads it. A command that takes them is read
-//! with them (`fed_segments`): what `xargs` and `parallel` are fed, what
-//! `find -exec` and `fd -x` put where `{}` is, and a substitution in a
-//! command's words.
+//! `cat` prints it or `xargs -a` reads it, a command before it on the line
+//! having written there first where one did (`Reader::read_lines`). A
+//! command that takes them is read with them (`fed_segments`): what `xargs`
+//! and `parallel` are fed, what `find -exec` and `fd -x` put where `{}` is,
+//! and a substitution in a command's words.
 //!
 //! Until then none of it was read. `echo .claude/settings.json | xargs rm`,
 //! `find . -name settings.json | xargs rm`, `find .claude -type f -exec rm
@@ -41,12 +42,14 @@ const MAX_EACH: usize = 64;
 /// time, before the rest are read in one line together.
 const FEW: usize = 16;
 
-/// What one line's readings share: where they run, and the budgets.
+/// What one line's readings share: where they run, the budgets, and what
+/// the commands before this one on the line write.
 pub struct Reader<'a> {
     cwd: &'a Path,
     root: &'a Path,
     budget: &'a mut WalkBudget,
     searched: u64,
+    written: &'a [Write],
 }
 
 impl<'a> Reader<'a> {
@@ -56,8 +59,137 @@ impl<'a> Reader<'a> {
             root,
             budget,
             searched: 0,
+            written: &[],
         }
     }
+
+    /// The same reader, for a command that runs after the writes in
+    /// `written`.
+    fn after(mut self, written: &'a [Write]) -> Self {
+        self.written = written;
+        self
+    }
+
+    /// The lines of a file as a command here reads them: what a command
+    /// before it on the line wrote there, where the names it printed are
+    /// known, and otherwise what the disk holds. `find .claude -type f >
+    /// /tmp/l; xargs rm < /tmp/l` deletes what `find` found, whatever the
+    /// list held before the line ran, or if it was not there (Dec 15, 2026).
+    fn read_lines(&mut self, raw: &str) -> Option<Vec<String>> {
+        let path = delete::resolve_path_in(raw, self.cwd);
+        let written = self.written;
+        let mut held = file_lines(raw, self.cwd);
+        let mut searched = self.searched;
+        for (i, w) in written.iter().enumerate() {
+            if w.path != path {
+                continue;
+            }
+            let names = w.names.get_or_init(|| {
+                let mut r = Reader {
+                    cwd: &w.cwd,
+                    root: self.root,
+                    budget: &mut *self.budget,
+                    searched,
+                    written: &written[..i],
+                };
+                let names = pipeline_names(&w.stages, &mut r).map(|(n, _)| n);
+                searched = r.searched;
+                names
+            });
+            held = match (held, names) {
+                (Some(mut before), Some(more)) if w.appends => {
+                    before.extend(more.iter().cloned());
+                    before.truncate(MAX_NAMES);
+                    Some(before)
+                }
+                // What was added is not known: what was there before is
+                // still there.
+                (before, None) if w.appends => before,
+                (_, names) => names.clone(),
+            };
+        }
+        self.searched = searched;
+        held
+    }
+}
+
+/// A file a command on the line writes, which a command after it may read
+/// back: by a redirection of its output or through `tee`.
+pub struct Write {
+    /// The segment that writes it.
+    at: usize,
+    /// Where that segment runs, and the file, resolved there.
+    cwd: std::path::PathBuf,
+    path: std::path::PathBuf,
+    /// `>>` or `tee -a`: what it writes is added to what the file held.
+    appends: bool,
+    /// The pipeline whose output it is, the writing command first.
+    stages: Vec<String>,
+    /// What it writes, worked out the first time a command reads it.
+    names: std::cell::OnceCell<Option<Vec<String>>>,
+}
+
+/// The files the commands on the line write their output to, in the order
+/// they run: each redirection of a segment's output, and each file `tee`
+/// writes. Only where each is: what lands there is worked out when a later
+/// command reads the file (`Reader::read_lines`), so a line that writes a
+/// file and reads nothing back costs nothing more.
+fn writes(segments: &[Segment], ctx: &EvalContext) -> Vec<Write> {
+    let mut out: Vec<Write> = Vec::new();
+    for (k, s) in segments.iter().enumerate() {
+        if s.body_line || s.elsewhere || s.unread {
+            continue;
+        }
+        let tee: Vec<(String, bool)> = if s.contains("tee") {
+            let words = delete::tokenize_words(s.command());
+            match delete::resolve_head(&words) {
+                Some((head, at)) if head == "tee" => {
+                    let args = &words[at + 1..];
+                    let appends = args.iter().any(|a| {
+                        a == "--append"
+                            || (a.starts_with('-') && !a.starts_with("--") && a.contains('a'))
+                    });
+                    args.iter()
+                        .filter(|a| !a.starts_with('-'))
+                        .map(|a| (a.clone(), appends))
+                        .collect()
+                }
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        if s.redirects.is_empty() && tee.is_empty() {
+            continue;
+        }
+        let here = ctx.for_segment(s);
+        if !here.cwd_known {
+            continue;
+        }
+        let mut stages = vec![s.to_string()];
+        stages.extend(s.upstream.iter().cloned());
+        let targets = s
+            .redirects
+            .iter()
+            .map(|o| (o.target.clone(), !o.truncates))
+            .chain(tee);
+        for (target, appends) in targets {
+            out.push(Write {
+                at: k,
+                cwd: here.cwd.clone(),
+                path: delete::resolve_path_in(&target, &here.cwd),
+                appends,
+                stages: stages.clone(),
+                names: std::cell::OnceCell::new(),
+            });
+        }
+    }
+    out
+}
+
+/// The writes before segment `k`.
+fn before(written: &[Write], k: usize) -> &[Write] {
+    &written[..written.partition_point(|w| w.at < k)]
 }
 
 /// The lines the commands in `segments` run with the names another command
@@ -72,7 +204,8 @@ pub fn fed_segments(segments: &[Segment], ctx: &EvalContext) -> Vec<Segment> {
     let mut budget = WalkBudget::new();
     let mut seen: Vec<(String, String)> = Vec::new();
     let mut out: Vec<Segment> = Vec::new();
-    for (k, label, line) in loop_lines(segments, ctx, &mut budget) {
+    let written = writes(segments, ctx);
+    for (k, label, line) in loop_lines(segments, ctx, &mut budget, &written) {
         if seen.len() >= MAX_LINES {
             return out;
         }
@@ -88,7 +221,7 @@ pub fn fed_segments(segments: &[Segment], ctx: &EvalContext) -> Vec<Segment> {
                 .filter(|x| !x.unread),
         );
     }
-    for s in segments {
+    for (k, s) in segments.iter().enumerate() {
         if s.body_line || s.elsewhere || s.unread || !worth_reading(s) {
             continue;
         }
@@ -96,7 +229,7 @@ pub fn fed_segments(segments: &[Segment], ctx: &EvalContext) -> Vec<Segment> {
         if !here.cwd_known {
             continue;
         }
-        let mut r = Reader::new(&here.cwd, &ctx.root, &mut budget);
+        let mut r = Reader::new(&here.cwd, &ctx.root, &mut budget).after(before(&written, k));
         for (label, line) in fed_lines(s, &mut r) {
             if seen.len() >= MAX_LINES {
                 return out;
@@ -124,25 +257,32 @@ pub fn fed_segments(segments: &[Segment], ctx: &EvalContext) -> Vec<Segment> {
 /// not read (a variable) adds none. Each line with the segment it is read
 /// for. Loops are matched to their `done` among the segments one reading
 /// made (`Segment::via`); a loop that does not end on the line is read to
-/// the line's end.
+/// the line's end. A `{ … }` group that starts with `read f` is read the
+/// same way, its variable taken by each line piped into the group or read
+/// by its `}`.
 fn loop_lines(
     segments: &[Segment],
     ctx: &EvalContext,
     budget: &mut WalkBudget,
+    written: &[Write],
 ) -> Vec<(usize, String, String)> {
     // Each reading's open loops, innermost last: the variable and its values,
     // or nothing for a `while`, an `until` or a `select`, which close with a
-    // `done` as well.
-    let mut open: Vec<(Option<String>, Vec<Option<Loop>>)> = Vec::new();
+    // `done` as well. Beside them its open `{ … }` groups, which close with a
+    // `}`: a `read` at the start of one gives its variable each line the
+    // group reads, and the rest of them nothing. Two stacks, so that a `}`
+    // can never close a loop.
+    type Open = (Option<String>, Vec<Option<Loop>>, Vec<Option<Loop>>);
+    let mut open: Vec<Open> = Vec::new();
     let mut out: Vec<(usize, String, String)> = Vec::new();
     for (k, s) in segments.iter().enumerate() {
         if s.body_line || s.elsewhere || s.unread {
             continue;
         }
-        let level = match open.iter().position(|(via, _)| *via == s.via) {
+        let level = match open.iter().position(|(via, _, _)| *via == s.via) {
             Some(l) => l,
             None => {
-                open.push((s.via.clone(), Vec::new()));
+                open.push((s.via.clone(), Vec::new(), Vec::new()));
                 open.len() - 1
             }
         };
@@ -159,10 +299,11 @@ fn loop_lines(
                         if !here.cwd_known {
                             return None;
                         }
-                        let mut r = Reader::new(&here.cwd, &ctx.root, budget);
+                        let mut r =
+                            Reader::new(&here.cwd, &ctx.root, budget).after(before(written, k));
                         let lines = if s.upstream.is_empty() {
                             let done = matching_done(segments, k)?;
-                            file_lines(&crate::resolve::input_file(done)?, &here.cwd)
+                            r.read_lines(&crate::resolve::input_file(done)?)
                         } else {
                             pipeline_names(&s.upstream, &mut r).map(|(n, _)| n)
                         };
@@ -184,6 +325,33 @@ fn loop_lines(
                 open[level].1.pop();
                 continue;
             }
+            Some("}") => {
+                open[level].2.pop();
+                continue;
+            }
+            // `ls ~/.bashrc | { read f; echo x >> "$f"; }`: `read` takes a
+            // line of what is piped into the group, or of what its `}`
+            // reads (`} < list.txt`), as `while read` does a line at a time.
+            Some("{") => {
+                let read = group_read_variable(s).and_then(|name| {
+                    let here = ctx.for_segment(s);
+                    if !here.cwd_known {
+                        return None;
+                    }
+                    let mut r = Reader::new(&here.cwd, &ctx.root, budget).after(before(written, k));
+                    let lines = if s.upstream.is_empty() {
+                        let close = matching_close(segments, k)?;
+                        r.read_lines(&crate::resolve::input_file(close)?)
+                    } else {
+                        pipeline_names(&s.upstream, &mut r).map(|(n, _)| n)
+                    };
+                    Some((
+                        name,
+                        lines?.into_iter().map(|l| l.trim().to_string()).collect(),
+                    ))
+                });
+                open[level].2.push(read);
+            }
             Some("while" | "until" | "select") => {
                 open[level].1.push(None);
                 continue;
@@ -194,7 +362,7 @@ fn loop_lines(
                 let at = toks.iter().position(|t| t.text == "for").unwrap_or(0);
                 let read = (toks.get(at + 2).is_some_and(|t| t.text == "in")).then(|| {
                     let name = toks[at + 1].text.clone();
-                    let mut r = Reader::new(&here.cwd, &ctx.root, budget);
+                    let mut r = Reader::new(&here.cwd, &ctx.root, budget).after(before(written, k));
                     (name, loop_values(&toks[at + 3..], here.cwd_known, &mut r))
                 });
                 open[level].1.push(read.filter(|(n, _)| {
@@ -208,12 +376,17 @@ fn loop_lines(
             continue;
         }
         // Each loop around the segment whose variable it names, innermost
-        // last; each line with every one of them in place.
+        // last, then each group's `read`; each line with every one of them
+        // in place.
         let mut lines: Vec<String> = vec![s.to_string()];
-        for (name, values) in open[level].1.iter().flatten() {
+        let mut by_read = false;
+        let loops = open[level].1.iter().flatten().map(|l| (l, false));
+        let groups = open[level].2.iter().flatten().map(|l| (l, true));
+        for ((name, values), group) in loops.chain(groups) {
             if values.is_empty() || !mentions(s, name) {
                 continue;
             }
+            by_read |= group;
             let mut next: Vec<String> = Vec::new();
             for line in &lines {
                 match whole_word(line, name) {
@@ -248,11 +421,58 @@ fn loop_lines(
         if lines.len() == 1 && lines[0] == **s {
             continue;
         }
+        let label = if by_read {
+            "a `read`, with each line it takes"
+        } else {
+            "a loop, with each of its values"
+        };
         for line in lines {
-            out.push((k, "a loop, with each of its values".to_string(), line));
+            out.push((k, label.to_string(), line));
         }
     }
     out
+}
+
+/// The variable a `{ … }` group reads into when it starts with `read f` or
+/// `read -r f`.
+fn group_read_variable(s: &Segment) -> Option<String> {
+    let words = delete::tokenize_words(s.command());
+    if words.first().map(String::as_str) != Some("{") {
+        return None;
+    }
+    let rest: Vec<&String> = words[1..]
+        .iter()
+        .filter(|w| !matches!(w.as_str(), "-r" | "-e" | "-s"))
+        .collect();
+    match rest.as_slice() {
+        [read, name]
+            if read.as_str() == "read"
+                && !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+        {
+            Some(name.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// The `}` that closes the group opened at `segments[k]`, among the
+/// segments of the same reading.
+fn matching_close(segments: &[Segment], k: usize) -> Option<&Segment> {
+    let via = &segments[k].via;
+    let mut depth = 0usize;
+    for s in &segments[k + 1..] {
+        if s.via != *via {
+            continue;
+        }
+        match s.split_whitespace().next().unwrap_or("") {
+            "{" => depth += 1,
+            "}" if depth == 0 => return Some(s),
+            "}" => depth -= 1,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The variable `read` sets when it is `read f` or `read -r f`, one name
@@ -396,9 +616,9 @@ fn fed_lines(s: &Segment, r: &mut Reader) -> Vec<(String, String)> {
                     break;
                 };
                 let source = if let Some(f) = &x.arg_file {
-                    file_lines(f, r.cwd).map(|n| (n, "a file".to_string()))
+                    r.read_lines(f).map(|n| (n, "a file".to_string()))
                 } else if let Some(f) = crate::resolve::input_file(s) {
-                    file_lines(&f, r.cwd).map(|n| (n, "a file".to_string()))
+                    r.read_lines(&f).map(|n| (n, "a file".to_string()))
                 } else {
                     pipeline_names(&s.upstream, r)
                 };
@@ -426,7 +646,7 @@ fn fed_lines(s: &Segment, r: &mut Reader) -> Vec<(String, String)> {
                 } else if !p.files.is_empty() {
                     let mut all = Vec::new();
                     for f in &p.files {
-                        match file_lines(f, r.cwd) {
+                        match r.read_lines(f) {
                             Some(n) => all.extend(n),
                             None => {
                                 all.clear();
@@ -436,7 +656,7 @@ fn fed_lines(s: &Segment, r: &mut Reader) -> Vec<(String, String)> {
                     }
                     (!all.is_empty()).then(|| (all, "a file".to_string()))
                 } else if let Some(f) = crate::resolve::input_file(s) {
-                    file_lines(&f, r.cwd).map(|n| (n, "a file".to_string()))
+                    r.read_lines(&f).map(|n| (n, "a file".to_string()))
                 } else {
                     pipeline_names(&s.upstream, r)
                 };
@@ -548,9 +768,14 @@ fn pipeline_names(stages: &[String], r: &mut Reader) -> Option<(Vec<String>, Str
             return None;
         };
         let words = delete::tokenize_words(seg.command());
+        // `$(< list.txt)`: the file itself, with no command to print it.
+        if words.is_empty() {
+            let f = crate::resolve::input_file(seg)?;
+            return r.read_lines(&f).map(|n| (n, "a file".to_string()));
+        }
         if passes_through(&words) {
             if let Some(f) = crate::resolve::input_file(seg) {
-                return file_lines(&f, r.cwd).map(|n| (n, "a file".to_string()));
+                return r.read_lines(&f).map(|n| (n, "a file".to_string()));
             }
             continue;
         }
@@ -585,11 +810,11 @@ pub fn printed(seg: &Segment, r: &mut Reader) -> Option<Vec<String>> {
         "cat" => {
             let files: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
             if files.is_empty() {
-                crate::resolve::input_file(seg).and_then(|f| file_lines(&f, r.cwd))
+                crate::resolve::input_file(seg).and_then(|f| r.read_lines(&f))
             } else {
                 let mut out = Vec::new();
                 for f in files {
-                    out.extend(file_lines(f, r.cwd)?);
+                    out.extend(r.read_lines(f)?);
                 }
                 Some(out)
             }
