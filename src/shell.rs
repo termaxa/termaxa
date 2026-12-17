@@ -3286,9 +3286,14 @@ fn powershell_encoded(args: &[String]) -> Option<String> {
             name == "e" || name == "ec" || (name.len() >= 3 && "encodedcommand".starts_with(&name));
         if encoded {
             let bytes = base64_decode(args.get(i + 1)?)?;
+            // The bytes in pairs, as arrays (clippy 1.98's
+            // chunks_exact_to_as_chunks); an odd last byte is the remainder
+            // as_chunks leaves out, and is U+FFFD below.
             let units: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| u16::from_le_bytes(*p))
                 .collect();
             // As .NET's `Encoding.Unicode` decodes it (PowerShell's own
             // `Base64ToString`): a lone surrogate, or an odd byte at the
