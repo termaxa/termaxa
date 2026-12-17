@@ -37,6 +37,9 @@ const MAX_SEARCH_TOTAL: u64 = 16 * 1024 * 1024;
 /// for one command that runs once for each name (`xargs -I`).
 const MAX_LINES: usize = 64;
 const MAX_EACH: usize = 64;
+/// How many names a command that runs once for each is read with one at a
+/// time, before the rest are read in one line together.
+const FEW: usize = 16;
 
 /// What one line's readings share: where they run, and the budgets.
 pub struct Reader<'a> {
@@ -69,6 +72,22 @@ pub fn fed_segments(segments: &[Segment], ctx: &EvalContext) -> Vec<Segment> {
     let mut budget = WalkBudget::new();
     let mut seen: Vec<(String, String)> = Vec::new();
     let mut out: Vec<Segment> = Vec::new();
+    for (k, label, line) in loop_lines(segments, ctx, &mut budget) {
+        if seen.len() >= MAX_LINES {
+            return out;
+        }
+        let s = &segments[k];
+        let key = (line.clone(), format!("{:?}", s.dir));
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        out.extend(
+            crate::shell::segments_run_by(s, &line, &label)
+                .into_iter()
+                .filter(|x| !x.unread),
+        );
+    }
     for s in segments {
         if s.body_line || s.elsewhere || s.unread || !worth_reading(s) {
             continue;
@@ -95,6 +114,257 @@ pub fn fed_segments(segments: &[Segment], ctx: &EvalContext) -> Vec<Segment> {
         }
     }
     out
+}
+
+/// The lines a `for` loop's body runs, its variable in each one taken by
+/// each of the loop's values: `for d in .claude; do echo {} >
+/// $d/settings.json; done` writes `.claude/settings.json`. The values are
+/// the loop's words as the shell opens them: a literal, a pattern's matches
+/// on the disk, the names a substitution prints (`names`); a word this does
+/// not read (a variable) adds none. Each line with the segment it is read
+/// for. Loops are matched to their `done` among the segments one reading
+/// made (`Segment::via`); a loop that does not end on the line is read to
+/// the line's end.
+fn loop_lines(
+    segments: &[Segment],
+    ctx: &EvalContext,
+    budget: &mut WalkBudget,
+) -> Vec<(usize, String, String)> {
+    // Each reading's open loops, innermost last: the variable and its values,
+    // or nothing for a `while`, an `until` or a `select`, which close with a
+    // `done` as well.
+    let mut open: Vec<(Option<String>, Vec<Option<Loop>>)> = Vec::new();
+    let mut out: Vec<(usize, String, String)> = Vec::new();
+    for (k, s) in segments.iter().enumerate() {
+        if s.body_line || s.elsewhere || s.unread {
+            continue;
+        }
+        let level = match open.iter().position(|(via, _)| *via == s.via) {
+            Some(l) => l,
+            None => {
+                open.push((s.via.clone(), Vec::new()));
+                open.len() - 1
+            }
+        };
+        // A `while` or an `until` taken off the front opens a loop. Of
+        // those, `while read f` takes its values a line at a time from what
+        // is piped into it or what its `done` reads (`done < list.txt`).
+        for l in &s.leaders {
+            if matches!(l.as_str(), "while" | "until") {
+                let read = (l == "while")
+                    .then(|| read_variable(s))
+                    .flatten()
+                    .and_then(|name| {
+                        let here = ctx.for_segment(s);
+                        if !here.cwd_known {
+                            return None;
+                        }
+                        let mut r = Reader::new(&here.cwd, &ctx.root, budget);
+                        let lines = if s.upstream.is_empty() {
+                            let done = matching_done(segments, k)?;
+                            file_lines(&crate::resolve::input_file(done)?, &here.cwd)
+                        } else {
+                            pipeline_names(&s.upstream, &mut r).map(|(n, _)| n)
+                        };
+                        Some((
+                            name,
+                            lines?.into_iter().map(|l| l.trim().to_string()).collect(),
+                        ))
+                    });
+                open[level].1.push(read);
+            }
+        }
+        let words: Vec<&str> = s.split_whitespace().collect();
+        let lead = words
+            .iter()
+            .take_while(|w| matches!(**w, "then" | "do" | "else" | "!"))
+            .count();
+        match words.get(lead).copied() {
+            Some("done") => {
+                open[level].1.pop();
+                continue;
+            }
+            Some("while" | "until" | "select") => {
+                open[level].1.push(None);
+                continue;
+            }
+            Some("for") => {
+                let here = ctx.for_segment(s);
+                let toks = delete::tokenize_detailed(s);
+                let at = toks.iter().position(|t| t.text == "for").unwrap_or(0);
+                let read = (toks.get(at + 2).is_some_and(|t| t.text == "in")).then(|| {
+                    let name = toks[at + 1].text.clone();
+                    let mut r = Reader::new(&here.cwd, &ctx.root, budget);
+                    (name, loop_values(&toks[at + 3..], here.cwd_known, &mut r))
+                });
+                open[level].1.push(read.filter(|(n, _)| {
+                    !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                }));
+                continue;
+            }
+            _ => {}
+        }
+        if s.keyword || !s.contains('$') {
+            continue;
+        }
+        // Each loop around the segment whose variable it names, innermost
+        // last; each line with every one of them in place.
+        let mut lines: Vec<String> = vec![s.to_string()];
+        for (name, values) in open[level].1.iter().flatten() {
+            if values.is_empty() || !mentions(s, name) {
+                continue;
+            }
+            let mut next: Vec<String> = Vec::new();
+            for line in &lines {
+                match whole_word(line, name) {
+                    // A variable that is a word of its own: the value in its
+                    // place, quoted, for each of the first few, and with
+                    // more than those one line with every value, which
+                    // names each file the lines would.
+                    Some((before, after)) => {
+                        for v in values.iter().take(FEW) {
+                            next.push(format!("{before}{}{after}", quoted(v)));
+                        }
+                        if values.len() > FEW {
+                            let words: Vec<String> = values.iter().map(|v| quoted(v)).collect();
+                            next.push(format!("{before}{}{after}", words.join(" ")));
+                        }
+                    }
+                    // Inside a word, the value as it is, where nothing in it
+                    // is read by the shell a second time: a `;` or a quote
+                    // in a value is text, and in the line it would not be.
+                    None => {
+                        for v in values.iter().filter(|v| quoted(v) == **v).take(MAX_EACH) {
+                            next.push(crate::shell::subst(line, name, v));
+                        }
+                    }
+                }
+                if next.len() >= MAX_EACH {
+                    break;
+                }
+            }
+            lines = next;
+        }
+        if lines.len() == 1 && lines[0] == **s {
+            continue;
+        }
+        for line in lines {
+            out.push((k, "a loop, with each of its values".to_string(), line));
+        }
+    }
+    out
+}
+
+/// The variable `read` sets when it is `read f` or `read -r f`, one name
+/// taking each line whole.
+fn read_variable(s: &Segment) -> Option<String> {
+    let words = delete::tokenize_words(s.command());
+    let (head, at) = delete::resolve_head(&words)?;
+    if head != "read" {
+        return None;
+    }
+    let rest: Vec<&String> = words[at + 1..]
+        .iter()
+        .filter(|w| !matches!(w.as_str(), "-r" | "-e" | "-s"))
+        .collect();
+    match rest.as_slice() {
+        [name]
+            if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+        {
+            Some(name.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// The `done` that closes the loop opened at `segments[k]`, among the
+/// segments of the same reading.
+fn matching_done(segments: &[Segment], k: usize) -> Option<&Segment> {
+    let via = &segments[k].via;
+    let mut depth = 0usize;
+    for s in &segments[k + 1..] {
+        if s.via != *via {
+            continue;
+        }
+        let first = s.split_whitespace().next().unwrap_or("");
+        depth += s
+            .leaders
+            .iter()
+            .filter(|l| matches!(l.as_str(), "while" | "until"))
+            .count();
+        if matches!(first, "for" | "select" | "while" | "until") {
+            depth += 1;
+        }
+        if first == "done" {
+            if depth == 0 {
+                return Some(s);
+            }
+            depth -= 1;
+        }
+    }
+    None
+}
+
+/// A loop whose values are read: its variable, and each value it takes.
+type Loop = (String, Vec<String>);
+
+/// The values a `for` loop's words give its variable, as the shell opens
+/// them, where they can be read.
+fn loop_values(list: &[delete::Tok], cwd_known: bool, r: &mut Reader) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in list {
+        if t.single_quoted || !(t.text.contains(['$', '`', '[']) || t.has_glob()) {
+            out.push(t.text.clone());
+        } else if let Some(inner) = t
+            .text
+            .strip_prefix("$(")
+            .and_then(|x| x.strip_suffix(')'))
+            .or_else(|| t.text.strip_prefix('`').and_then(|x| x.strip_suffix('`')))
+            .filter(|_| cwd_known)
+        {
+            if let Some((names, _)) = line_names(inner, r) {
+                out.extend(names.iter().flat_map(|n| xargs_words(n)));
+            }
+        } else if !t.text.contains(['$', '`']) && cwd_known {
+            out.extend(crate::words::opened_names(&t.text, r.cwd).unwrap_or_default());
+        }
+        if out.len() >= MAX_NAMES {
+            break;
+        }
+    }
+    out.truncate(MAX_NAMES);
+    out
+}
+
+/// Does `text` name the variable `name` (`$name` or `${name}`)?
+fn mentions(text: &str, name: &str) -> bool {
+    crate::shell::subst(text, name, "\u{0}") != text
+}
+
+/// Where `text` names the variable `name` once, as a word of its own
+/// (`$f`, `"$f"`, `${f}`, `"${f}"`): the text before that word and after it.
+fn whole_word(text: &str, name: &str) -> Option<(String, String)> {
+    let forms = [
+        format!("\"${{{name}}}\""),
+        format!("\"${name}\""),
+        format!("${{{name}}}"),
+        format!("${name}"),
+    ];
+    for form in &forms {
+        let found: Vec<(usize, &str)> = text.match_indices(form.as_str()).collect();
+        let [(at, _)] = found.as_slice() else {
+            continue;
+        };
+        let before = &text[..*at];
+        let after = &text[at + form.len()..];
+        let bounded = before.is_empty() || before.ends_with(char::is_whitespace);
+        let ends = after.is_empty() || after.starts_with(char::is_whitespace);
+        // The one mention there is, and nothing of a longer name.
+        if bounded && ends && !mentions(&format!("{before} {after}"), name) {
+            return Some((before.to_string(), after.to_string()));
+        }
+    }
+    None
 }
 
 /// Could `s` take names another command makes: does it name a command that
@@ -466,10 +736,7 @@ fn run_with(
         return Vec::new();
     }
     let has = placeholder.is_some_and(|p| words.iter().any(|w| w.contains(p)));
-    // A placeholder that is a word of its own stands for each name the same
-    // way, and one line with them all names what each line would.
-    let whole = placeholder.is_some_and(|p| words.iter().all(|w| !w.contains(p) || w == p));
-    if all || whole {
+    let batch = || {
         let mut out: Vec<String> = Vec::new();
         for w in words {
             if placeholder == Some(w.as_str()) {
@@ -481,22 +748,32 @@ fn run_with(
         if !has {
             out.extend(names.iter().cloned());
         }
-        return vec![line_of(&out)];
+        line_of(&out)
+    };
+    if all {
+        return vec![batch()];
     }
-    names
-        .iter()
-        .take(MAX_EACH)
-        .map(|n| {
-            let mut out: Vec<String> = match placeholder {
-                Some(p) => words.iter().map(|w| w.replace(p, n)).collect(),
-                None => words.to_vec(),
-            };
-            if !has {
-                out.push(n.clone());
-            }
-            line_of(&out)
-        })
-        .collect()
+    // A placeholder that is a word of its own: a line for each of the first
+    // few names, as the command runs them, and past those one line with
+    // every name, which names each file the lines would (`ssh {} cmd` run
+    // with two hosts at once is not what runs, but `rm {}` is).
+    let whole = !has || placeholder.is_some_and(|p| words.iter().all(|w| !w.contains(p) || w == p));
+    let each = |n: &String| {
+        let mut out: Vec<String> = match placeholder {
+            Some(p) => words.iter().map(|w| w.replace(p, n)).collect(),
+            None => words.to_vec(),
+        };
+        if !has {
+            out.push(n.clone());
+        }
+        line_of(&out)
+    };
+    if whole && names.len() > FEW {
+        let mut out: Vec<String> = names.iter().take(FEW).map(each).collect();
+        out.push(batch());
+        return out;
+    }
+    names.iter().take(MAX_EACH).map(each).collect()
 }
 
 /// `words` run once for each name with GNU parallel's and fd's replacement
@@ -515,9 +792,8 @@ fn run_with_braces(words: &[String], names: &[String], replace: Option<&str>) ->
         .iter()
         .all(|w| w == whole || !strings.iter().any(|s| w.contains(s)))
     {
-        // The name as a word of its own, or after the command: one line
-        // with them all names what each line would.
-        return run_with(words, names, Some(whole), true);
+        // The name as a word of its own, or after the command.
+        return run_with(words, names, Some(whole), false);
     }
     names
         .iter()
@@ -2236,11 +2512,17 @@ mod tests {
             run_with(&words("rm -f"), &n, None, true),
             vec!["rm -f 'a b' .claude/settings.json"]
         );
-        // A placeholder that is a word of its own: one line names them all.
+        // A placeholder that is a word of its own: a line for each of the
+        // first few names, and past those one more with them all.
         assert_eq!(
             run_with(&words("cp {} /tmp/"), &n, Some("{}"), false),
-            vec!["cp 'a b' .claude/settings.json /tmp/"]
+            vec!["cp 'a b' /tmp/", "cp .claude/settings.json /tmp/"]
         );
+        let many: Vec<String> = (0..20).map(|k| format!("f{k}")).collect();
+        let lines = run_with(&words("rm {}"), &many, Some("{}"), false);
+        assert_eq!(lines.len(), FEW + 1);
+        assert_eq!(lines[0], "rm f0");
+        assert_eq!(lines[FEW], format!("rm {}", many.join(" ")));
         // One inside a word: a line for each name.
         assert_eq!(
             run_with(&words("cp {} {}.bak"), &n, Some("{}"), false),
