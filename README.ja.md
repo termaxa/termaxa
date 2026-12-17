@@ -234,7 +234,7 @@ Policy
   229 rule(s), default ask
   enforce mode (default)
   fingerprint 69edb158b1af
-  ✓ unchanged since 2026-10-07T06:54:22Z
+  ✓ accepted on this machine, unchanged since 2026-10-07T06:54:22Z
 
 Agents
 ✓ Claude Code  hook configured and live
@@ -246,7 +246,7 @@ Preview support
 · terraform  plan previews unavailable
 ```
 
-フィンガープリントは、ポリシーの編集に気づくための仕組みです。`init` がハッシュを記録し、ファイルがそれと一致しなくなると `doctor` が知らせます。`termaxa report` は記録を読んで、何が起きたかを伝えます。
+フィンガープリントは、ポリシーを有効にする仕組みです。`init` は自分が書き出したポリシーのハッシュを記録し、`termaxa accept` はポリシー（モード、デフォルト、ルール、あれば `floor_off`）を表示して、あなたが読んだものを記録します。このマシンで受け入れていないポリシーは、何も判定しません。クローンしたもの、展開したアーカイブに入っていたもの、リポジトリに同梱されたもの、編集したあとのあなた自身のポリシーも同じです。その間は組み込みのスターターが floor をすべて持って代わりに判定し、拒否と確認のたびにそう伝えます。ファイルが記録と一致しなくなると `doctor` が知らせます。受け入れるのはあなたです。floor は `termaxa accept` と `termaxa init` をエージェントには許しません。`termaxa report` は記録を読んで、何が起きたかを伝えます。
 
 ```console
 $ termaxa report
@@ -297,7 +297,7 @@ ran with no copy: 5
 
 **Enforce** が既定です。確認は確認を求め、拒否は拒否し、実行の前に保険をかけます。
 
-**Observe**（`mode: observe`、`termaxa init --observe`、または一台のマシンだけに効かせる `TERMAXA_MODE=observe`）は、すべてを実行し、強制していたら何をしたかを、保険も含めて記録します。フックは黙っているので、エージェント自身の確認プロンプトは変わりません。例外は floor です。`floor: true` が付いた 195 個のスターターのルールは、どちらのモードでも強制されます。保険をかけられないコマンドも同じです。対象は、門番自身の設定と状態（v0.21.3 以降は書き込みが着地するパスで止め、v0.21.4 以降は `cd` のあとでも止めます。それらのファイルを読むのは普通の作業です）、v0.23.0 以降は Claude Code のプラグイン（`.claude/plugins/` の下への書き込みと、`claude plugin disable`・`uninstall`・`remove`）、マシン本体とその復旧ポイント、復旧の手段がないコマンドです：`rm -rf /`、`mkfs`、デバイスへの `dd`、シャドウコピーの削除、`drop database`、データベースのリセット、`kubectl delete`、`terraform destroy`、`docker system prune`、`find -delete`。コピーの予算を超える削除は保険をかけられないため止まります。ただし、ビルドで作り直せるディレクトリ（プロジェクト内の `node_modules`、`.next`、`dist`、`target`、`.venv` とその仲間）は別で、observe モードでは何もコピーせずに実行されます。その中のものは、どれも唯一のコピーではないからです。ポリシーが持っていないスターターの floor のルールは、Termaxa 自身から取り込まれます。v0.20 より前に書いたポリシーも同じです。自分の floor のルールを一つも持たないポリシーが observe を求めた場合は、強制モードになります。設計と計測：[docs/observe-mode.md](docs/observe-mode.md)。
+**Observe**（`mode: observe` または `termaxa init --observe`。`TERMAXA_MODE=enforce` は一台のマシンだけでそれを強制に引き締めます。0.28.0 以降、`TERMAXA_MODE=observe` が強制を緩めることはありません）は、すべてを実行し、強制していたら何をしたかを、保険も含めて記録します。フックは黙っているので、エージェント自身の確認プロンプトは変わりません。例外は floor です。`floor: true` が付いた 281 個のスターターのルールは、どちらのモードでも強制されます。保険をかけられないコマンドも同じです。対象は、門番自身の設定と状態（v0.21.3 以降は書き込みが着地するパスで止め、v0.21.4 以降は `cd` のあとでも止めます。それらのファイルを読むのは普通の作業です）、v0.23.0 以降は Claude Code のプラグイン（`.claude/plugins/` の下への書き込みと、`claude plugin disable`・`uninstall`・`remove`）、0.28.0 以降は門番の実行が依存するもの（収めているディレクトリ、名前の検索、権限を通して見た門番自身のファイル、パッケージマネージャーによるインストールと削除、`termaxa accept`・`init`・`breaker reset`・`resume`・`supervise`、以後のすべてのセッションに設定される `TERMAXA_` の変数）、マシン本体とその復旧ポイント、復旧の手段がないコマンドです：`rm -rf /`、`mkfs`、デバイスへの `dd`、シャドウコピーの削除、`drop database`、データベースのリセット、`kubectl delete`、`terraform destroy`、`docker system prune`、`find -delete`。コピーの予算を超える削除は保険をかけられないため止まります。ただし、ビルドで作り直せるディレクトリ（プロジェクト内の `node_modules`、`.next`、`dist`、`target`、`.venv` とその仲間）は別で、observe モードでは何もコピーせずに実行されます。その中のものは、どれも唯一のコピーではないからです。ポリシーが持っていないスターターの floor のルールは、Termaxa 自身から取り込まれます。v0.20 より前に書いたポリシーも同じです。自分の floor のルールを一つも持たないポリシーが observe を求めた場合は、強制モードになります。設計と計測：[docs/observe-mode.md](docs/observe-mode.md)。
 
 **Supervised**（Unix）は、判断の権限を移します。あなたとして動くデーモンがすべての判断を下し、エージェントは、監査ログを読めず、バックアップを編集できず、ポリシーを変更できず、スーパーバイザーを止められない、もう一つのアカウントで動きます。拒否するのはコードではなく、オペレーティングシステムだからです。
 
@@ -352,7 +352,7 @@ circuit_breaker:
   threshold: 2
 ```
 
-`init` が書き出すスターターには 399 個のルールがあります。内訳は許可 175、確認 14、拒否 210 で、うち 195 が floor です。ネイティブのファイルツール（Claude Code の `Write`、Cursor の `Delete`、Codex の `apply_patch`、Hermes の `write_file` と `patch`）は、同じパスのルールで、対象によって判定されます。`~/` で始まる `match_path` はホームディレクトリのファイルだけを指し、プロジェクトにある同じ名前のファイルは指しません。スターターの floor は Termaxa に組み込まれています。どのポリシーも、ファイルが持っていない floor のルールを自分のルールより前に取り込み、`git_keys` がなければスターターのものを取り込みます。そのため、floor の修正は、それより前に `init` が書いたポリシーにも届きます。取り込んだルールは拒否するだけです。スターターで floor のルールより上の allow が答えるコマンド（`crontab*` の上の `crontab -l` など）は、ポリシー自身のルールが決めます。`floor_off: ["path:*/.vimrc", "git_keys"]` は、拒否の理由に出るラベルで一つずつ外します。取り込んだものと外したものは `termaxa doctor` が示し、プラグインのセッション開始の一行は、ファイルにないものを数えます。門番自身のファイルは、読めるけれども、エージェントが気づかれずに書き換えることはできないルールで守られています。`doctor` がフィンガープリントを報告します。`unrecognised: deny` と `backup_failure: deny` は、無人で動かすときの二つのスイッチです。
+`init` が書き出すスターターには 495 個のルールがあります。内訳は許可 185、確認 14、拒否 296 で、うち 281 が floor です。ネイティブのファイルツール（Claude Code の `Write`、Cursor の `Delete`、Codex の `apply_patch`、Hermes の `write_file` と `patch`）は、同じパスのルールで、対象によって判定されます。`~/` で始まる `match_path` はホームディレクトリのファイルだけを指し、プロジェクトにある同じ名前のファイルは指しません。スターターの floor は Termaxa に組み込まれています。どのポリシーも、ファイルが持っていない floor のルールを自分のルールより前に取り込み、`git_keys` がなければスターターのものを取り込みます。そのため、floor の修正は、それより前に `init` が書いたポリシーにも届きます。取り込んだルールは拒否するだけです。スターターで floor のルールより上の allow が答えるコマンド（`crontab*` の上の `crontab -l` など）は、ポリシー自身のルールが決めます。`floor_off: ["path:*/.vimrc", "git_keys"]` は、拒否の理由に出るラベルで一つずつ外します。取り込んだものと外したものは `termaxa doctor` が示し、プラグインのセッション開始の一行は、ファイルにないものを数えます。門番自身のファイルは、読めるけれども、エージェントが気づかれずに書き換えることはできないルールで守られています。`doctor` がフィンガープリントを報告します。`unrecognised: deny` と `backup_failure: deny` は、無人で動かすときの二つのスイッチです。
 
 ## アーキテクチャ
 
@@ -429,7 +429,7 @@ Termaxa は 1.0 より前の版です。実際に動き、テストされてい�
 
 ## コントリビュート
 
-Rust 2021、本番コードは約 35,800 行、テストは約 35,400 行、Linux 上のテストは 885 件、CI は Linux、macOS、Windows で動きます。`cargo fmt`、`cargo clippy -- -D warnings`、`cargo test` が関門で、門番のルールは門番自身にも適用されます。ここでは意見より計測が勝ちます。判定を変える変更には、それを示すフィクスチャを付けてください。
+Rust 2021、本番コードは約 47,900 行、テストは約 40,200 行、Linux 上のテストは 955 件、CI は Linux、macOS、Windows で動きます。`cargo fmt`、`cargo clippy -- -D warnings`、`cargo test` が関門で、門番のルールは門番自身にも適用されます。ここでは意見より計測が勝ちます。判定を変える変更には、それを示すフィクスチャを付けてください。
 
 ## セキュリティ
 

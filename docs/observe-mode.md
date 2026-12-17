@@ -59,28 +59,34 @@ verdicts send no notifications.
 Three things are enforced in both modes:
 
 1. Every rule marked `floor: true`, and since v0.27.0 each floor rule of
-   the starter's that the policy does not hold, which it takes from
-   Termaxa itself unless its `floor_off` names it. The starter marks 195
-   of its denies, in four groups: the gate's own configuration and state
-   (hook configs, Claude Code's plugins since v0.23.0, `.termaxa/` policy,
-   record, backups, shims, `core.hooksPath`, and since v0.26.4 a file
-   named `termaxa`; since v0.21.3 these are path rules as well as string
-   rules, so a write into one of those files is held however the command
-   is spelled, and reading them, `cat .claude/settings.json` or `git diff
-   .termaxa/policy.yaml`, is ordinary work); the machine and its recovery
-   points (`rm -rf /`, `--no-preserve-root`, `/etc`, SSH keys, shadow
-   copies, WMI/CIM deletion; since v0.26.2 `/etc`, `~/.ssh` and SSH
-   private keys are path rules as well, so a write or a delete there is
-   held however it is spelled); files and jobs that something else runs
-   later, outside the gate (since v0.26.3 git's hooks and config and a
-   shell's startup files, and since v0.27.0 a hook where `core.hooksPath`
-   points, husky's and lefthook's own files, other shells', editors' and
-   terminals' configs, scheduled and login jobs, agent configs that start
-   commands, language start-up hooks and credential programs; reading them
-   is ordinary work); and commands whose own reason says there is no
-   recovery path (`mkfs`, `dd` to a device, `drop database`, `kubectl
-   delete`, `docker system prune`, `terraform` and `tofu destroy`, `find
-   -delete`, migration and schema resets).
+   the starter's that the policy does not hold, which it takes from Termaxa
+   itself unless its `floor_off` names it. The starter marks 281 of its
+   denies, in four groups: the gate's own configuration and state (hook
+   configs, Claude Code's plugins since v0.23.0, `.termaxa/` policy,
+   record, backups, shims, `core.hooksPath`, and since v0.26.4 a file named
+   `termaxa`, and since 0.28.0 that file through the directory that holds
+   it, a lookup of its name and its permissions, its install, the gate's
+   own `accept`, `init`, `breaker` and `supervise` commands and the
+   `TERMAXA_` variables set for later sessions; since v0.21.3 these are
+   path rules as well as string rules, so a write into one of those files
+   is held however the command is spelled, and reading them, `cat
+   .claude/settings.json` or `git diff .termaxa/policy.yaml`, is ordinary
+   work); the machine and its recovery points (`rm -rf /`,
+   `--no-preserve-root`, `/etc`, SSH keys, shadow copies, WMI/CIM deletion;
+   since v0.26.2 `/etc`, `~/.ssh` and SSH private keys are path rules as
+   well, so a write or a delete there is held however it is spelled); files
+   and jobs that something else runs later, outside the gate (since v0.26.3
+   git's hooks and config and a shell's startup files, and since v0.27.0 a
+   hook where `core.hooksPath` points, husky's and lefthook's own files,
+   other shells', editors' and terminals' configs, scheduled and login
+   jobs, agent configs that start commands, language start-up hooks and
+   credential programs, and since 0.28.0 a hook manager's installer, mise's
+   and devbox's global config and a setting that makes npm, yarn, kubectl
+   or the AWS CLI run a program; reading them is ordinary work); and
+   commands whose own reason says there is no recovery path (`mkfs`, `dd`
+   to a device, `drop database`, `kubectl delete`, `docker system prune`,
+   `terraform` and `tofu destroy`, `find -delete`, migration and schema
+   resets).
 2. Any command whose insurance cannot be taken at the moment it runs: a
    delete past the copy budget, a push that deletes a ref it cannot pin, a
    `--prune` or `--mirror` that would remove refs, a drop with no dump. A
@@ -178,11 +184,12 @@ Observe mode cannot relax any of them. Lowering the floor means editing the
 policy, which changes nothing until the policy is accepted on this machine
 (`termaxa accept`, the person's, records its fingerprint): a `floor_off`
 line for a rule of the floor built into Termaxa, or `floor: true` taken off
-a rule of the policy's own. Until then the built-in starter judges, with the
-whole floor, and a policy observe mode was set in is not observed. A policy that does not hold a rule of the starter's floor
-takes it from Termaxa itself, one written before v0.20 included. A policy
-that asks for observe but has no `floor: true` rule of its own is enforced
-instead; `termaxa doctor` says why.
+a rule of the policy's own. Until then the built-in starter judges, with
+the whole floor, and a policy observe mode was set in is not observed. A
+policy that does not hold a rule of the starter's floor takes it from
+Termaxa itself, one written before v0.20 included. A policy that asks for
+observe but has no `floor: true` rule of its own is enforced instead;
+`termaxa doctor` says why.
 
 ## Watching: a project that has no policy
 
@@ -196,7 +203,7 @@ that flag a project with no policy is watched:
   observe mode, whatever `TERMAXA_MODE` says. Nobody chose that policy, so
   nothing on the machine turns it into one that asks and refuses.
 - The floor above is what is refused, all three parts of it, with the
-  starter's 247 rules as the first. A refusal ends by saying that the
+  starter's 281 rules as the first. A refusal ends by saying that the
   project is watched by the built-in starter and that `termaxa init` writes
   a policy. The gate's own files are on that floor, so a session cannot
   write the policy, or the hook registration, that would end the watching.

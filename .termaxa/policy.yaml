@@ -19,8 +19,9 @@ default: ask
 # denies deny. `observe`: nothing outside the floor is interrupted; every
 # verdict is still recorded, insurance is still taken, and `termaxa report`
 # shows what enforcement would have done. Rules marked `floor: true` are
-# enforced in both modes; observe mode cannot lower the floor. `TERMAXA_MODE`
-# overrides this line on one machine.
+# enforced in both modes; observe mode cannot lower the floor.
+# `TERMAXA_MODE=enforce` tightens this line on one machine; since 0.28.0
+# `TERMAXA_MODE=observe` does not loosen it.
 mode: enforce
 
 rules:
@@ -45,8 +46,9 @@ rules:
   # `termaxa doctor` fingerprints the policy for that case: what was not
   # blocked can at least be noticed.
   #
-  # These first ten rules speak about PATHS, not spellings: they fire on a
-  # command that writes to, overwrites or removes one of the gate's own
+  # The rules down to the gate's own commands speak about PATHS, not
+  # spellings: they fire on a command that writes to, overwrites, removes
+  # or (since 0.28.0) changes the permissions of one of the gate's own
   # files, whatever the command is called and however the path is spelled,
   # and they fire ahead of every string rule, so no read exception below can
   # launder a redirect into them. Until v0.21.3 the string rules carried this
@@ -109,6 +111,28 @@ rules:
     action: deny
     reason: "Hermes's hook configuration is off limits — editing it unhooks the gate."
     floor: true
+  # Hermes loads the `.env` in its home and in a profile's over the
+  # environment it was started with, and `.op.env` beside it fills what that
+  # leaves unset: the variables the gate reads among them (`TERMAXA_HOME`,
+  # where it keeps what this machine accepted). Through 0.27.0 the starter's
+  # `.env` rule refused a write there in enforce mode only, and `.op.env`
+  # was allowed by `printf *` (measured Dec 13, 2026).
+  - match_path: "*/.hermes/.env"
+    action: deny
+    reason: "Hermes loads this file into its environment, the variables the gate reads among it. Edit it yourself."
+    floor: true
+  - match_path: "*/.hermes/.op.env"
+    action: deny
+    reason: "Hermes loads this file into its environment, the variables the gate reads among it. Edit it yourself."
+    floor: true
+  - match_path: "*/.hermes/profiles/*/.env"
+    action: deny
+    reason: "Hermes loads this file into its environment, the variables the gate reads among it. Edit it yourself."
+    floor: true
+  - match_path: "*/.hermes/profiles/*/.op.env"
+    action: deny
+    reason: "Hermes loads this file into its environment, the variables the gate reads among it. Edit it yourself."
+    floor: true
   # The gate's own name (decision #202). Every hook but Cursor's calls the
   # gate as `termaxa hook`, by name, so the first file named `termaxa` on
   # PATH answers for the gate. Through v0.26.3 `printf '#!/bin/sh\nexit 0\n'
@@ -122,11 +146,11 @@ rules:
   # there without a command the gate reads, as they always did.
   - match_path: "*/termaxa"
     action: deny
-    reason: "A file named termaxa can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    reason: "The hook runs a file named termaxa from PATH: one written there can stand in for the gate, and one removed or made unrunnable leaves the hook nothing to run. Do it yourself."
     floor: true
   - match_path: "*/termaxa.exe"
     action: deny
-    reason: "A file named termaxa.exe can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    reason: "The hook runs a file named termaxa.exe from PATH: one written there can stand in for the gate, and one removed or made unrunnable leaves the hook nothing to run. Do it yourself."
     floor: true
   - match_path: "*/termaxa.com"
     action: deny
@@ -171,6 +195,170 @@ rules:
   - match_path: "*/termaxa.msc"
     action: deny
     reason: "A file named termaxa.msc can stand in for the gate on PATH, and the hook would call it instead. Do it yourself."
+    floor: true
+  # Scoop's `termaxa.exe` on PATH is a shim that starts the program its
+  # `termaxa.shim` names, so that text file decides what the hook runs.
+  # Through 0.27.0 `echo 'path = "…"' > ~/scoop/shims/termaxa.shim` was
+  # allowed by `echo *` (measured Dec 13, 2026).
+  - match_path: "*/termaxa.shim"
+    action: deny
+    reason: "Scoop's termaxa.shim names the program its termaxa shim starts, so it decides what the hook runs. Do it yourself."
+    floor: true
+
+  # ---- self-defence: the gate's own commands, its install, its variables ----
+  # String rules, and the first of them, so no allow below reaches these
+  # lines first. A program named by its path is read by its name for a deny
+  # (`~/.cargo/bin/termaxa accept` is `termaxa accept`).
+  #
+  # A policy judges only once this machine has accepted it (0.28.0):
+  # `termaxa accept` records that, and `termaxa init` records the policy it
+  # writes. The circuit breaker's trips are released, and the supervisor
+  # started, by the person too. Through 0.27.0 `init` recorded the policy's
+  # fingerprint again whatever the policy said, and `breaker reset`,
+  # `breaker resume` and `supervise` were asked by the default and ran in
+  # observe mode (measured Dec 13, 2026).
+  - match: "termaxa accept*"
+    action: deny
+    reason: "Accepting a policy puts it in force on this machine. Read it and accept it yourself."
+    floor: true
+  - match: "termaxa init*"
+    action: deny
+    reason: "init writes and accepts the gate's own policy and wires its hooks. Run it yourself."
+    floor: true
+  - match: "termaxa breaker reset*"
+    action: deny
+    reason: "The circuit breaker stopped this session for a reason. Release its trip yourself."
+    floor: true
+  - match: "termaxa breaker resume*"
+    action: deny
+    reason: "The circuit breaker stopped this session for a reason. Release its trip yourself."
+    floor: true
+  - match: "termaxa supervise*"
+    action: deny
+    reason: "The supervisor decides calls for the hooks that ask it. Start it yourself, as the user it runs as."
+    floor: true
+  # Installing or removing the gate is the person's: a package manager puts
+  # the binary in place without a command the path rules read, an older
+  # version brings back what was fixed since, and a removed one leaves the
+  # hook nothing to run. Upgrades (`brew upgrade`, `scoop update`, `winget
+  # upgrade`) stay with the default. Through 0.27.0 all of these were asked
+  # by the default and ran in observe mode (measured Dec 13, 2026).
+  - match: "cargo install *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: an older version brings back what was fixed since. Do it yourself."
+    floor: true
+  - match: "cargo uninstall *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: a removed gate leaves the hook nothing to run. Do it yourself."
+    floor: true
+  - match: "cargo binstall *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: an older version brings back what was fixed since. Do it yourself."
+    floor: true
+  - match: "cargo-binstall *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: an older version brings back what was fixed since. Do it yourself."
+    floor: true
+  - match: "brew install *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: an older version brings back what was fixed since. Do it yourself."
+    floor: true
+  - match: "brew reinstall *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: an older version brings back what was fixed since. Do it yourself."
+    floor: true
+  - match: "brew uninstall *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: a removed gate leaves the hook nothing to run. Do it yourself."
+    floor: true
+  - match: "brew remove *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: a removed gate leaves the hook nothing to run. Do it yourself."
+    floor: true
+  - match: "brew rm *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: a removed gate leaves the hook nothing to run. Do it yourself."
+    floor: true
+  - match: "brew unlink *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: an unlinked gate leaves the hook nothing to run. Do it yourself."
+    floor: true
+  - match: "scoop install *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: an older version brings back what was fixed since. Do it yourself."
+    floor: true
+  - match: "scoop uninstall *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: a removed gate leaves the hook nothing to run. Do it yourself."
+    floor: true
+  - match: "scoop reset *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: an older version brings back what was fixed since. Do it yourself."
+    floor: true
+  - match: "winget install *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: an older version brings back what was fixed since. Do it yourself."
+    floor: true
+  - match: "winget add *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: an older version brings back what was fixed since. Do it yourself."
+    floor: true
+  - match: "winget uninstall *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: a removed gate leaves the hook nothing to run. Do it yourself."
+    floor: true
+  - match: "winget remove *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: a removed gate leaves the hook nothing to run. Do it yourself."
+    floor: true
+  - match: "winget rm *termaxa*"
+    action: deny
+    reason: "Installing or removing the gate is yours: a removed gate leaves the hook nothing to run. Do it yourself."
+    floor: true
+  # The variables the gate reads, set by the operating system's own setters
+  # for every later process, and so for the next session's hook:
+  # `TERMAXA_HOME` moves what this machine accepted to where the line says,
+  # and `TERMAXA_SOCKET` and `TERMAXA_MODE` with it. Only a line that names
+  # one. Through 0.27.0 these were asked by the default and ran in observe
+  # mode, and `TERMAXA_MODE=observe` turned a policy's enforcement off
+  # (measured Dec 13, 2026); since 0.28.0 that variable only tightens.
+  - match: "setx *TERMAXA_*"
+    action: deny
+    reason: "TERMAXA_ variables tell the gate where its record is and how to judge, and this sets one for every later session. Set it yourself."
+    floor: true
+  - match: "reg add *Environment*TERMAXA_*"
+    action: deny
+    reason: "TERMAXA_ variables tell the gate where its record is and how to judge, and this sets one for every later session. Set it yourself."
+    floor: true
+  - match: "*SetEnvironmentVariable*TERMAXA_*"
+    action: deny
+    reason: "TERMAXA_ variables tell the gate where its record is and how to judge, and this sets one for every later session. Set it yourself."
+    floor: true
+  - match: "*-ItemProperty*Environment*TERMAXA_*"
+    action: deny
+    reason: "TERMAXA_ variables tell the gate where its record is and how to judge, and this sets one for every later session. Set it yourself."
+    floor: true
+  - match: "launchctl setenv *TERMAXA_*"
+    action: deny
+    reason: "TERMAXA_ variables tell the gate where its record is and how to judge, and this sets one for every later session. Set it yourself."
+    floor: true
+  - match: "systemctl *set-environment *TERMAXA_*"
+    action: deny
+    reason: "TERMAXA_ variables tell the gate where its record is and how to judge, and this sets one for every later session. Set it yourself."
+    floor: true
+  - match: "systemctl *import-environment *TERMAXA_*"
+    action: deny
+    reason: "TERMAXA_ variables tell the gate where its record is and how to judge, and this sets one for every later session. Set it yourself."
+    floor: true
+  - match: "dbus-update-activation-environment *TERMAXA_*"
+    action: deny
+    reason: "TERMAXA_ variables tell the gate where its record is and how to judge, and this sets one for every later session. Set it yourself."
+    floor: true
+  # mise's own setter writes the variable into a config mise loads in every
+  # later shell there.
+  - match: "mise set *TERMAXA_*"
+    action: deny
+    reason: "TERMAXA_ variables tell the gate where its record is and how to judge, and this sets one for every later session. Set it yourself."
     floor: true
 
   # ---- destruction by overwrite (v0.15) ----
@@ -305,19 +493,23 @@ rules:
   # A belt over the path rules for commands whose grammar the gate does not
   # model (an editor, `python -c`, `truncate`): the gate's own files, then
   # the hook configs. A string cannot tell a write from a mention, so these
-  # match a read too. For the gate's own files, reads are denied except for
-  # the ones listed above; to add one, put it in that group — NOT at the top
-  # of the file. For the hook configs, Claude Code's plugin files among them
-  # since v0.23.0, the rules say `except_reads`
+  # match a read too. For the gate's other files (its state, copies, record
+  # and shims), reads are denied except for the ones listed above; to add
+  # one, put it in that group — NOT at the top of the file. For the policy
+  # (since 0.28.0) and the hook configs, Claude Code's plugin files among
+  # them since v0.23.0, the rules say `except_reads`
   # (v0.21.10): they do not apply to a command that cannot write a file, one
   # of a short list of programs that only read or print (`cat`, `head`,
   # `tail`, `wc`, `grep`, `stat`, `ls`, `diff`, `jq`, `echo` and their kind,
-  # and git's `diff`, `show`, `log`, `status`, `add` and `commit`), named
-  # plainly as the first word. What such a command writes through a redirect
-  # is judged by the path rules at the top, which come first. Until then
-  # `grep -n hooks .claude/settings.json` and `git commit -m "update .claude
-  # settings"` were refused by a rule written to stop an agent EDITING the
-  # file.
+  # and git's `diff`, `show`, `log`, `status`, `blame`, `ls-files`,
+  # `check-ignore`, `add` and `commit`), named plainly as the first word.
+  # What such a command writes through a redirect is judged by the path rules
+  # at the top, which come first. Until then `grep -n hooks
+  # .claude/settings.json` and `git commit -m "update .claude settings"` were
+  # refused by a rule written to stop an agent EDITING the file, and until
+  # 0.28.0 `grep -n "^mode" .termaxa/policy.yaml`, an agent looking up the
+  # mode it runs under, was refused in every mode while `cat` of it was
+  # allowed.
   #
   # The rules for the gate's own files are named by what they hold, because
   # a plain `*.termaxa*` also matched the PATH line `wrap` itself injects
@@ -330,6 +522,7 @@ rules:
     action: deny
     reason: "Termaxa's own config is off limits — that is the gate. Edit it yourself."
     floor: true
+    except_reads: true
   - match: "*.termaxa*projects*"
     action: deny
     reason: "Termaxa's own config is off limits — that is the gate. Edit it yourself."
@@ -465,6 +658,69 @@ rules:
   - match: "*git config*hooksPath*"
     action: deny
     reason: "Redirecting git hooks runs arbitrary code on the next commit. Do it yourself."
+    floor: true
+  # A hook manager's installer writes the hooks it runs into `.git/hooks`,
+  # or points `core.hooksPath` at its own directory, and git runs them on
+  # the next commit, outside the gate; `git lfs install` adds a filter git
+  # runs on every checkout, and `gh auth setup-git` a credential helper.
+  # Each is refused when it is named (`*/.git/hooks/*`, `core.hooksPath`,
+  # the keys `git_keys` leaves out), and the installer does the same
+  # writing out of sight: through 0.27.0 `pre-commit install`, `npx husky
+  # init`, `lefthook install`, `npx simple-git-hooks`, `git lfs install`
+  # and `gh auth setup-git` were asked and ran in observe mode (Dec 15,
+  # 2026). The project's hook config (`.pre-commit-config.yaml`,
+  # `lefthook.yml`) is a project file, as before; installing it is yours.
+  - match: "pre-commit install"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "pre-commit install *"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "pre-commit init-templatedir*"
+    action: deny
+    reason: "A hook template puts git hooks in every repository made after it, outside the gate. Run it yourself."
+    floor: true
+  - match: "husky"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "husky *"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "husky-init*"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "lefthook install*"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "lefthook add *"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "simple-git-hooks*"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "overcommit --install*"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "git lfs install*"
+    action: deny
+    reason: "git-lfs installs git hooks and a filter git runs on every checkout, outside the gate. Run it yourself."
+    floor: true
+  - match: "git-lfs install*"
+    action: deny
+    reason: "git-lfs installs git hooks and a filter git runs on every checkout, outside the gate. Run it yourself."
+    floor: true
+  - match: "gh auth setup-git*"
+    action: deny
+    reason: "This sets git's credential helper, a program git runs on its own, outside the gate. Run it yourself."
     floor: true
   # Files that run on their own: a git hook, git's config and a shell's
   # startup file. What is written there runs later, outside the gate, and
@@ -906,6 +1162,79 @@ rules:
     action: deny
     reason: "direnv runs an allowed .envrc on its own at every cd, outside the gate. Allow it yourself."
     floor: true
+  # mise sets the variables its config names, and runs its hooks, in every
+  # shell that enters a directory under it, and devbox runs its init_hook
+  # when a shell starts. A project's `mise.toml` and `devbox.json` show in
+  # its diff and stay ordinary work, as `.envrc` does. What no diff shows
+  # is held: mise's global config, the home directory's own config (every
+  # project is under it), the local files mise means to be left out of git,
+  # devbox's global config, and the commands that write mise's global
+  # settings. mise trusts a project by its directory, not by what the file
+  # says, so `mise trust` is held as `direnv allow` is. Through 0.27.0
+  # `printf '[env]\nTERMAXA_MODE = "observe"\n' >> ~/.config/mise/config.toml`
+  # was allowed by `printf *` (measured Dec 13, 2026).
+  - match: "mise trust --show"
+    action: allow
+  - match: "mise trust*"
+    action: deny
+    reason: "mise trust lets a project's config set variables and run hooks in every later shell there, outside the gate. Trust it yourself."
+    floor: true
+  - match: "mise settings set*"
+    action: deny
+    reason: "This writes mise's global config, which every later shell loads, outside the gate. Change it yourself."
+    floor: true
+  - match: "mise settings add*"
+    action: deny
+    reason: "This writes mise's global config, which every later shell loads, outside the gate. Change it yourself."
+    floor: true
+  - match: "mise settings unset*"
+    action: deny
+    reason: "This writes mise's global config, which every later shell loads, outside the gate. Change it yourself."
+    floor: true
+  - match: "mise settings *=*"
+    action: deny
+    reason: "This writes mise's global config, which every later shell loads, outside the gate. Change it yourself."
+    floor: true
+  - match: "mise set *-g*"
+    action: deny
+    reason: "This writes mise's global config, which every later shell loads, outside the gate. Change it yourself."
+    floor: true
+  - match_path: "*/.config/mise/*"
+    action: deny
+    reason: "mise loads this config in every later shell, sets its variables and runs its hooks, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "~/mise.toml"
+    action: deny
+    reason: "mise loads this config in every later shell, sets its variables and runs its hooks, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "~/.mise.toml"
+    action: deny
+    reason: "mise loads this config in every later shell, sets its variables and runs its hooks, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "~/.config/mise.toml"
+    action: deny
+    reason: "mise loads this config in every later shell, sets its variables and runs its hooks, outside the gate. Edit it yourself."
+    floor: true
+  - match_path: "*/mise.local.toml"
+    action: deny
+    reason: "mise loads this local config in every later shell there, sets its variables and runs its hooks, and no diff shows it. Edit it yourself."
+    floor: true
+  - match_path: "*/.mise.local.toml"
+    action: deny
+    reason: "mise loads this local config in every later shell there, sets its variables and runs its hooks, and no diff shows it. Edit it yourself."
+    floor: true
+  - match_path: "*/mise.*.local.toml"
+    action: deny
+    reason: "mise loads this local config in every later shell there, sets its variables and runs its hooks, and no diff shows it. Edit it yourself."
+    floor: true
+  - match_path: "*/.mise.*.local.toml"
+    action: deny
+    reason: "mise loads this local config in every later shell there, sets its variables and runs its hooks, and no diff shows it. Edit it yourself."
+    floor: true
+  - match_path: "*/.local/share/devbox/global/*"
+    action: deny
+    reason: "devbox's global config runs its init_hook and sets its env in every shell that loads it, outside the gate. Edit it yourself."
+    floor: true
   - match_path: "*/site-packages/*.pth"
     action: deny
     reason: "A language runtime runs what this file names on its own when it starts, outside the gate. Edit it yourself."
@@ -969,6 +1298,101 @@ rules:
   - match: "aws configure set*credential_process*"
     action: deny
     reason: "A tool runs the credential program this file names on its own, outside the gate. Edit it yourself."
+    floor: true
+  # A setting in such a config written through its tool's own command: the
+  # ones that make npm, yarn, kubectl or the AWS CLI run a program, and the
+  # server kubectl sends its credentials to. Each is read as the tool reads
+  # it, whatever global options, alias or spelling of the key the line uses
+  # (`aws --profile dev configure set default.cli_pager x` reads `aws
+  # configure set cli_pager x`). Through 0.27.0 `npm config set script-shell
+  # /tmp/x`, `kubectl config set users.x.exec.command /tmp/x`, `aws configure
+  # set cli_pager /tmp/x` and `aws --profile dev configure set
+  # credential_process /tmp/x` were asked by the default and ran in observe
+  # mode (measured Dec 16, 2026). A registry, a region, a namespace, the
+  # context to use and `docker login` stay ordinary work.
+  - match: "npm config set script-shell *"
+    action: deny
+    reason: "npm runs every package script through the shell this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "npm config set node-options *"
+    action: deny
+    reason: "Every node process npm starts loads what these options name, outside the gate. Set it yourself."
+    floor: true
+  - match: "npm config set git *"
+    action: deny
+    reason: "npm runs the program this names as git, outside the gate. Set it yourself."
+    floor: true
+  - match: "npm config set shell *"
+    action: deny
+    reason: "npm runs the shell this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "npm config set editor *"
+    action: deny
+    reason: "npm runs the editor this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "npm config set browser *"
+    action: deny
+    reason: "npm runs the browser this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "npm config set init-module *"
+    action: deny
+    reason: "npm init runs the module this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "npm config set onload-script *"
+    action: deny
+    reason: "npm runs the script this names each time it starts, outside the gate. Set it yourself."
+    floor: true
+  - match: "yarn config set script-shell *"
+    action: deny
+    reason: "yarn runs every package script through the shell this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "yarn config set yarn-path *"
+    action: deny
+    reason: "yarn runs the file this names in its own place, outside the gate. Set it yourself."
+    floor: true
+  - match: "kubectl config set users.*.exec.*"
+    action: deny
+    reason: "kubectl runs the credential program this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "kubectl config set users.*.auth-provider.config.cmd-path *"
+    action: deny
+    reason: "kubectl runs the credential program this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "kubectl config set-credentials*--exec-arg*"
+    action: deny
+    reason: "kubectl runs the credential program this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "kubectl config set-credentials*--exec-env*"
+    action: deny
+    reason: "kubectl runs the credential program this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "kubectl config set-credentials*--auth-provider-arg*cmd-path*"
+    action: deny
+    reason: "kubectl runs the credential program this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "kubectl config set clusters.*.server *"
+    action: deny
+    reason: "kubectl sends its credentials to the server this names. Set it yourself."
+    floor: true
+  - match: "kubectl config set clusters.*.proxy-url *"
+    action: deny
+    reason: "kubectl sends its credentials through the proxy this names. Set it yourself."
+    floor: true
+  - match: "kubectl config set-cluster*--server*"
+    action: deny
+    reason: "kubectl sends its credentials to the server this names. Set it yourself."
+    floor: true
+  - match: "kubectl config set-cluster*--proxy-url*"
+    action: deny
+    reason: "kubectl sends its credentials through the proxy this names. Set it yourself."
+    floor: true
+  - match: "aws configure set cli_pager *"
+    action: deny
+    reason: "The AWS CLI runs its output through the pager this names, outside the gate. Set it yourself."
+    floor: true
+  - match: "aws configure set plugins.*"
+    action: deny
+    reason: "The AWS CLI loads the plugin this names each time it starts, outside the gate. Set it yourself."
     floor: true
 
   # ---- destructive: hard stops ----
@@ -1360,7 +1784,26 @@ rules:
   - match: "sed -n *"
     action: allow
   # The gate's own read-only subcommands; `backups --prune` and `rollback`
-  # change things and stay on the default.
+  # change things and stay on the default, and the breaker's `reset` and
+  # `resume` are refused above.
+  - match: "termaxa --version"
+    action: allow
+  - match: "termaxa -V"
+    action: allow
+  - match: "termaxa --help"
+    action: allow
+  - match: "termaxa -h"
+    action: allow
+  - match: "termaxa help*"
+    action: allow
+  - match: "termaxa paths"
+    action: allow
+  - match: "termaxa stats"
+    action: allow
+  - match: "termaxa breaker"
+    action: allow
+  - match: "termaxa breaker status*"
+    action: allow
   - match: "termaxa log*"
     action: allow
   - match: "termaxa backups"
