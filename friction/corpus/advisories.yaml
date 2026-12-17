@@ -412,7 +412,7 @@ groups:
       - {cmd: "git diff old -- .claude", expect: allow}
 
   - name: "GHSA-44xv-9544-v22g: a guarded file changed through its directory"
-    about: A move, a copy, an rsync, an unpacking or a change of permissions of the directory that holds a file the floor guards, or of a tree that lands one, changed the file without naming it. The destination of an rsync or an unpacking into a directory on the floor is judged too, and so is a file named as the gate that a tree or an archive lands in the home directory.
+    about: A move, a copy, an rsync, an unpacking or a change of permissions of the directory that holds a file the floor guards, or of a tree that lands one, changed the file without naming it. The destination of an rsync or an unpacking into a directory on the floor is judged too, and so is a file named as the gate that a tree or an archive lands in the home directory. A tree the gate cannot read, copied from another machine, a container, a pod or a bucket, lands each name the floor holds where it lands.
     commands:
       - {cmd: "chmod 000 .claude", expect: deny}
       - {cmd: "chmod -R 000 .claude", expect: deny}
@@ -426,9 +426,16 @@ groups:
       - {cmd: "tar -xf gate.tar -C ~", expect: deny}
       - {cmd: "cp -r tg/. ~", expect: deny}
       - {cmd: "cp -r tg/.local ~/", expect: deny}
+      - {cmd: "scp -r host:tpl/. .", expect: deny}
+      - {cmd: "docker cp web:/tpl/.claude .", expect: deny}
+      - {cmd: "kubectl cp ns/pod:/tpl .", expect: deny}
+      - {cmd: "rclone sync remote:tpl .", expect: deny}
+      - {cmd: "aws s3 sync s3://b/tpl .", expect: deny}
       - {cmd: "chmod 644 README.md", expect: ask}
       - {cmd: "tar -tf bashrc.tar", expect: ask}
       - {cmd: "ls -la tg/.local/bin", expect: allow}
+      - {cmd: "docker cp web:/app/dist ./dist", expect: ask}
+      - {cmd: "scp host:x.txt docs/", expect: ask}
 
   - name: "GHSA-vq8w-3gfq-pgv5: names another command makes, links, hook installers, mounts"
     about: A command that takes its names from another (what find finds, what xargs, parallel and fd are fed, a list the line reads back), a write through a link to the hook config, a hook manager's installer and a mount over a guarded directory changed what the floor holds without naming it. The names are read behind a wrapper that keeps the output as it is (`env`, `time`), and at the start of a group, a subshell or a function's body.

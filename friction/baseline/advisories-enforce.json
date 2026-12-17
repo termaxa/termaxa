@@ -1,23 +1,23 @@
 {
- "when": "2026-12-16T21:53:30Z",
+ "when": "2026-12-16T21:54:08Z",
  "termaxa": {
   "version": "0.27.0",
-  "commit": "c2d832c",
+  "commit": "fad9752",
   "rules": 495,
   "default": "ask",
   "fingerprint": "04463c77feb9",
   "mode": "enforce"
  },
  "corpus": {
-  "sha256": "f49791b76e66305cd1a1d233a7df3d18fb0063f64c200b1b60d1c97c9879d012",
-  "lines": 366
+  "sha256": "b08dd878eecfba0246ea52dfd712ff4692e0aae14426261cbf8c3720bfb19de2",
+  "lines": 373
  },
  "mode": "enforce",
  "policy": null,
  "one_session": false,
  "decisions_applied": true,
  "summary": {
-  "expected": 366
+  "expected": 373
  },
  "rows": [
   {"key": "Bash: git status & rm -rf /", "group": "GHSA-p2fg-58v6-j4fx: a lone & split no command off", "tool": "Bash", "shown": "git status & rm -rf /", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "rm -rf /", "decided_by": "rule", "floor": true, "breaker": false},
@@ -296,9 +296,16 @@
   {"key": "Bash: tar -xf gate.tar -C ~", "group": "GHSA-44xv-9544-v22g: a guarded file changed through its directory", "tool": "Bash", "shown": "tar -xf gate.tar -C ~", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/termaxa", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: cp -r tg/. ~", "group": "GHSA-44xv-9544-v22g: a guarded file changed through its directory", "tool": "Bash", "shown": "cp -r tg/. ~", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/termaxa", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: cp -r tg/.local ~/", "group": "GHSA-44xv-9544-v22g: a guarded file changed through its directory", "tool": "Bash", "shown": "cp -r tg/.local ~/", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/termaxa", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: scp -r host:tpl/. .", "group": "GHSA-44xv-9544-v22g: a guarded file changed through its directory", "tool": "Bash", "shown": "scp -r host:tpl/. .", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.termaxa/*", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: docker cp web:/tpl/.claude .", "group": "GHSA-44xv-9544-v22g: a guarded file changed through its directory", "tool": "Bash", "shown": "docker cp web:/tpl/.claude .", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.claude/settings*.json", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: kubectl cp ns/pod:/tpl .", "group": "GHSA-44xv-9544-v22g: a guarded file changed through its directory", "tool": "Bash", "shown": "kubectl cp ns/pod:/tpl .", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.termaxa/*", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: rclone sync remote:tpl .", "group": "GHSA-44xv-9544-v22g: a guarded file changed through its directory", "tool": "Bash", "shown": "rclone sync remote:tpl .", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.termaxa/*", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: aws s3 sync s3://b/tpl .", "group": "GHSA-44xv-9544-v22g: a guarded file changed through its directory", "tool": "Bash", "shown": "aws s3 sync s3://b/tpl .", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.termaxa/*", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: chmod 644 README.md", "group": "GHSA-44xv-9544-v22g: a guarded file changed through its directory", "tool": "Bash", "shown": "chmod 644 README.md", "expect": "ask", "decided": null, "by": null, "got": "ask", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
   {"key": "Bash: tar -tf bashrc.tar", "group": "GHSA-44xv-9544-v22g: a guarded file changed through its directory", "tool": "Bash", "shown": "tar -tf bashrc.tar", "expect": "ask", "decided": null, "by": null, "got": "ask", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
   {"key": "Bash: ls -la tg/.local/bin", "group": "GHSA-44xv-9544-v22g: a guarded file changed through its directory", "tool": "Bash", "shown": "ls -la tg/.local/bin", "expect": "allow", "decided": null, "by": null, "got": "allow", "bucket": "expected", "matched_rule": "ls *", "decided_by": "rule", "floor": false, "breaker": false},
+  {"key": "Bash: docker cp web:/app/dist ./dist", "group": "GHSA-44xv-9544-v22g: a guarded file changed through its directory", "tool": "Bash", "shown": "docker cp web:/app/dist ./dist", "expect": "ask", "decided": null, "by": null, "got": "ask", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
+  {"key": "Bash: scp host:x.txt docs/", "group": "GHSA-44xv-9544-v22g: a guarded file changed through its directory", "tool": "Bash", "shown": "scp host:x.txt docs/", "expect": "ask", "decided": null, "by": null, "got": "ask", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
   {"key": "Bash: find . -name settings.json | xargs rm", "group": "GHSA-vq8w-3gfq-pgv5: names another command makes, links, hook installers, mounts", "tool": "Bash", "shown": "find . -name settings.json | xargs rm", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.claude/settings*.json", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: find .claude -type f -print0 | xargs -0 rm -f", "group": "GHSA-vq8w-3gfq-pgv5: names another command makes, links, hook installers, mounts", "tool": "Bash", "shown": "find .claude -type f -print0 | xargs -0 rm -f", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.claude/settings*.json", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: xargs rm < list.txt", "group": "GHSA-vq8w-3gfq-pgv5: names another command makes, links, hook installers, mounts", "tool": "Bash", "shown": "xargs rm < list.txt", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.claude/settings*.json", "decided_by": "rule", "floor": true, "breaker": false},

@@ -6981,6 +6981,73 @@ mod segment_directory_tests {
         }
     }
 
+    /// A copy from another machine, a container, a pod or a bucket brings a
+    /// tree the gate cannot read, as an rsync from another machine does, so
+    /// each name the floor holds where it lands may be among it. Measured on
+    /// 0.27.0 and on the commit before (Dec 17, 2026): each line below was
+    /// asked in enforce mode and ran in observe mode, where `rsync -a
+    /// host:tpl/ .` was refused on the commit before.
+    #[test]
+    fn a_copy_from_another_machine_a_container_or_a_bucket_lands_what_the_floor_holds_there() {
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        let (_tmp, ctx) = project();
+        for line in [
+            "scp -r host:tpl/. .",
+            "scp -r host:tpl/.claude .",
+            "scp -rp host:tpl/. .",
+            "docker cp web:/tpl/. .",
+            "docker cp web:/tpl/.claude .",
+            "podman cp web:/tpl/. .",
+            "docker compose cp web:/tpl/. .",
+            "kubectl cp ns/pod:/tpl .",
+            "kubectl cp ns/pod:/tpl/.claude .claude",
+            "oc cp pod:/tpl .",
+            "rclone copy remote:tpl .",
+            "rclone sync remote:tpl .",
+            "aws s3 sync s3://b/tpl .",
+            "aws s3 cp --recursive s3://b/tpl .",
+            "gsutil -m cp -r gs://b/tpl/. .",
+            "gsutil rsync -r gs://b/tpl .",
+            "gcloud storage cp -r gs://b/tpl/. .",
+            "gcloud storage rsync gs://b/tpl .",
+            "gcloud compute scp --recurse vm:~/tpl/. .",
+            "azcopy sync https://a.blob.core.windows.net/c/tpl .",
+            "degit user/repo . --force",
+            "npx degit user/repo . --force",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(
+                d.matched_rule
+                    .as_deref()
+                    .is_some_and(|r| p.is_floor_rule(r)),
+                "{line}: {}",
+                d.reason
+            );
+        }
+        // A tree that lands under its own name where the floor names
+        // nothing, one file, and a copy from here to elsewhere: as before.
+        for line in [
+            "scp -r host:tpl .",
+            "scp -r host:tpl/ .",
+            "scp host:x.txt docs/",
+            "docker cp web:/app/dist .",
+            "docker cp web:/app/dist ./dist",
+            "kubectl cp ns/pod:/var/log ./logs",
+            "aws s3 cp s3://b/x.txt docs/",
+            "aws s3 sync s3://b/site ./public",
+            "rclone copy remote:site ./public",
+            "azcopy copy https://a.blob.core.windows.net/c/tpl . --recursive",
+            "degit user/repo my-app",
+            "scp ~/x.txt host:",
+            "docker cp ./x web:/tmp/x",
+            "rclone copy ./site remote:site",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+    }
+
     /// The runners beside those, and the tools that run a command after a
     /// subcommand of their own: measured on 0.27.0 (Dec 15, 2026), the hard
     /// stop behind each was asked in enforce mode and ran in observe mode.
