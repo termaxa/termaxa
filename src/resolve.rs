@@ -3779,6 +3779,28 @@ fn unread_writes(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
                     out.push(t);
                 }
             }
+            if let Some(u) = written.unread_trees.filter(|u| file(&u.dest)) {
+                let d = target(&u.dest, TargetRole::Destination, &here);
+                let a_directory = u.dest.ends_with(['/', '\\'])
+                    || matches!(u.dest.as_str(), "." | ".." | "~")
+                    || is_dir(&d);
+                let dir = u.dest.trim_end_matches(['/', '\\']);
+                for s in &u.sources {
+                    let place = match (u.landing, last_name(s)) {
+                        (Landing::Named, Some(name)) if a_directory => format!("{dir}/{name}"),
+                        _ => u.dest.clone(),
+                    };
+                    let Some(at) = target(&place, TargetRole::Destination, &here).resolved else {
+                        continue;
+                    };
+                    for p in unknown_lands(&at, &here) {
+                        let t = inside(p, TargetRole::Destination);
+                        if !out.contains(&t) {
+                            out.push(t);
+                        }
+                    }
+                }
+            }
         } else if writes_what_it_names(&head, args) {
             // After a `cd`, a bare name that is a file there is a path too:
             // until 0.28.0 `cd ~/.ssh && dos2unix authorized_keys` and `cd
@@ -3817,6 +3839,34 @@ struct Written {
     dirs: Vec<String>,
     removed: Vec<String>,
     copied: Option<(Vec<String>, String)>,
+    unread_trees: Option<UnreadTrees>,
+}
+
+/// A copy from another machine, a container, a pod or a bucket that may
+/// bring a tree the gate cannot read (`unread_writes`): the sources that
+/// are elsewhere, where they go and how they land there. What such a tree
+/// lands is not known, so each file the floor names where it lands may be
+/// among it, as for `rsync -a host:tpl/ .` (`landed`). Measured on 0.27.0
+/// and on 0.28.0's candidate (Dec 17, 2026): `scp -r host:tpl/. .`, `docker
+/// cp web:/tpl/. .`, `kubectl cp ns/pod:/tpl .`, `rclone sync remote:tpl .`
+/// and `aws s3 sync s3://b/tpl .` were asked in enforce mode and ran in
+/// observe mode, where `rsync -a host:tpl/ .` was refused.
+struct UnreadTrees {
+    sources: Vec<String>,
+    dest: String,
+    landing: Landing,
+}
+
+/// How a copied tree lands at its destination.
+#[derive(Clone, Copy)]
+enum Landing {
+    /// Under its own name in a directory that is there, as `cp -r` puts it
+    /// (`scp -r host:tpl .` makes `./tpl`), and as its contents where the
+    /// source ends in `/.` or the destination is not a directory yet.
+    Named,
+    /// As its contents, at the destination (`rclone copy remote:tpl .`,
+    /// `aws s3 sync s3://b/tpl .`, `kubectl cp ns/pod:/tpl .`).
+    Contents,
 }
 
 impl From<Vec<String>> for Written {
@@ -3895,10 +3945,15 @@ fn written_by_option(head: &str, args: &[String]) -> Option<Written> {
             w.extend(values(&["-O"], &["--output-file"]));
             w.into()
         }
-        "scp" => copy_of(&plain_operands(
-            args,
-            &["-c", "-D", "-F", "-i", "-J", "-l", "-o", "-P", "-S", "-X"],
-        )),
+        "scp" => remote_copy(
+            &plain_operands(
+                args,
+                &["-c", "-D", "-F", "-i", "-J", "-l", "-o", "-P", "-S", "-X"],
+            ),
+            remote_spec,
+            short_option(args, 'r'),
+            Landing::Named,
+        ),
         "docker" | "podman" | "nerdctl" => container_writes(args),
         "kubectl" | "oc" => {
             let ops = plain_operands(args, KUBECTL_VALUED);
@@ -3906,7 +3961,7 @@ fn written_by_option(head: &str, args: &[String]) -> Option<Written> {
                 ops.first().map(String::as_str),
                 ops.get(1).map(String::as_str),
             ) {
-                (Some("cp"), _) => copy_of_with(&ops[1..], in_a_pod),
+                (Some("cp"), _) => remote_copy(&ops[1..], in_a_pod, true, Landing::Contents),
                 (Some("config"), Some(sub)) if KUBECONFIG_WRITES.contains(&sub) => {
                     values(&[], &["--kubeconfig"]).into()
                 }
@@ -3919,7 +3974,12 @@ fn written_by_option(head: &str, args: &[String]) -> Option<Written> {
                 ops.first().map(String::as_str),
                 ops.get(1).map(String::as_str),
             ) {
-                (Some("s3"), Some("cp" | "mv" | "sync")) => copy_of(&ops[2..]),
+                (Some("s3"), Some(sub @ ("cp" | "mv" | "sync"))) => remote_copy(
+                    &ops[2..],
+                    remote_spec,
+                    sub == "sync" || args.iter().any(|a| a == "--recursive"),
+                    Landing::Contents,
+                ),
                 // `get-object`'s last operand is the file it writes.
                 (Some("s3api"), Some("get-object")) => args
                     .last()
@@ -3935,10 +3995,19 @@ fn written_by_option(head: &str, args: &[String]) -> Option<Written> {
         "rclone" | "gsutil" => {
             let ops = plain_operands(args, &[]);
             match ops.first().map(String::as_str) {
-                Some(
-                    "copy" | "sync" | "move" | "copyto" | "moveto" | "bisync" | "cp" | "mv"
-                    | "rsync",
-                ) => copy_of(&ops[1..]),
+                // rclone lands a tree's contents; gsutil's `cp -r` and `mv`
+                // land it under its own name, as `cp -r` does, and its
+                // `rsync` the contents.
+                Some("copy" | "sync" | "move" | "copyto" | "moveto" | "bisync") => {
+                    remote_copy(&ops[1..], remote_spec, true, Landing::Contents)
+                }
+                Some("cp" | "mv") => remote_copy(
+                    &ops[1..],
+                    remote_spec,
+                    short_option(args, 'r') || short_option(args, 'R'),
+                    Landing::Named,
+                ),
+                Some("rsync") => remote_copy(&ops[1..], remote_spec, true, Landing::Contents),
                 // A mount hides what was there, as `mount` does.
                 Some("mount" | "nfsmount") => {
                     Written::into_dirs(ops.get(2).cloned().into_iter().collect())
@@ -3973,6 +4042,69 @@ fn written_by_option(head: &str, args: &[String]) -> Option<Written> {
             }
         }
         "git" => git_writes(args),
+        // `gcloud storage cp -r`, `mv` and `rsync`, and `gcloud compute scp
+        // --recurse`; other gcloud commands are read as any program is.
+        "gcloud" => {
+            let ops = plain_operands(
+                args,
+                &[
+                    "--project",
+                    "--account",
+                    "--configuration",
+                    "--zone",
+                    "--region",
+                ],
+            );
+            let recursive = args
+                .iter()
+                .any(|a| a == "-r" || a == "-R" || a == "--recursive" || a == "--recurse");
+            match (
+                ops.first().map(String::as_str),
+                ops.get(1).map(String::as_str),
+            ) {
+                (Some("storage"), Some("cp" | "mv")) => {
+                    remote_copy(&ops[2..], remote_spec, recursive, Landing::Named)
+                }
+                (Some("storage"), Some("rsync")) => {
+                    remote_copy(&ops[2..], remote_spec, true, Landing::Contents)
+                }
+                (Some("compute"), Some("scp")) => {
+                    remote_copy(&ops[2..], remote_spec, recursive, Landing::Named)
+                }
+                _ => return None,
+            }
+        }
+        // `azcopy copy --recursive` lands a tree under its own name, and
+        // `azcopy sync` its contents.
+        "azcopy" => {
+            let ops = plain_operands(args, &[]);
+            let recursive = args
+                .iter()
+                .any(|a| a == "--recursive" || a == "--recursive=true" || a == "-r");
+            match ops.first().map(String::as_str) {
+                Some("copy" | "cp") => {
+                    remote_copy(&ops[1..], remote_spec, recursive, Landing::Named)
+                }
+                Some("sync") => remote_copy(&ops[1..], remote_spec, true, Landing::Contents),
+                _ => return None,
+            }
+        }
+        // `degit` and `tiged` land a repository's tree, from GitHub or
+        // another host, at the directory they are given or here.
+        "degit" | "tiged" => {
+            let ops = plain_operands(args, &["-m", "--mode"]);
+            match ops.as_slice() {
+                [source, rest @ ..] => Written {
+                    unread_trees: Some(UnreadTrees {
+                        sources: vec![source.clone()],
+                        dest: rest.first().cloned().unwrap_or_else(|| ".".to_string()),
+                        landing: Landing::Contents,
+                    }),
+                    ..Written::default()
+                },
+                [] => Written::default(),
+            }
+        }
         _ => return None,
     })
 }
@@ -4371,15 +4503,46 @@ fn plain_operands(args: &[String], valued: &[&str]) -> Vec<String> {
     out
 }
 
-/// A copy's operands: what it copies, and the last when it is on this
-/// machine. `scp host:x ~/.bashrc` and `docker cp c:/x ~/` write here,
-/// `scp ~/.bashrc host:` does not. One operand alone is a source with
-/// nowhere to go.
-fn copy_of(ops: &[String]) -> Written {
-    copy_of_with(ops, remote_spec)
+/// A copy's operands (`copy_of_with`), and, when the copy takes trees
+/// (`recursive`), the sources elsewhere as trees the gate cannot read
+/// (`UnreadTrees`).
+fn remote_copy(
+    ops: &[String],
+    elsewhere: fn(&str) -> bool,
+    recursive: bool,
+    landing: Landing,
+) -> Written {
+    let mut w = copy_of_with(ops, elsewhere);
+    if let Some((sources, dest)) = w.copied.as_ref().filter(|_| recursive) {
+        let remote: Vec<String> = sources.iter().filter(|s| elsewhere(s)).cloned().collect();
+        if !remote.is_empty() {
+            w.unread_trees = Some(UnreadTrees {
+                sources: remote,
+                dest: dest.clone(),
+                landing,
+            });
+        }
+    }
+    w
 }
 
-/// `copy_of`, with what is elsewhere read as `elsewhere` reads it.
+/// Whether a short option is given, alone or in a cluster (`-r`, `-rp`),
+/// before `--`.
+fn short_option(args: &[String], c: char) -> bool {
+    args.iter().take_while(|a| *a != "--").any(|a| {
+        a.len() > 1
+            && a.starts_with('-')
+            && !a.starts_with("--")
+            && a[1..].chars().all(|x| x.is_ascii_alphanumeric())
+            && a[1..].contains(c)
+    })
+}
+
+/// A copy's operands: what it copies, and the last when it is on this
+/// machine, as `elsewhere` reads a place elsewhere (`remote_spec`,
+/// `in_a_pod`). `scp host:x ~/.bashrc` and `docker cp c:/x ~/` write here,
+/// `scp ~/.bashrc host:` does not. One operand alone is a source with
+/// nowhere to go.
 fn copy_of_with(ops: &[String], elsewhere: fn(&str) -> bool) -> Written {
     match ops {
         [sources @ .., last] if !sources.is_empty() && !elsewhere(last) => Written {
@@ -4557,8 +4720,8 @@ fn container_writes(args: &[String]) -> Written {
     let values = |short: &[&str], long: &[&str]| option_values(args, short, long);
     let sub: Vec<&str> = ops.iter().take(2).map(String::as_str).collect();
     match sub.as_slice() {
-        ["cp", ..] => copy_of(&ops[1..]),
-        ["compose", "cp"] => copy_of(&ops[2..]),
+        ["cp", ..] => remote_copy(&ops[1..], remote_spec, true, Landing::Named),
+        ["compose", "cp"] => remote_copy(&ops[2..], remote_spec, true, Landing::Named),
         ["save" | "export", ..] => values(&["-o"], &["--output"]).into(),
         // A build's output is a directory unless it is an archive
         // (`type=tar`, `type=oci`, `type=docker`).
