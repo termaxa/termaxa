@@ -550,9 +550,6 @@ pub fn command_contents(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget>
 /// `command_contents` with the gate's files given (`delete::gate_files`).
 fn contents_with(segment: &str, ctx: &EvalContext, gate: &[PathBuf]) -> Vec<ResolvedTarget> {
     let mut out = tree_contents(segment, ctx);
-    if gate.is_empty() {
-        return out;
-    }
     let mut named: Vec<ResolvedTarget> = own_targets(segment, ctx);
     for (line, file) in gate_lookups(segment, gate) {
         for t in own_targets(&line, ctx) {
@@ -566,6 +563,26 @@ fn contents_with(segment: &str, ctx: &EvalContext, gate: &[PathBuf]) -> Vec<Reso
             }
         }
     }
+    // A directory of the gate's own that the gate cannot name, read by
+    // what can be read of it (0.28.0): the home directory's variable with
+    // what follows (`$HOME/.local/bin`), or an end of two names or more
+    // (`cd $HOME && mv .local/bin x`), and every file of the gate in it.
+    // One name is not enough: `$OUT/bin` is a build's.
+    let unread: Vec<(TargetRole, PathBuf)> = named
+        .iter()
+        .chain(out.iter())
+        .filter(|t| t.resolved.is_none() && t.role.is_destructive())
+        .flat_map(|t| {
+            gate.iter()
+                .filter(|f| gate_file_under_unread(t, f))
+                .map(|f| (t.role, f.clone()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    for (role, f) in unread {
+        out.push(inside(f, role));
+    }
+    let mut budget = delete::WalkBudget::new();
     for t in &named {
         if !matches!(t.role, TargetRole::Removed | TargetRole::Changed) {
             continue;
@@ -579,8 +596,121 @@ fn contents_with(segment: &str, ctx: &EvalContext, gate: &[PathBuf]) -> Vec<Reso
                 out.push(inside(f.clone(), t.role));
             }
         }
+        for p in taken_with(root, t.role, ctx, &mut budget) {
+            out.push(inside(p, t.role));
+        }
     }
     out
+}
+
+/// What a delete, a move or a change of permissions takes with a
+/// directory from the places a tree is read for (`read_scope`), beyond
+/// what the directory itself is read for (`removed_with`), since 0.28.0.
+/// Each such place that lies inside the directory is read whole, and the
+/// top of the home directory when the directory holds it: `mv ~/.config x`
+/// takes `~/.config/git/config`, `mv ~ x` takes `~/.bashrc`, and `chmod
+/// 000 ~/.claude` leaves the settings file where it is, unreadable, as
+/// `chmod 000 .claude` leaves the project's hook config. Until 0.28.0 a
+/// permission change of the directory was read for the gate's own files
+/// alone, and a delete or a move above the places it guards for nothing.
+/// A delete or a move that takes the project whole leaves it out, as
+/// `removed_with` does: nothing is left for its hook config to gate.
+fn taken_with(
+    root: &std::path::Path,
+    role: TargetRole,
+    ctx: &EvalContext,
+    budget: &mut delete::WalkBudget,
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    // The root of the filesystem takes everything, and the rule that names
+    // it says so better than the first file of the home it would find.
+    if root.parent().is_none()
+        || !std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir())
+        || not_read(root, ctx)
+    {
+        return out;
+    }
+    let scope = read_scope(ctx);
+    // Inside one of them, a change of permissions takes what the directory
+    // holds, as a delete there does (`removed_with`).
+    if role == TargetRole::Changed && scope.iter().any(|g| delete::is_inside(root, g)) {
+        out.extend(
+            delete::files_under(root, budget)
+                .into_iter()
+                .map(|rel| root.join(rel)),
+        );
+        return out;
+    }
+    let held: Vec<&PathBuf> = scope
+        .iter()
+        .filter(|g| g.as_path() != root && delete::is_inside(g, root))
+        .filter(|g| role == TargetRole::Changed || **g != ctx.root)
+        .collect();
+    for g in &held {
+        // Read once: a place inside another place read here is in its tree.
+        if held.iter().any(|o| o != g && delete::is_inside(g, o)) {
+            continue;
+        }
+        if std::fs::symlink_metadata(g).is_ok_and(|m| m.is_dir()) {
+            out.extend(
+                delete::files_under(g, budget)
+                    .into_iter()
+                    .map(|rel| g.join(rel)),
+            );
+        }
+    }
+    if let Some(home) = delete::home_dir().filter(|h| delete::is_inside(h, root)) {
+        if let Ok(entries) = std::fs::read_dir(&home) {
+            out.extend(entries.flatten().map(|e| e.path()));
+        }
+    }
+    out
+}
+
+/// Could a target the gate cannot resolve be one of the directories that
+/// hold the gate's file `f`, or above one (`contents_with`)?
+fn gate_file_under_unread(t: &ResolvedTarget, f: &std::path::Path) -> bool {
+    let Some(dir) = f.parent() else {
+        return false;
+    };
+    if let (Some(rest), Some(home)) = (
+        crate::policy::home_variable_rest(&t.as_written),
+        delete::home_dir(),
+    ) {
+        let rest = rest.trim_start_matches(['/', '\\']);
+        if !rest.contains(['$', '`', '%']) {
+            return delete::is_inside(f, &delete::resolve_path_in(rest, &home));
+        }
+    }
+    let Some(end) = t.end.as_ref().filter(|e| e.len() >= 2) else {
+        return false;
+    };
+    let names: Vec<String> = dir
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect();
+    let same = |a: &str, b: &str| {
+        if cfg!(windows) {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    names
+        .windows(end.len())
+        .any(|w| w.iter().zip(end).all(|(a, b)| same(a, b)))
+}
+
+/// The places a tree is read for, for what lands there and what is taken
+/// from there: the project, the agents' configuration under the home
+/// directory, the gate's own directories, and since 0.28.0 the directories
+/// the floor names in the home (`delete::floor_home_dirs`).
+fn read_scope(ctx: &EvalContext) -> Vec<PathBuf> {
+    let mut guarded = vec![ctx.root.clone()];
+    guarded.extend(delete::user_config_dirs());
+    guarded.extend(delete::gate_dirs());
+    guarded.extend(delete::floor_home_dirs());
+    guarded
 }
 
 /// The segment again with each lookup of the gate's name replaced by one
@@ -705,6 +835,13 @@ fn tree_contents(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
             continue;
         }
         if let Some(ex) = extract_of(&head, &tokens[at..]) {
+            // The directory it unpacks into is written, as a copy's
+            // destination is: one on the floor is refused whatever the
+            // archive holds, and one the gate cannot name is read by its
+            // end (0.28.0; `tar -xf x.tar -C ~/.ssh` was asked).
+            if let Some(dest) = &ex.dest {
+                out.push(target(dest, TargetRole::Destination, &ctx));
+            }
             unpacked_for_rules(&ex, &ctx, &mut out);
             continue;
         }
@@ -719,6 +856,10 @@ fn tree_contents(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
             for s in &cm.sources {
                 removed_with(s, &ctx, &mut budget, &mut out);
             }
+        }
+        // rsync's destination is written, as `cp`'s is (0.28.0).
+        if cm.rsync.is_some() {
+            out.push(target(&cm.dest, TargetRole::Destination, &ctx));
         }
         let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
         let before = out.len();
@@ -759,21 +900,21 @@ fn removed_by_rsync(
     budget: &mut delete::WalkBudget,
     out: &mut Vec<ResolvedTarget>,
 ) {
-    let mut guarded = vec![ctx.root.clone()];
-    guarded.extend(delete::user_config_dirs());
-    guarded.extend(delete::gate_dirs());
+    let guarded = read_scope(ctx);
+    let home = delete::home_dir();
     let read: Vec<(PathBuf, PathBuf)> = pairs
         .iter()
         .filter(|(_, place)| {
             guarded
                 .iter()
                 .any(|g| delete::is_inside(place, g) || delete::is_inside(g, place))
+                || home.as_ref().is_some_and(|h| delete::is_inside(h, place))
         })
         .cloned()
         .collect();
     let mut capped = false;
     for p in extraneous(&read, lands, rsync, budget, &mut capped, false) {
-        if guarded.iter().any(|g| delete::is_inside(&p, g)) {
+        if guarded.iter().any(|g| delete::is_inside(&p, g)) || delete::in_home_top(&p) {
             out.push(inside(p, TargetRole::Removed));
         }
     }
@@ -1838,21 +1979,33 @@ fn guarded_files(
     ctx: &EvalContext,
     budget: &mut delete::WalkBudget,
 ) -> Vec<PathBuf> {
-    let mut guarded = vec![ctx.root.clone()];
-    guarded.extend(delete::user_config_dirs());
-    guarded.extend(delete::gate_dirs());
-    let mut out = Vec::new();
+    let guarded = read_scope(ctx);
     let another_checkout =
         delete::is_checkout(tree) && !guarded.iter().any(|g| delete::is_inside(g, place));
-    if guarded.iter().any(|g| delete::is_inside(place, g))
-        && !another_checkout
-        && std::fs::symlink_metadata(tree).is_ok_and(|m| m.is_dir())
-    {
-        for rel in delete::files_under(tree, budget) {
-            out.push(place.join(rel));
-        }
+    if another_checkout || !std::fs::symlink_metadata(tree).is_ok_and(|m| m.is_dir()) {
+        return Vec::new();
     }
-    out
+    if guarded.iter().any(|g| delete::is_inside(place, g)) {
+        return delete::files_under(tree, budget)
+            .into_iter()
+            .map(|rel| place.join(rel))
+            .collect();
+    }
+    // A tree that lands above them, or in the home directory: what lands
+    // in one of them, or at the top of the home directory (0.28.0: `cp -r
+    // x/. ~/` with a `.bashrc` in it). A tree taken whole is read for what
+    // it holds of them where they lie (`taken_with`).
+    let lands_above = tree != place
+        && (guarded.iter().any(|g| delete::is_inside(g, place))
+            || delete::home_dir().is_some_and(|h| delete::is_inside(&h, place)));
+    if !lands_above {
+        return Vec::new();
+    }
+    delete::files_under(tree, budget)
+        .into_iter()
+        .map(|rel| place.join(rel))
+        .filter(|p| guarded.iter().any(|g| delete::is_inside(p, g)) || delete::in_home_top(p))
+        .collect()
 }
 
 /// Is this tree one the reading does not enter: a directory a build
@@ -2891,16 +3044,18 @@ fn unpacked_for_rules(ex: &Extract, ctx: &EvalContext, out: &mut Vec<ResolvedTar
     let crate::archive::Listing::Names { names, .. } = unpacked_names(ex, ctx) else {
         return;
     };
-    let mut guarded = vec![ctx.root.clone()];
-    guarded.extend(delete::user_config_dirs());
-    guarded.extend(delete::gate_dirs());
+    let guarded = read_scope(ctx);
     let inside_one = guarded.iter().any(|g| delete::is_inside(&destination, g));
-    let above_one = guarded.iter().any(|g| delete::is_inside(g, &destination));
+    let above_one = guarded.iter().any(|g| delete::is_inside(g, &destination))
+        || delete::home_dir().is_some_and(|h| delete::is_inside(&h, &destination));
     if !inside_one && !above_one {
         return;
     }
     for land in member_landings(ex, &destination, &names) {
-        if inside_one || guarded.iter().any(|g| delete::is_inside(&land, g)) {
+        if inside_one
+            || guarded.iter().any(|g| delete::is_inside(&land, g))
+            || delete::in_home_top(&land)
+        {
             out.push(inside(land, TargetRole::Destination));
         }
     }
@@ -5572,5 +5727,129 @@ mod rsync_and_unpack_tests {
             "an excluded file is not written"
         );
         assert!(touched("tar -xzf evil.tgz").is_empty(), "not read");
+    }
+}
+
+/// A guarded file changed through its directory (0.28.0): what a move, a
+/// copy, an rsync, an unpacking or a change of permissions takes or lands,
+/// wherever the floor names it in the home. Its paths are Unix paths.
+#[cfg(all(test, unix))]
+mod through_directory_tests {
+    use super::*;
+
+    fn same(a: &std::path::Path, b: &std::path::Path) -> bool {
+        delete::is_inside(a, b) && delete::is_inside(b, a)
+    }
+
+    #[test]
+    fn a_guarded_file_is_read_through_its_directory_wherever_the_floor_names_it() {
+        let mut env = crate::testutil::TestEnv::new("resolve-through-directory");
+        let home = env.root().join("u");
+        let proj = home.join("p");
+        for (dir, file) in [
+            (".config/git", "config"),
+            (".hermes", "config.yaml"),
+            (".ssh", "id_ed25519"),
+            ("notes", "a.txt"),
+        ] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+            std::fs::write(home.join(dir).join(file), "x").unwrap();
+        }
+        std::fs::write(home.join(".bashrc"), "x").unwrap();
+        std::fs::create_dir_all(proj.join(".claude")).unwrap();
+        std::fs::write(proj.join(".claude").join("settings.json"), "{}").unwrap();
+        let src = env.root().join("src");
+        let plain = env.root().join("plain");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&plain).unwrap();
+        for f in [".bashrc", "config"] {
+            std::fs::write(src.join(f), "x").unwrap();
+        }
+        std::fs::write(plain.join("a.txt"), "x").unwrap();
+        env.set_var("HOME", &home);
+        env.set_var("USERPROFILE", &home);
+        let ctx = EvalContext::new_for_preview(&proj, &proj);
+        let (s, pl) = (src.display().to_string(), plain.display().to_string());
+        let read = |line: &str, role: TargetRole, want: &std::path::Path| {
+            let found = command_contents(line, &ctx);
+            assert!(
+                found
+                    .iter()
+                    .any(|t| t.role == role && t.resolved.as_deref().is_some_and(|p| same(p, want))),
+                "{line}: {role:?} {} not read in {found:?}",
+                want.display()
+            );
+        };
+        let git = home.join(".config").join("git").join("config");
+        // Taken where the reading did not go: a directory the floor names,
+        // one above it, the home itself, and past an assignment.
+        read(
+            "mv ~/.hermes /tmp/x",
+            TargetRole::Removed,
+            &home.join(".hermes").join("config.yaml"),
+        );
+        read("mv ~/.config /tmp/x", TargetRole::Removed, &git);
+        read("mv ~ /tmp/x", TargetRole::Removed, &home.join(".bashrc"));
+        read(
+            "FOO=1 mv ~/.hermes /tmp/x",
+            TargetRole::Removed,
+            &home.join(".hermes").join("config.yaml"),
+        );
+        read("rm -r ~/.config/git", TargetRole::Removed, &git);
+        // A change of the directory's permissions reaches its files.
+        read(
+            "chmod 000 .claude",
+            TargetRole::Changed,
+            &proj.join(".claude").join("settings.json"),
+        );
+        read("chmod -R 000 ~/.config", TargetRole::Changed, &git);
+        // Landed in a directory the floor names, and at the top of the home.
+        read(
+            &format!("cp -r {s}/. ~/.config/git/"),
+            TargetRole::Destination,
+            &git,
+        );
+        read(
+            &format!("cp -r {s}/. ~/"),
+            TargetRole::Destination,
+            &home.join(".bashrc"),
+        );
+        read(
+            &format!("rsync -a {s}/ ~/"),
+            TargetRole::Destination,
+            &home.join(".bashrc"),
+        );
+        // rsync's and tar's destination is written, as cp's is.
+        read(
+            &format!("rsync -a {s}/ ~/.ssh/"),
+            TargetRole::Destination,
+            &home.join(".ssh"),
+        );
+        read(
+            &format!("tar -xf {s}/a.tar -C ~/.ssh"),
+            TargetRole::Destination,
+            &home.join(".ssh"),
+        );
+        read(
+            &format!("unzip -o {s}/a.zip -d ~/.ssh"),
+            TargetRole::Destination,
+            &home.join(".ssh"),
+        );
+
+        // What holds nothing the floor names, away from the places it
+        // guards, is not read: no file of these trees is a target.
+        for line in [
+            "mv ~/notes /tmp/x".to_string(),
+            format!("cp -r {pl}/. ~/notes/"),
+        ] {
+            let found = command_contents(&line, &ctx);
+            assert!(
+                !found.iter().any(|t| t
+                    .resolved
+                    .as_deref()
+                    .is_some_and(|p| p.file_name().is_some_and(|n| n == "a.txt"))),
+                "{line}: {found:?}"
+            );
+        }
     }
 }

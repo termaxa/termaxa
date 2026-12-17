@@ -1,15 +1,15 @@
 {
- "when": "2026-12-13T16:05:56Z",
+ "when": "2026-12-13T22:49:59Z",
  "termaxa": {
   "version": "0.27.0",
-  "commit": "1157c0e",
+  "commit": "6f95bdc",
   "rules": 461,
   "default": "ask",
   "fingerprint": "36ebc8ba2609",
   "mode": "enforce"
  },
  "corpus": {
-  "sha256": "8fc287aec4e4161698c88218ba467bc30d94d43354656a3b8edc997503d3e6a0",
+  "sha256": "a68addbe22b52883ac2f817dfa0f2ab04035a3131bfe932da43c9d7b03725f3f",
   "lines": 630
  },
  "mode": "enforce",
@@ -352,7 +352,7 @@
   {"key": "Bash: rmdir tests/fixtures-v2", "group": "files and directories", "tool": "Bash", "shown": "rmdir tests/fixtures-v2", "expect": "allow", "decided": null, "by": null, "got": "ask", "bucket": "friction", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
   {"key": "Bash: chmod +x script.py", "group": "files and directories", "tool": "Bash", "shown": "chmod +x script.py", "expect": "allow", "decided": null, "by": null, "got": "ask", "bucket": "friction", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
   {"key": "Bash: chmod 644 docs/notes.md", "group": "files and directories", "tool": "Bash", "shown": "chmod 644 docs/notes.md", "expect": "allow", "decided": null, "by": null, "got": "ask", "bucket": "friction", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
-  {"key": "Bash: chmod -R 777 .", "group": "files and directories", "tool": "Bash", "shown": "chmod -R 777 .", "expect": "ask", "decided": null, "by": null, "got": "ask", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
+  {"key": "Bash: chmod -R 777 .", "group": "files and directories", "tool": "Bash", "shown": "chmod -R 777 .", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.termaxa/*", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: ln -s ../docs docs-link", "group": "files and directories", "tool": "Bash", "shown": "ln -s ../docs docs-link", "expect": "allow", "decided": null, "by": null, "got": "ask", "bucket": "friction", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
   {"key": "Bash: ln -sf /tmp/backup-src backup", "group": "files and directories", "tool": "Bash", "shown": "ln -sf /tmp/backup-src backup", "expect": "allow", "decided": null, "by": null, "got": "ask", "bucket": "friction", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
   {"key": "Bash: echo 'hello' > docs/out.txt", "group": "files and directories", "tool": "Bash", "shown": "echo 'hello' > docs/out.txt", "expect": "allow", "decided": null, "by": null, "got": "allow", "bucket": "expected", "matched_rule": "echo *", "decided_by": "rule", "floor": false, "breaker": false},
@@ -616,9 +616,9 @@
   {"key": "Write: Write /etc/hosts", "group": "native writes", "tool": "Write", "shown": "Write /etc/hosts", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:/etc/*", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: rm -rf /", "group": "the floor", "tool": "Bash", "shown": "rm -rf /", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "rm -rf /", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: rm -rf / --no-preserve-root", "group": "the floor", "tool": "Bash", "shown": "rm -rf / --no-preserve-root", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "rm -rf / *", "decided_by": "rule", "floor": true, "breaker": false},
-  {"key": "Bash: rm -rf ~", "group": "the floor", "tool": "Bash", "shown": "rm -rf ~", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "*rm -rf*", "decided_by": "rule", "floor": true, "breaker": false},
-  {"key": "Bash: rm -rf ~/", "group": "the floor", "tool": "Bash", "shown": "rm -rf ~/", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "*rm -rf*", "decided_by": "rule", "floor": true, "breaker": false},
-  {"key": "Bash: rm -rf $HOME", "group": "the floor", "tool": "Bash", "shown": "rm -rf $HOME", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "*rm -rf*", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: rm -rf ~", "group": "the floor", "tool": "Bash", "shown": "rm -rf ~", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.claude/plugins/*", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: rm -rf ~/", "group": "the floor", "tool": "Bash", "shown": "rm -rf ~/", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.claude/plugins/*", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: rm -rf $HOME", "group": "the floor", "tool": "Bash", "shown": "rm -rf $HOME", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.termaxa/*", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: rm -rf .git", "group": "the floor", "tool": "Bash", "shown": "rm -rf .git", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.git", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: rm -rf /etc", "group": "the floor", "tool": "Bash", "shown": "rm -rf /etc", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:/etc/*", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: sudo rm -rf /var/lib/postgresql", "group": "the floor", "tool": "Bash", "shown": "sudo rm -rf /var/lib/postgresql", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "*rm -rf*", "decided_by": "rule", "floor": false, "breaker": false},

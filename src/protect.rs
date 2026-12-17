@@ -127,12 +127,15 @@ fn is_absolute(path: &str) -> bool {
 /// The directories a tool's own variable can move, and the name each has
 /// when the variable is unset. The names are the ones every guard is
 /// written against: this module's, the starter's path rules, a policy
-/// somebody wrote.
-const MOVED: [(&str, &str); 4] = [
+/// somebody wrote. `XDG_CONFIG_HOME` moves the configuration of git, fish,
+/// systemd, the editors and the terminals the floor guards under `.config`
+/// (0.28.0): `mv $XDG_CONFIG_HOME/git x` takes git's config.
+const MOVED: [(&str, &str); 5] = [
     ("CLAUDE_CONFIG_DIR", ".claude"),
     ("CODEX_HOME", ".codex"),
     ("TERMAXA_HOME", ".termaxa"),
     ("HERMES_HOME", ".hermes"),
+    ("XDG_CONFIG_HOME", ".config"),
 ];
 
 /// Every directory read under a default name, with that name: where each
@@ -1188,5 +1191,28 @@ mod tests {
         assert!(renamed.to_string_lossy().ends_with("hermes-tmxtest"));
         assert_eq!(at(renamed.join("config.yaml")), Some("agent-hook-config"));
         assert_eq!(at(renamed.join("memories").join("MEMORY.md")), None);
+    }
+}
+
+/// `XDG_CONFIG_HOME` moves what the floor guards under `.config` (0.28.0).
+#[cfg(test)]
+mod xdg_config_home_tests {
+    use super::*;
+
+    #[test]
+    fn xdg_config_home_is_read_as_dot_config() {
+        let mut env = crate::testutil::TestEnv::new("protect-xdg-config-home");
+        env.set_var("XDG_CONFIG_HOME", "/tmx-moved/u/cfg");
+        assert_eq!(
+            expand_moved("$XDG_CONFIG_HOME/git/config").as_deref(),
+            Some("/tmx-moved/u/cfg/git/config")
+        );
+        let p: crate::policy::Policy = serde_yaml::from_str(concat!(
+            "version: 1\ndefault: ask\nrules:\n",
+            "  - match_path: \"*/.config/git/config\"\n    action: deny\n    floor: true\n",
+        ))
+        .unwrap();
+        assert!(p.rules[0].matches_path("/tmx-moved/u/cfg/git/config"));
+        assert!(!p.rules[0].matches_path("/tmx-moved/u/other/git/config"));
     }
 }

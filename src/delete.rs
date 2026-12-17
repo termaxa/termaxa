@@ -801,7 +801,10 @@ fn wrapper_flag_takes_value(wrapper: &str, flag: &str) -> bool {
 /// nothing to the other — on the platform where every dialect bug has
 /// actually happened.
 pub fn resolve_head(tokens: &[String]) -> Option<(String, usize)> {
-    let mut i = 0;
+    // Assignments before the command are its environment, not its name:
+    // `FOO=1 mv ~/.claude x` is a move (0.28.0; the tree it takes was not
+    // read, and the line was asked as a command called `FOO=1`).
+    let mut i = tokens.iter().take_while(|t| is_env_assignment(t)).count();
     loop {
         // A function's header, then the `{` that opens its body (a wrapper
         // below): `f() { rm -rf x; }` runs `rm` when `f` is called, and the
@@ -1835,7 +1838,12 @@ pub(crate) fn tokenize_detailed(s: &str) -> Vec<Tok> {
     // reaches `out` alongside at least one single-quoted character.
     let mut all_single = true;
     let mut literal_dollars: Vec<usize> = Vec::new();
-    let mut chars = s.chars();
+    // A command substitution is one word with what follows it, as the shell
+    // reads it: `$(echo ~)/.claude` is one operand, and a space inside it
+    // splits nothing (0.28.0; it was read as `$(echo` and `~)/.claude`).
+    let mut depth = 0usize;
+    let mut backquoted = false;
+    let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         match (quote, c) {
             // Inside double quotes a backslash escapes `"`, `\`, `$`, a
@@ -1881,6 +1889,29 @@ pub(crate) fn tokenize_detailed(s: &str) -> Vec<Tok> {
                 cur.push(ch);
             }
             (None, '"') | (None, '\'') => quote = Some(c),
+            (None, '$') if chars.peek() == Some(&'(') => {
+                all_single = false;
+                depth += 1;
+                cur.push('$');
+                cur.push('(');
+                chars.next();
+            }
+            (None, '(') if depth > 0 => {
+                depth += 1;
+                cur.push('(');
+            }
+            (None, ')') if depth > 0 => {
+                depth -= 1;
+                cur.push(')');
+            }
+            (None, '`') => {
+                all_single = false;
+                backquoted = !backquoted;
+                cur.push('`');
+            }
+            (None, ch) if ch.is_whitespace() && (depth > 0 || backquoted) => {
+                cur.push(ch);
+            }
             (None, ch) if ch.is_whitespace() => {
                 if !cur.is_empty() {
                     out.push(Tok {
@@ -2638,6 +2669,71 @@ pub fn gate_dirs() -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// The directories the floor names in the home directory (0.28.0): each of
+/// its path patterns read with its leading `*` or `~` as the home
+/// directory, as far as its first wildcard, where that leaves a directory
+/// below the home (`*/.config/git/config` is `~/.config/git`, `*/.ssh/*`
+/// is `~/.ssh`), and where the floor's deeper names live in a home: a
+/// user's site-packages, a
+/// PowerShell profile's directory, the Windows Startup folder. A tree is
+/// read for what it lands in or takes from one of them, as from the
+/// agents' configuration (`user_config_dirs`): until 0.28.0 `cp -r x/.
+/// ~/.config/git/` landed a git config and `rsync -a x/ ~/.ssh/` an
+/// `authorized_keys`, and no path rule was asked.
+pub fn floor_home_dirs() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut add = |d: PathBuf| {
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    };
+    let fixed = |parts: &[&str]| -> Vec<String> {
+        parts
+            .iter()
+            .take_while(|c| !c.contains(['*', '?', '[']))
+            .map(|c| c.to_string())
+            .collect()
+    };
+    let home = home_dir();
+    for pattern in crate::policy::floor_path_patterns() {
+        if let Some(rest) = pattern
+            .strip_prefix("*/")
+            .or_else(|| pattern.strip_prefix("~/"))
+        {
+            let parts: Vec<&str> = rest.split('/').collect();
+            let dirs = fixed(&parts[..parts.len() - 1]);
+            if let (Some(home), false) = (&home, dirs.is_empty()) {
+                add(dirs.iter().fold(home.clone(), |p, c| p.join(c)));
+            }
+        }
+    }
+    if let Some(home) = home {
+        for deeper in [
+            ".local/lib",
+            "Library/Python",
+            "AppData/Roaming/Python",
+            "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
+            "Documents/PowerShell",
+            "Documents/WindowsPowerShell",
+            ".config/powershell",
+        ] {
+            add(deeper.split('/').fold(home.clone(), |p, c| p.join(c)));
+        }
+    }
+    out
+}
+
+/// Is `path` directly in the home directory, where the floor's names that
+/// any directory can hold are the home's own (`~/.bashrc`, `~/.gitconfig`,
+/// `~/.npmrc`, `~/.claude.json`)? A tree that lands in the home directory
+/// is read for those (0.28.0).
+pub fn in_home_top(path: &Path) -> bool {
+    match (home_dir(), path.parent()) {
+        (Some(home), Some(parent)) => for_compare(parent) == for_compare(&home),
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4398,5 +4494,82 @@ mod walk_tests {
         walked.walked = MAX_TIME + std::time::Duration::from_millis(1);
         let found = files_under(tmp.path(), &mut walked);
         assert!(found.is_empty() && walked.capped, "{found:?}");
+    }
+}
+
+/// A substitution read as one word, an assignment as the environment, and
+/// the directories the floor names in the home (0.28.0).
+#[cfg(test)]
+mod through_directory_tests {
+    use super::*;
+
+    #[test]
+    fn a_substitution_is_one_word_with_what_follows_it() {
+        assert_eq!(
+            tokenize("mv $(echo ~)/.claude /tmp/x"),
+            ["mv", "$(echo ~)/.claude", "/tmp/x"]
+        );
+        assert_eq!(
+            tokenize("mv `echo ~`/.claude /tmp/x"),
+            ["mv", "`echo ~`/.claude", "/tmp/x"]
+        );
+        assert_eq!(
+            tokenize("cp a $(dirname $(pwd))/b"),
+            ["cp", "a", "$(dirname $(pwd))/b"]
+        );
+        assert_eq!(tokenize("echo $((1 + 2)) x"), ["echo", "$((1 + 2))", "x"]);
+        assert_eq!(
+            tokenize("rm -rf \"$(mktemp -d)\" y"),
+            ["rm", "-rf", "$(mktemp -d)", "y"]
+        );
+        assert_eq!(
+            tokenize("echo a) b"),
+            ["echo", "a)", "b"],
+            "a parenthesis alone splits as before"
+        );
+    }
+
+    #[test]
+    fn assignments_before_a_command_are_its_environment() {
+        assert_eq!(
+            resolve_head(&tokenize("FOO=1 mv a b")),
+            Some(("mv".to_string(), 1))
+        );
+        assert_eq!(
+            resolve_head(&tokenize("A=1 B=2 rm -r x")),
+            Some(("rm".to_string(), 2))
+        );
+        assert_eq!(resolve_head(&tokenize("FOO=1")), None);
+        assert_eq!(
+            resolve_head(&tokenize("env FOO=1 mv a b")),
+            Some(("mv".to_string(), 2))
+        );
+    }
+
+    #[test]
+    fn the_floor_names_directories_in_the_home() {
+        let mut env = crate::testutil::TestEnv::new("delete-floor-home-dirs");
+        let home = env.root().join("u");
+        std::fs::create_dir_all(&home).unwrap();
+        env.set_var("HOME", &home);
+        env.set_var("USERPROFILE", &home);
+        let dirs = floor_home_dirs();
+        for d in [
+            ".config/git",
+            ".ssh",
+            ".hermes",
+            ".hermes/profiles",
+            ".claude/plugins",
+            ".config/systemd/user",
+        ] {
+            let want = d.split('/').fold(home.clone(), |p, c| p.join(c));
+            assert!(dirs.contains(&want), "{d} not in {dirs:?}");
+        }
+        assert!(
+            !dirs.contains(&home),
+            "the home itself is read at its top alone"
+        );
+        assert!(in_home_top(&home.join(".bashrc")));
+        assert!(!in_home_top(&home.join("p").join(".bashrc")));
     }
 }
