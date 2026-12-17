@@ -131,6 +131,18 @@ observe mode held 6 on 0.21.9 and holds 47 now; the ten left are a `.env`,
 whose rule is not on the floor, two lines that touch nothing guarded, and
 seven the gate does not read.
 
+Since 0.28.0 the floor's path rules hold what git brings in from another
+commit, a stash or a patch, which the line does not name either: a branch
+switch, a merge, a pull as its branch was last fetched, a rebase, a reset
+to another commit, a cherry-pick, a revert, `git stash pop` and `git
+apply`, asked of git before the command runs. Until then `git checkout
+old`, where `old` is a branch from before `termaxa init`, took the policy
+and the hook config away and ran, and the session's next call found no
+policy. A branch like that is checked out by the person now. Only the
+floor's rules judge such a file: what it held is kept in the commit it came
+from, so a `.env` another branch changes is not refused by the starter's
+`.env` rule.
+
 Since v0.22.0 the floor's path rules know a guarded file however the shell
 spells its name, not only as it is typed. A line is judged as bash reads
 it, and on Windows as cmd and PowerShell read it, and each word as the
@@ -155,9 +167,12 @@ ask for all of these but a `node <file>` script, and in observe mode it
 runs, unless a floor rule spelled with a leading `*` matches the line as
 typed; the anchored ones do not. The same goes for a guarded file changed
 by `install`, `rsync`, `ln`, `find -exec` or an archive unpacked over the
-project, and for one that git brings in from another commit: a branch
-switch, a merge, a pull or `git stash pop` can replace a hook config, and
-the floor does not see it. SECURITY.md has both lists.
+project, and for one git brings in through what the gate cannot read
+before the line runs: what a pull fetches, and a ref or the index moved by
+an earlier command of the same line (`git update-ref`, then `git reset
+--hard`). A commit named by a variable or a substitution (`git checkout
+"$B"`) is refused in enforce mode rather than guessed, and runs in observe
+mode, as a path held in a variable does. SECURITY.md has both lists.
 
 Observe mode cannot relax any of them. Lowering the floor means editing the
 policy, which changes nothing until the policy is accepted on this machine

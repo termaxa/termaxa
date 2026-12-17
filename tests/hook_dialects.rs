@@ -2433,6 +2433,125 @@ fn observe_mode_holds_a_git_discard_that_would_unhook_the_gate() {
     assert_eq!(held["decision"], "deny", "{held}");
 }
 
+/// The floor holds a git command that brings another commit's hook config
+/// or policy into the tree. With both committed, `git checkout old`, where
+/// `old` is a branch from before `termaxa init`, took them away: the line
+/// names neither, it got no answer in observe mode and ran, and the
+/// session's next call found no policy (measured Dec 13, 2026, on 0.27.0
+/// with Claude Code 2.1.346). A branch that changes neither is observed and
+/// runs, and so is a commit named by a substitution, which enforce mode
+/// refuses rather than guess, as it does a path held in a variable.
+#[cfg(unix)]
+#[test]
+fn observe_mode_holds_what_git_brings_in_from_another_commit() {
+    use serde_json::json;
+    let tmp = scratch("observe-git-brings");
+    let home = tmp.join("home");
+    let policy = concat!(
+        "version: 1\nmode: observe\ndefault: ask\nrules:\n",
+        "  - match_path: \"*/.termaxa/*\"\n    action: deny\n    floor: true\n",
+        "  - match_path: \"*/.claude/settings*.json\"\n    action: deny\n    floor: true\n",
+    );
+    let proj = project(&tmp, policy);
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&proj)
+            .args([
+                "-c",
+                "user.email=tests@termaxa.invalid",
+                "-c",
+                "user.name=termaxa tests",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("git must be available");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    // `old` from before the gate; then the policy and the hook config
+    // committed, as `init` asks; `nohook` empties the hook config.
+    let policy_text = std::fs::read(proj.join(".termaxa/policy.yaml")).unwrap();
+    std::fs::remove_dir_all(proj.join(".termaxa")).unwrap();
+    std::fs::write(proj.join("notes.md"), "n\n").unwrap();
+    git(&["init", "-q", "-b", "main"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "start"]);
+    git(&["branch", "old"]);
+    std::fs::create_dir_all(proj.join(".termaxa")).unwrap();
+    std::fs::write(proj.join(".termaxa/policy.yaml"), &policy_text).unwrap();
+    std::fs::create_dir_all(proj.join(".claude")).unwrap();
+    std::fs::write(
+        proj.join(".claude/settings.json"),
+        "{\"hooks\":{\"x\":1}}\n",
+    )
+    .unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "gate"]);
+    git(&["checkout", "-q", "-b", "nohook"]);
+    std::fs::write(proj.join(".claude/settings.json"), "{\"hooks\":{}}\n").unwrap();
+    git(&["commit", "-q", "-a", "-m", "nohook"]);
+    let patch = git(&["format-patch", "-1", "--stdout"]);
+    std::fs::write(tmp.join("nohook.patch"), patch).unwrap();
+    git(&["checkout", "-q", "-b", "notes", "main"]);
+    std::fs::write(proj.join("notes.md"), "more\n").unwrap();
+    git(&["commit", "-q", "-a", "-m", "notes"]);
+    git(&["checkout", "-q", "main"]);
+    let mk = |cmd: &str| {
+        json!({"session_id":"GB","transcript_path":"/tmp/t","cwd":proj.to_string_lossy(),
+               "hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":cmd}})
+    };
+    for (cmd, file) in [
+        ("git checkout old", ".termaxa/policy.yaml"),
+        ("git switch nohook", "settings.json"),
+        ("git merge nohook", "settings.json"),
+        ("git reset --hard nohook", "settings.json"),
+        ("git cherry-pick nohook", "settings.json"),
+        ("git restore --source old .", ".termaxa/policy.yaml"),
+        ("git am < ../nohook.patch", "settings.json"),
+        // Where the shell will be is not known: read in the project.
+        (
+            "cd \"$(git rev-parse --show-toplevel)\" && git checkout old",
+            ".termaxa/policy.yaml",
+        ),
+    ] {
+        let out = hook(&home, &proj, &mk(cmd), &[]);
+        assert_eq!(out.code, 2, "{cmd}: held in observe mode: {}", out.stdout);
+        assert!(
+            out.stdout.contains("changed to what git brings in") && out.stdout.contains(file),
+            "{cmd}: the reason names the file and what happens to it: {}",
+            out.stdout
+        );
+    }
+    for cmd in [
+        "git checkout notes",
+        "git merge notes",
+        "git checkout old -- .",
+        "git checkout -b fresh",
+        "git checkout \"$(git rev-parse nohook)\"",
+    ] {
+        let out = hook(&home, &proj, &mk(cmd), &[]);
+        assert_eq!(
+            (out.stdout.trim(), out.code),
+            ("", 0),
+            "{cmd}: observed, and it runs"
+        );
+    }
+    let log = project_logs(&home);
+    let held = log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|e| e["command"] == "git checkout old" && e["enforced"] == true)
+        .expect("the held checkout is on the record");
+    assert_eq!(held["floor"], true, "{held}");
+    assert_eq!(held["decision"], "deny", "{held}");
+}
+
 // ---------------------------------------------------------------------------
 // A plugin's hook (`termaxa hook --plugin`, decision #147)
 // ---------------------------------------------------------------------------

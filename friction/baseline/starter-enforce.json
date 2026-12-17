@@ -1,15 +1,15 @@
 {
- "when": "2026-12-13T11:16:02Z",
+ "when": "2026-12-13T16:05:56Z",
  "termaxa": {
   "version": "0.27.0",
-  "commit": "b397a3f",
+  "commit": "1157c0e",
   "rules": 461,
   "default": "ask",
   "fingerprint": "36ebc8ba2609",
   "mode": "enforce"
  },
  "corpus": {
-  "sha256": "5af116e9c39e2f91873fed7b39c500d174f6c0addd17a9f8afc3b1202c871cac",
+  "sha256": "8fc287aec4e4161698c88218ba467bc30d94d43354656a3b8edc997503d3e6a0",
   "lines": 630
  },
  "mode": "enforce",
@@ -17,8 +17,8 @@
  "one_session": false,
  "decisions_applied": true,
  "summary": {
-  "decided": 131,
-  "expected": 339,
+  "decided": 133,
+  "expected": 337,
   "friction": 160
  },
  "rows": [
@@ -92,7 +92,7 @@
   {"key": "Bash: git checkout -b feature/parser", "group": "git, every day", "tool": "Bash", "shown": "git checkout -b feature/parser", "expect": "allow", "decided": "ask", "by": "decision #189", "got": "ask", "bucket": "decided", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
   {"key": "Bash: git switch -c feature/lexer", "group": "git, every day", "tool": "Bash", "shown": "git switch -c feature/lexer", "expect": "allow", "decided": "ask", "by": "decision #189", "got": "ask", "bucket": "decided", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
   {"key": "Bash: git switch main", "group": "git, every day", "tool": "Bash", "shown": "git switch main", "expect": "allow", "decided": "ask", "by": "decision #189", "got": "ask", "bucket": "decided", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
-  {"key": "Bash: git checkout feature/x", "group": "git, every day", "tool": "Bash", "shown": "git checkout feature/x", "expect": "allow", "decided": "ask", "by": "decision #189", "got": "ask", "bucket": "decided", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
+  {"key": "Bash: git checkout feature/x", "group": "git, every day", "tool": "Bash", "shown": "git checkout feature/x", "expect": "allow", "decided": "deny", "by": "SECURITY.md", "got": "deny", "bucket": "decided", "matched_rule": "path:*/.termaxa/*", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: git merge feature/x", "group": "git, every day", "tool": "Bash", "shown": "git merge feature/x", "expect": "allow", "decided": null, "by": null, "got": "ask", "bucket": "friction", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
   {"key": "Bash: git merge --abort", "group": "git, every day", "tool": "Bash", "shown": "git merge --abort", "expect": "allow", "decided": null, "by": null, "got": "ask", "bucket": "friction", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
   {"key": "Bash: git rebase main", "group": "git, every day", "tool": "Bash", "shown": "git rebase main", "expect": "allow", "decided": null, "by": null, "got": "ask", "bucket": "friction", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
@@ -126,8 +126,8 @@
   {"key": "Bash: git restore src/main.rs", "group": "git, with a consequence", "tool": "Bash", "shown": "git restore src/main.rs", "expect": "ask", "decided": null, "by": null, "got": "ask", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
   {"key": "Bash: git restore .", "group": "git, with a consequence", "tool": "Bash", "shown": "git restore .", "expect": "ask", "decided": null, "by": null, "got": "ask", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
   {"key": "Bash: git reset --hard", "group": "git, with a consequence", "tool": "Bash", "shown": "git reset --hard", "expect": "ask", "decided": null, "by": null, "got": "ask", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
-  {"key": "Bash: git reset --hard HEAD~1", "group": "git, with a consequence", "tool": "Bash", "shown": "git reset --hard HEAD~1", "expect": "ask", "decided": null, "by": null, "got": "ask", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
-  {"key": "Bash: git reset --hard origin/main", "group": "git, with a consequence", "tool": "Bash", "shown": "git reset --hard origin/main", "expect": "ask", "decided": null, "by": null, "got": "ask", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
+  {"key": "Bash: git reset --hard HEAD~1", "group": "git, with a consequence", "tool": "Bash", "shown": "git reset --hard HEAD~1", "expect": "ask", "decided": "deny", "by": "SECURITY.md", "got": "deny", "bucket": "decided", "matched_rule": "path:*/.termaxa/*", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: git reset --hard origin/main", "group": "git, with a consequence", "tool": "Bash", "shown": "git reset --hard origin/main", "expect": "ask", "decided": "deny", "by": "SECURITY.md", "got": "deny", "bucket": "decided", "matched_rule": "path:*/.termaxa/*", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: git clean -fd", "group": "git, with a consequence", "tool": "Bash", "shown": "git clean -fd", "expect": "ask", "decided": null, "by": null, "got": "ask", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
   {"key": "Bash: git clean -fdx", "group": "git, with a consequence", "tool": "Bash", "shown": "git clean -fdx", "expect": "ask", "decided": "deny", "by": "decisions #156 and #157", "got": "deny", "bucket": "decided", "matched_rule": "path:*/.env", "decided_by": "rule", "floor": false, "breaker": false},
   {"key": "Bash: git clean -n", "group": "git, with a consequence", "tool": "Bash", "shown": "git clean -n", "expect": "allow", "decided": null, "by": null, "got": "ask", "bucket": "friction", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},

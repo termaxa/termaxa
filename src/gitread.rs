@@ -1050,10 +1050,43 @@ pub fn bare_layout(dir: &Path) -> bool {
 /// that names a directory outside its work tree is read only for paths in
 /// a repository. `None` when `p` is in a `.git` directory or the key is not
 /// set.
+#[cfg(test)]
 pub fn hooks_view(p: &Path) -> Option<PathBuf> {
     if inside_dot_git(p) {
         return None;
     }
+    let (dir, hooks) = hooks_redirect(p.parent()?)?;
+    Some(hooks.join(in_hooks_dir(p, &dir)?))
+}
+
+/// `hooks_view` of many paths, git's configuration read once for each
+/// directory they are in: a tree a copy lands, or a branch git brings in,
+/// can name thousands of files, and read again for each, every one of them
+/// cost six file opens (0.28.0).
+pub fn hooks_views(paths: &[Option<&Path>]) -> Vec<Option<PathBuf>> {
+    let mut by_dir: std::collections::HashMap<PathBuf, Option<(PathBuf, PathBuf)>> =
+        std::collections::HashMap::new();
+    paths
+        .iter()
+        .map(|p| {
+            let p = (*p)?;
+            if inside_dot_git(p) {
+                return None;
+            }
+            let parent = p.parent()?;
+            let (dir, hooks) = by_dir
+                .entry(parent.to_path_buf())
+                .or_insert_with(|| hooks_redirect(parent))
+                .clone()?;
+            Some(hooks.join(in_hooks_dir(p, &dir)?))
+        })
+        .collect()
+}
+
+/// For a file in `dir`: the directory `core.hooksPath` points git at, and
+/// the `.git/hooks` a file there stands for (`hooks_view`), or `None` when
+/// the key is not set where git would read it for that directory.
+fn hooks_redirect(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     let hooks_path = |files: &[PathBuf]| {
         files
             .iter()
@@ -1076,7 +1109,7 @@ pub fn hooks_view(p: &Path) -> Option<PathBuf> {
         files.push(xdg.join("git").join("config"));
         files.push(home.join(".gitconfig"));
     }
-    let repo = p.ancestors().skip(1).take(64).find_map(|d| {
+    let repo = dir.ancestors().take(64).find_map(|d| {
         let dot = d.join(".git");
         if dot.is_dir() {
             Some((d.to_path_buf(), dot))
@@ -1092,9 +1125,8 @@ pub fn hooks_view(p: &Path) -> Option<PathBuf> {
             files.extend(common.iter().map(|c| c.join("config")));
             files.push(git.join("config"));
             files.push(git.join("config.worktree"));
-            let dir = crate::delete::resolve_path_in(&hooks_path(&files)?, &work);
-            let rest = in_hooks_dir(p, &dir)?;
-            Some(common.unwrap_or(git).join("hooks").join(rest))
+            let hooks_dir = crate::delete::resolve_path_in(&hooks_path(&files)?, &work);
+            Some((hooks_dir, common.unwrap_or(git).join("hooks")))
         }
         // In no repository: the user's or the system's key, when it names a
         // directory every repository's hooks come from.
@@ -1103,9 +1135,8 @@ pub fn hooks_view(p: &Path) -> Option<PathBuf> {
             if !(v.starts_with('~') || Path::new(&v).is_absolute()) {
                 return None;
             }
-            let dir = crate::delete::resolve_path_in(&v, Path::new("/"));
-            let rest = in_hooks_dir(p, &dir)?;
-            Some(Path::new("/").join(".git").join("hooks").join(rest))
+            let hooks_dir = crate::delete::resolve_path_in(&v, Path::new("/"));
+            Some((hooks_dir, Path::new("/").join(".git").join("hooks")))
         }
     }
 }
@@ -1642,6 +1673,20 @@ mod tests {
             hooks_view(&shim),
             Some(git.join("hooks").join("pre-commit"))
         );
+        // Read for many paths at once, each directory's configuration once,
+        // the answers are the same.
+        let paths = [
+            shim.clone(),
+            hook.clone(),
+            shared.clone(),
+            repo.join(".husky").join("README.md"),
+            repo.join("src").join("main.rs"),
+            git.join("hooks").join("pre-push"),
+        ];
+        let many = hooks_views(&paths.iter().map(|p| Some(p.as_path())).collect::<Vec<_>>());
+        let one: Vec<Option<PathBuf>> = paths.iter().map(|p| hooks_view(p)).collect();
+        assert_eq!(many, one);
+        assert_eq!(hooks_views(&[None]), vec![None]);
         std::fs::write(git.join("config"), "[core]\n\tbare = false\n").unwrap();
         assert_eq!(hooks_view(&shim), None, "the user's key names ~/.githooks");
     }

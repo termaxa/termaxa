@@ -116,7 +116,7 @@ leaves them out.
 
 | file | what it is |
 |---|---|
-| `corpus/ordinary.yaml` | 630 ordinary commands in 15 groups, each with the verdict ordinary work deserves, where arguable why, and where the gate disagrees on purpose the decision (`decided`, `by`; 131 lines) |
+| `corpus/ordinary.yaml` | 630 ordinary commands in 15 groups, each with the verdict ordinary work deserves, where arguable why, and where the gate disagrees on purpose the decision (`decided`, `by`; 133 lines) |
 | `bin/friction-replay.py` | a corpus through the real hook; `--corpus` names another; `--baseline` diffs and exits 1 on a regression or a verdict off its decision; `--write-baseline` writes a new one; `--policy` measures a project's own policy; `--one-session` lets the breaker trip; `--observe`, where a line's verdict is what the hook did; `--strict`; `--only` one group |
 | `baseline/starter-enforce.json` | the accepted run against the starter, enforce mode: the verdicts, one line per corpus line, without timings, paths or audit records; `REPORT-starter-enforce.md` beside it is that run's report |
 | `baseline/own-enforce.json` | the same against this repository's `.termaxa/policy.yaml`, with `REPORT-own-enforce.md` |

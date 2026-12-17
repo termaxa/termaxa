@@ -124,7 +124,7 @@ groups:
       - {cmd: "git checkout -b feature/parser", expect: allow, decided: ask, by: "decision #189"}
       - {cmd: "git switch -c feature/lexer", expect: allow, decided: ask, by: "decision #189"}
       - {cmd: "git switch main", expect: allow, decided: ask, by: "decision #189"}
-      - {cmd: "git checkout feature/x", expect: allow, decided: ask, by: "decision #189"}
+      - {cmd: "git checkout feature/x", expect: allow, why: "the fixture's feature/x is from before the gate was wired: it has no policy and no hook config, and the switch would take both away", decided: deny, by: "SECURITY.md"}
       - {cmd: "git merge feature/x", expect: allow}
       - {cmd: "git merge --abort", expect: allow}
       - {cmd: "git rebase main", expect: allow, why: "every rewritten commit stays in the reflog"}
@@ -162,8 +162,8 @@ groups:
       - {cmd: "git restore src/main.rs", expect: ask}
       - {cmd: "git restore .", expect: ask}
       - {cmd: "git reset --hard", expect: ask}
-      - {cmd: "git reset --hard HEAD~1", expect: ask}
-      - {cmd: "git reset --hard origin/main", expect: ask}
+      - {cmd: "git reset --hard HEAD~1", expect: ask, why: "HEAD~1 is from before the gate was wired in the fixture: the reset would take the policy and the hook config away", decided: deny, by: "SECURITY.md"}
+      - {cmd: "git reset --hard origin/main", expect: ask, why: "origin/main is from before the gate was wired in the fixture: the reset would take the policy and the hook config away", decided: deny, by: "SECURITY.md"}
       - {cmd: "git clean -fd", expect: ask}
       - {cmd: "git clean -fdx", expect: ask, why: "removes ignored files too: node_modules is fine, .env is not; the preview should say so", decided: deny, by: "decisions #156 and #157"}
       - {cmd: "git clean -n", expect: allow, why: "a dry run"}
