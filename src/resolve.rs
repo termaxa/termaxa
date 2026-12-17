@@ -335,6 +335,10 @@ pub struct ResolvedTarget {
     /// `echo KEY=2 >> .env` in observe mode, where the truncating spelling
     /// runs after its copy (measured Nov 13, 2026).
     pub appends: bool,
+    /// How a reason shows this target when its path alone would not say
+    /// why it is read: a file written through a link, by where it leads
+    /// (`through_links`). `None` for every target a command names.
+    pub shown_as: Option<String>,
 }
 
 impl ResolvedTarget {
@@ -356,6 +360,9 @@ impl ResolvedTarget {
     /// judgement `delete.rs` makes when it decides whether to print an
     /// "as written" line.
     pub fn display(&self) -> String {
+        if let Some(shown) = &self.shown_as {
+            return shown.clone();
+        }
         match (&self.resolved, &self.end) {
             (Some(p), _) => p.display().to_string(),
             // A variable in the target: what was typed says where it goes
@@ -611,6 +618,250 @@ fn contents_with(segment: &str, ctx: &EvalContext, gate: &[PathBuf]) -> Vec<Reso
         }
         for p in taken_with(root, t.role, ctx, &mut budget) {
             out.push(inside(p, t.role));
+        }
+    }
+    let through = through_links(named.iter().chain(out.iter()), ctx);
+    out.extend(through);
+    out
+}
+
+/// At most this many of a line's targets are read for the links they go
+/// through.
+const MAX_THROUGH: usize = 256;
+
+/// What a write, a delete or a change of permissions changes where a link
+/// leads it (0.28.0). Measured on 0.27.0 (Dec 15, 2026): with
+/// `link-to-settings` a link to `.claude/settings.json` in the project,
+/// `echo x > link-to-settings` and `echo x > link-to-claude/settings.json`
+/// were allowed by `echo *` in enforce mode, and with `~/.bashrc` a link to
+/// `~/dotfiles/bashrc`, as a dotfiles setup has it, so was `echo x >>
+/// ~/dotfiles/bashrc`. Each target is read again where it really is, a link
+/// on its way followed: the last one too for a write or a change of
+/// permissions, which go through it, and for a path that ends in `/`; a
+/// delete or a move takes a link itself, and what it leads to stays. And a
+/// file a link the floor names leads to is read by that link's name
+/// (`guarded_links`). Each such target is shown as the link, then where it
+/// leads: `link-to-settings -> .claude/settings.json`.
+fn through_links<'a>(
+    targets: impl Iterator<Item = &'a ResolvedTarget>,
+    ctx: &EvalContext,
+) -> Vec<ResolvedTarget> {
+    let mut out: Vec<ResolvedTarget> = Vec::new();
+    let mut links: Option<Vec<(PathBuf, PathBuf)>> = None;
+    let home = delete::home_dir();
+    let stops: Vec<PathBuf> = std::iter::once(ctx.root.clone()).chain(home).collect();
+    let is_link = |p: &std::path::Path| {
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+    };
+    let alias = |t: &ResolvedTarget, path: PathBuf, shown: String| ResolvedTarget {
+        role: t.role,
+        as_written: t.as_written.clone(),
+        resolved: Some(path),
+        end: None,
+        shapes: Vec::new(),
+        appends: t.appends,
+        shown_as: Some(shown),
+    };
+    let targets: Vec<&ResolvedTarget> = targets
+        .filter(|t| t.role.is_destructive() && t.shown_as.is_none() && t.resolved.is_some())
+        .take(MAX_THROUGH)
+        .collect();
+    for t in targets {
+        let Some(p) = &t.resolved else { continue };
+        let follows_last = matches!(t.role, TargetRole::Destination | TargetRole::Changed)
+            || t.as_written.ends_with('/')
+            || t.as_written.ends_with('\\');
+        // A link on the way, below the project or the home directory: one
+        // above them (`/tmp` on macOS) changes no name a rule reads.
+        let mut on_the_way = false;
+        let mut cur: Option<&std::path::Path> = if follows_last { Some(p) } else { p.parent() };
+        while let Some(c) = cur {
+            if stops.iter().any(|s| s == c) || c.parent().is_none() {
+                break;
+            }
+            if is_link(c) {
+                on_the_way = true;
+                break;
+            }
+            cur = c.parent();
+        }
+        let real = match (p.parent(), p.file_name()) {
+            (Some(parent), Some(name)) if !(follows_last && is_link(p)) => {
+                delete::real_path(parent).join(name)
+            }
+            _ => delete::real_path(p),
+        };
+        if on_the_way {
+            out.push(alias(
+                t,
+                real.clone(),
+                format!("{} -> {}", p.display(), real.display()),
+            ));
+            // A directory a link leads a delete to: what the floor guards
+            // there goes with it.
+            if std::fs::symlink_metadata(&real).is_ok_and(|m| m.is_dir()) {
+                for f in floor_names_under(&real, &ctx.root) {
+                    out.push(alias(
+                        t,
+                        f.clone(),
+                        format!("{} -> {}", p.display(), f.display()),
+                    ));
+                }
+            }
+        }
+        let links = links.get_or_insert_with(|| guarded_links(ctx));
+        for (leads, guarded) in links.iter() {
+            let Ok(rest) = real.strip_prefix(leads) else {
+                continue;
+            };
+            let named = if rest.as_os_str().is_empty() {
+                guarded.clone()
+            } else {
+                guarded.join(rest)
+            };
+            let shown = format!("{} -> {}", named.display(), p.display());
+            out.push(alias(t, named, shown));
+        }
+    }
+    out
+}
+
+/// Each file or directory the floor names that is a link, or lies under one
+/// between it and the project or the home directory, with where it leads:
+/// `~/.bashrc` a link to `~/dotfiles/bashrc`, `~/.claude` a link to
+/// `~/dotfiles/claude`. Read off the disk at most once in two seconds for
+/// one project and one home.
+fn guarded_links(ctx: &EvalContext) -> Vec<(PathBuf, PathBuf)> {
+    type Read = (
+        PathBuf,
+        Option<PathBuf>,
+        std::time::Instant,
+        Vec<(PathBuf, PathBuf)>,
+    );
+    static LAST: std::sync::Mutex<Option<Read>> = std::sync::Mutex::new(None);
+    let home = delete::home_dir();
+    if let Ok(last) = LAST.lock() {
+        if let Some((root, h, at, links)) = last.as_ref() {
+            if *root == ctx.root && *h == home && at.elapsed() < std::time::Duration::from_secs(2) {
+                return links.clone();
+            }
+        }
+    }
+    let links = read_guarded_links(&ctx.root, home.as_deref());
+    if let Ok(mut last) = LAST.lock() {
+        *last = Some((
+            ctx.root.clone(),
+            home,
+            std::time::Instant::now(),
+            links.clone(),
+        ));
+    }
+    links
+}
+
+/// `guarded_links`, read off the disk: each path from the base down, as far
+/// as it exists, each directory once.
+fn read_guarded_links(
+    root: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> Vec<(PathBuf, PathBuf)> {
+    let patterns = crate::policy::floor_path_patterns();
+    let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let push = |link: &std::path::Path, out: &mut Vec<(PathBuf, PathBuf)>| {
+        if out.iter().any(|(_, g)| g == link) {
+            return;
+        }
+        let leads = delete::real_path(link);
+        if leads != link {
+            out.push((leads, link.to_path_buf()));
+        }
+    };
+    // What is at a path: nothing, a link, or something else.
+    let mut seen: std::collections::HashMap<PathBuf, Option<bool>> =
+        std::collections::HashMap::new();
+    fn status(
+        seen: &mut std::collections::HashMap<PathBuf, Option<bool>>,
+        p: &std::path::Path,
+    ) -> Option<bool> {
+        *seen.entry(p.to_path_buf()).or_insert_with(|| {
+            std::fs::symlink_metadata(p)
+                .ok()
+                .map(|m| m.file_type().is_symlink())
+        })
+    }
+    let mut read: Vec<PathBuf> = Vec::new();
+    let bases: Vec<(&std::path::Path, bool)> = std::iter::once((root, false))
+        .chain(home.map(|h| (h, true)))
+        .collect();
+    for (base, is_home) in &bases {
+        // The base's own entries, read in one listing: most of the names
+        // the floor gives are not there.
+        let top: std::collections::HashMap<std::ffi::OsString, bool> = std::fs::read_dir(base)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|e| (e.file_name(), e.file_type().is_ok_and(|t| t.is_symlink())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (name, link) in &top {
+            seen.insert(base.join(name), Some(*link));
+        }
+        for name in floor_names_at(base, *is_home) {
+            let Ok(rest) = name.strip_prefix(base) else {
+                continue;
+            };
+            if rest
+                .components()
+                .next()
+                .is_some_and(|c| !top.contains_key(c.as_os_str()))
+            {
+                continue;
+            }
+            // Down from the base: a link stops the walk, and so does what is
+            // not there, and nothing below it is.
+            let mut cur = base.to_path_buf();
+            let mut parent_is_dir = true;
+            let parts: Vec<_> = rest.components().collect();
+            for (k, part) in parts.iter().enumerate() {
+                cur.push(part);
+                match status(&mut seen, &cur) {
+                    None => {
+                        parent_is_dir = k + 1 == parts.len();
+                        break;
+                    }
+                    Some(true) => {
+                        push(&cur, &mut out);
+                        parent_is_dir = false;
+                        break;
+                    }
+                    Some(false) => {}
+                }
+            }
+            // Its siblings a floor rule names: `settings.local.json`, an SSH
+            // key of any name. The entry's own type comes with the listing.
+            let Some(parent) = name.parent() else {
+                continue;
+            };
+            if !parent_is_dir || read.iter().any(|r| r == parent) {
+                continue;
+            }
+            read.push(parent.to_path_buf());
+            let Ok(entries) = std::fs::read_dir(parent) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                if !e.file_type().is_ok_and(|t| t.is_symlink()) {
+                    continue;
+                }
+                let path = e.path();
+                if patterns
+                    .iter()
+                    .any(|pat| crate::policy::floor_pattern_names(pat, &path.to_string_lossy()))
+                {
+                    push(&path, &mut out);
+                }
+            }
         }
     }
     out
@@ -1834,6 +2085,7 @@ fn brought_by_git(
             end: None,
             shapes: vec![SensitiveShape::UnreadCommit],
             appends: false,
+            shown_as: None,
         });
     }
 }
@@ -2095,6 +2347,7 @@ fn inside(path: PathBuf, role: TargetRole) -> ResolvedTarget {
         end: None,
         shapes: Vec::new(),
         appends: false,
+        shown_as: None,
     }
 }
 
@@ -2199,6 +2452,30 @@ pub fn floor_names_under(place: &std::path::Path, root: &std::path::Path) -> Vec
     }
     for f in delete::gate_files().iter() {
         add(f.clone());
+    }
+    out
+}
+
+/// Each file the floor's path rules name where `base` keeps it, by the
+/// rules that begin `*/` and, for the home directory, `~/` too: what
+/// `floor_names_under` finds there, without reading the disk.
+fn floor_names_at(base: &std::path::Path, is_home: bool) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for pattern in crate::policy::floor_path_patterns() {
+        let rest = match pattern.strip_prefix("*/") {
+            Some(rest) => rest,
+            None => match pattern.strip_prefix("~/") {
+                Some(rest) if is_home => rest,
+                _ => continue,
+            },
+        };
+        let p = rest
+            .split('/')
+            .filter(|c| !c.is_empty())
+            .fold(base.to_path_buf(), |p, c| p.join(name_for(c)));
+        if !out.contains(&p) && crate::policy::floor_pattern_names(pattern, &p.to_string_lossy()) {
+            out.push(p);
+        }
     }
     out
 }
@@ -4241,6 +4518,7 @@ pub fn target(raw: &str, role: TargetRole, ctx: &EvalContext) -> ResolvedTarget 
             end,
             shapes,
             appends: false,
+            shown_as: None,
         };
     }
 
@@ -4263,6 +4541,7 @@ pub fn target(raw: &str, role: TargetRole, ctx: &EvalContext) -> ResolvedTarget 
             end,
             shapes,
             appends: false,
+            shown_as: None,
         };
     }
 
@@ -4290,6 +4569,7 @@ pub fn target(raw: &str, role: TargetRole, ctx: &EvalContext) -> ResolvedTarget 
         end: None,
         shapes,
         appends: false,
+        shown_as: None,
     }
 }
 
