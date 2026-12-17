@@ -23,7 +23,7 @@
 
 use crate::delete::{self, WalkBudget};
 use crate::resolve::EvalContext;
-use crate::shell::Segment;
+use crate::shell::{Joiner, Segment};
 use std::path::Path;
 
 /// At most this many names are read out of one command.
@@ -195,17 +195,28 @@ fn before(written: &[Write], k: usize) -> &[Write] {
 /// The lines the commands in `segments` run with the names another command
 /// makes, each read as segments of its own where its command runs
 /// (`shell::segments_run_by`), so that only a deny is taken from them
-/// (`Segment::inside`). Only where bash reads the line: cmd and PowerShell
-/// have no `xargs`, and their `find` is a text search.
+/// (`Segment::inside`). `xargs`, `parallel`, `find`, `fd`, a substitution
+/// and a loop only where bash reads the line: cmd and PowerShell have no
+/// `xargs`, and their `find` is a text search. A PowerShell pipeline's
+/// items (`powershell_lines`) where bash or PowerShell reads it: the
+/// PowerShell tool's lines are read as typed unless a backslash or a
+/// backtick makes PowerShell read them otherwise.
 pub fn fed_segments(segments: &[Segment], ctx: &EvalContext) -> Vec<Segment> {
-    if !crate::shell::read_as_bash() {
+    let bash = crate::shell::read_as_bash();
+    if !bash && !crate::shell::read_as_powershell() {
         return Vec::new();
     }
     let mut budget = WalkBudget::new();
     let mut seen: Vec<(String, String)> = Vec::new();
     let mut out: Vec<Segment> = Vec::new();
     let written = writes(segments, ctx);
-    for (k, label, line) in loop_lines(segments, ctx, &mut budget, &written) {
+    let mut looped = if bash {
+        loop_lines(segments, ctx, &mut budget, &written)
+    } else {
+        Vec::new()
+    };
+    looped.extend(foreach_statements(segments, ctx, &mut budget, &written));
+    for (k, label, line) in looped {
         if seen.len() >= MAX_LINES {
             return out;
         }
@@ -222,7 +233,12 @@ pub fn fed_segments(segments: &[Segment], ctx: &EvalContext) -> Vec<Segment> {
         );
     }
     for (k, s) in segments.iter().enumerate() {
-        if s.body_line || s.elsewhere || s.unread || !worth_reading(s) {
+        let worth = if bash {
+            worth_reading(s)
+        } else {
+            powershell_reads(s)
+        };
+        if s.body_line || s.elsewhere || s.unread || !worth {
             continue;
         }
         let here = ctx.for_segment(s);
@@ -230,7 +246,7 @@ pub fn fed_segments(segments: &[Segment], ctx: &EvalContext) -> Vec<Segment> {
             continue;
         }
         let mut r = Reader::new(&here.cwd, &ctx.root, &mut budget).after(before(&written, k));
-        for (label, line) in fed_lines(s, &mut r) {
+        for (label, line) in fed_lines(s, &mut r, bash) {
             if seen.len() >= MAX_LINES {
                 return out;
             }
@@ -593,6 +609,7 @@ fn worth_reading(s: &Segment) -> bool {
     let words = delete::tokenize_words(s.command());
     s.contains("$(")
         || s.contains('`')
+        || powershell_reads(s)
         || delete::runner_chain(&words).iter().any(|(name, _)| {
             matches!(
                 name.as_str(),
@@ -602,9 +619,13 @@ fn worth_reading(s: &Segment) -> bool {
 }
 
 /// Each line `s` runs with names another command makes, and how a reason
-/// names where it came from.
-fn fed_lines(s: &Segment, r: &mut Reader) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
+/// names where it came from. Where only PowerShell reads the line, its
+/// pipeline's items alone (`powershell_lines`).
+fn fed_lines(s: &Segment, r: &mut Reader, bash: bool) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = powershell_lines(s, r);
+    if !bash {
+        return out;
+    }
     let words = delete::tokenize_words(s.command());
     let chain = delete::runner_chain(&words);
     for (k, (name, at)) in chain.iter().enumerate() {
@@ -727,6 +748,709 @@ fn fed_lines(s: &Segment, r: &mut Reader) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// The PowerShell cmdlets (and their aliases) that take the items piped
+/// into them as the paths they remove or write, when no path is named.
+const TAKES_PIPED_ITEMS: &[&str] = &[
+    "remove-item",
+    "ri",
+    "rm",
+    "del",
+    "erase",
+    "rd",
+    "rmdir",
+    "clear-content",
+    "clc",
+    "set-content",
+    "sc",
+    "add-content",
+    "ac",
+    "clear-item",
+    "cli",
+    "move-item",
+    "mi",
+    "move",
+    "mv",
+    "rename-item",
+    "rni",
+    "ren",
+];
+
+/// Does `s` take a PowerShell pipeline's items: a `ForEach-Object` block,
+/// a `ForEach-Object` that calls a method that takes each item away, or a
+/// cmdlet of `TAKES_PIPED_ITEMS` naming no path of its own, fed by a pipe?
+/// (A `foreach (…)` statement is read across segments:
+/// `foreach_statements`.)
+fn powershell_reads(s: &Segment) -> bool {
+    let words = delete::tokenize_words(s.command());
+    let Some((head, at)) = delete::resolve_head(&words) else {
+        return false;
+    };
+    // The cmdlet is the segment's own first word: PowerShell has no
+    // `xargs` or `sudo` to run it, and `xargs rm` takes names as bash
+    // prints them.
+    foreach_blocks(s.command()).is_some()
+        || (!s.upstream.is_empty() && foreach_member(s.command()).is_some())
+        || (at == 0
+            && !s.upstream.is_empty()
+            && TAKES_PIPED_ITEMS.contains(&head.as_str())
+            && names_no_path(&words[at + 1..]))
+}
+
+/// The variables a `ForEach-Object` block is run with: each item.
+const PIPED_ITEM: &[&str] = &["$_", "$psitem"];
+
+/// The lines a PowerShell pipeline runs with the items piped into it
+/// (0.28.0): `Get-ChildItem .claude | Remove-Item` removes each file in
+/// `.claude`, `gci -r -Filter settings.json | ri -fo` each such file below,
+/// `ls .claude | % { rm $_.FullName }` runs its block once for each, with
+/// `$_` the item, and `ls .claude | % Delete` calls each item's `Delete`.
+/// Measured on 0.27.0 on Windows (Dec 16, 2026): each of these ran in
+/// observe mode, where `Remove-Item .claude/settings.json` is refused. A
+/// `ForEach-Object` block is read as commands even where its items are not
+/// known, so a hard stop in it is a hard stop.
+fn powershell_lines(s: &Segment, r: &mut Reader) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    if let Some(blocks) = foreach_blocks(s.command()) {
+        let items = if blocks.iter().any(|b| uses_item(b, PIPED_ITEM)) {
+            items_piped(&s.upstream, r)
+        } else {
+            None
+        };
+        return blocks_run(&blocks, PIPED_ITEM, items.as_ref(), "ForEach-Object");
+    }
+    if s.upstream.is_empty() {
+        return out;
+    }
+    if let Some(member) = foreach_member(s.command()) {
+        if let Some((names, from)) = items_piped(&s.upstream, r) {
+            let label = format!("ForEach-Object {member}, with each item {from} passes");
+            for n in names.iter().take(MAX_EACH) {
+                out.push((label.clone(), format!("Remove-Item {}", as_word(n))));
+            }
+        }
+        return out;
+    }
+    if !powershell_reads(s) {
+        return out;
+    }
+    let words = delete::tokenize_words(s.command());
+    let Some((head, at)) = delete::resolve_head(&words) else {
+        return out;
+    };
+    let Some((names, from)) = items_piped(&s.upstream, r) else {
+        return out;
+    };
+    let label = format!("{head}, fed by {from}");
+    for n in names.iter().take(MAX_EACH) {
+        let mut line: Vec<String> = words[at..].to_vec();
+        line.push(n.clone());
+        out.push((label.clone(), line_of(&line)));
+    }
+    out
+}
+
+/// The lines a PowerShell `foreach (…) { … }` statement's block runs, its
+/// variable taken by each item the command in its parentheses passes
+/// (`items_piped`): `foreach ($f in ls .claude) { rm $f }` removes each
+/// file in `.claude` (0.28.0; measured on 0.27.0, Dec 16, 2026: asked in
+/// enforce mode, run in observe mode). The statement is put back together
+/// from the segments a `;` or a `|` inside it split it into, among those
+/// one reading made (`Segment::via`), to the brace that closes its block
+/// or the line's end. Its block is read as commands where its items are not
+/// known. Each line with the segment the statement starts in.
+fn foreach_statements(
+    segments: &[Segment],
+    ctx: &EvalContext,
+    budget: &mut WalkBudget,
+    written: &[Write],
+) -> Vec<(usize, String, String)> {
+    let mut out = Vec::new();
+    for (k, s) in segments.iter().enumerate() {
+        if s.body_line
+            || s.elsewhere
+            || s.unread
+            || !s.upstream.is_empty()
+            || !starts_foreach(s.command())
+        {
+            continue;
+        }
+        let mut text = s.command().to_string();
+        let mut joiner = s.joiner;
+        for t in segments[k + 1..].iter().filter(|t| t.via == s.via) {
+            if foreach_statement(&text, true).is_some() {
+                break;
+            }
+            let op = match joiner {
+                Joiner::And => " && ",
+                Joiner::Or => " || ",
+                Joiner::Sequence => "; ",
+                Joiner::Pipe => " | ",
+                Joiner::Background => " & ",
+                Joiner::End => break,
+            };
+            text.push_str(op);
+            text.push_str(t.command());
+            joiner = t.joiner;
+        }
+        let Some((var, stages, body)) = foreach_statement(&text, false) else {
+            continue;
+        };
+        let vars = [var.as_str()];
+        let here = ctx.for_segment(s);
+        let items = if here.cwd_known && uses_item(&body, &vars) {
+            let mut r = Reader::new(&here.cwd, &ctx.root, budget).after(before(written, k));
+            items_piped(&stages, &mut r)
+        } else {
+            None
+        };
+        for (label, line) in blocks_run(&[body], &vars, items.as_ref(), "foreach") {
+            out.push((k, label, line));
+        }
+    }
+    out
+}
+
+/// Each block run with each item, where it uses one (`vars`); a block that
+/// uses none, or whose items are not known, as it is.
+fn blocks_run(
+    blocks: &[String],
+    vars: &[&str],
+    items: Option<&(Vec<String>, String)>,
+    what: &str,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for b in blocks {
+        match items.filter(|_| uses_item(b, vars)) {
+            Some((names, from)) => {
+                let label = format!("{what}, with each item {from} passes");
+                for n in names.iter().take(MAX_EACH) {
+                    for line in with_item(b, vars, n) {
+                        out.push((label.clone(), line));
+                    }
+                }
+            }
+            None => out.push((format!("a {what} block"), b.clone())),
+        }
+    }
+    out
+}
+
+/// Does a cmdlet's own words name no path: no positional word, and no
+/// `-Path` or `-LiteralPath`? The values of its other parameters are
+/// stepped over (`-Destination x`, `-Value x`, `-NewName { … }`), and so are
+/// those of the parameters every cmdlet takes (`-ErrorAction
+/// SilentlyContinue`, `-ea 0`).
+fn names_no_path(args: &[String]) -> bool {
+    let (named, positional) = crate::resolve::ps_words(
+        args,
+        &[
+            "path",
+            "literalpath",
+            "destination",
+            "newname",
+            "value",
+            "filter",
+            "include",
+            "exclude",
+            "encoding",
+            "credential",
+            "stream",
+            "delimiter",
+            "itemtype",
+        ],
+    );
+    positional.is_empty() && !named.iter().any(|(k, _)| k == "path" || k == "literalpath")
+}
+
+/// The blocks of a `ForEach-Object` (`%`, `foreach`) in a pipeline, each
+/// the text inside its braces: `-Begin`, `-Process`, `-End` and `-Parallel`
+/// alike, since a hard stop in any of them is one. `None` for anything
+/// else, and for the `foreach (…)` statement (`foreach_statements`).
+fn foreach_blocks(command: &str) -> Option<Vec<String>> {
+    let t = command.trim_start();
+    let lower = t.to_ascii_lowercase();
+    let rest = ["foreach-object", "foreach", "%"]
+        .iter()
+        .find_map(|h| lower.strip_prefix(h).map(|r| &t[t.len() - r.len()..]))?;
+    let rest_trim = rest.trim_start();
+    if !(rest_trim.starts_with('{') || rest_trim.starts_with('-')) {
+        return None;
+    }
+    let blocks = top_blocks(rest);
+    (!blocks.is_empty()).then_some(blocks)
+}
+
+/// The method a `ForEach-Object` calls on each item by its name where it
+/// takes the item away: `% Delete`, `ForEach-Object -MemberName MoveTo
+/// /tmp/x`. A property's name prints, and another method is code the gate
+/// does not read.
+fn foreach_member(command: &str) -> Option<String> {
+    let words = delete::tokenize_words(command);
+    let (head, at) = delete::resolve_head(&words)?;
+    if at != 0 || !matches!(head.as_str(), "%" | "foreach" | "foreach-object") {
+        return None;
+    }
+    let (named, positional) =
+        crate::resolve::ps_words(&words[1..], &["membername", "argumentlist", "inputobject"]);
+    let member = named
+        .iter()
+        .find(|(k, _)| k == "membername")
+        .map(|(_, v)| v.clone())
+        .or_else(|| positional.first().cloned())?;
+    matches!(member.to_ascii_lowercase().as_str(), "delete" | "moveto").then_some(member)
+}
+
+/// Does a segment start a `foreach (…)` statement?
+fn starts_foreach(command: &str) -> bool {
+    let lower = command.trim_start().to_ascii_lowercase();
+    lower
+        .strip_prefix("foreach")
+        .is_some_and(|r| r.trim_start().starts_with('('))
+}
+
+/// `foreach ($f in …) { … }`: its variable, lowercased, the stages of the
+/// pipeline in its parentheses, nearest first, and its block. With
+/// `whole`, only a statement whose block closes; without, a block that does
+/// not close runs to the end of `text`.
+fn foreach_statement(text: &str, whole: bool) -> Option<(String, Vec<String>, String)> {
+    let t = text.trim_start();
+    let lower = t.to_ascii_lowercase();
+    let rest = lower.strip_prefix("foreach")?.trim_start();
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let open = t.len() - rest.len();
+    let close = closing(t, open)?;
+    let inside = t[open + 1..close].trim();
+    let (var, expr) = inside.split_once(char::is_whitespace)?;
+    if !var.starts_with('$') || var.len() < 2 {
+        return None;
+    }
+    let expr = expr.trim_start();
+    let expr = expr
+        .get(..2)
+        .filter(|k| k.eq_ignore_ascii_case("in"))
+        .map(|_| &expr[2..])
+        .filter(|e| e.starts_with(|c: char| c.is_whitespace() || c == '(' || c == '@'))?;
+    let after = &t[close + 1..];
+    let b_open = close + 1 + (after.len() - after.trim_start().len());
+    if !t[b_open..].starts_with('{') {
+        return None;
+    }
+    let body = match closing(t, b_open) {
+        Some(b_close) => t[b_open + 1..b_close].trim().to_string(),
+        None if !whole => t[b_open + 1..]
+            .trim()
+            .trim_end_matches('}')
+            .trim()
+            .to_string(),
+        None => return None,
+    };
+    let mut stages = split_top(unwrap_parens(expr.trim()), '|');
+    stages.reverse();
+    Some((var.to_ascii_lowercase(), stages, body))
+}
+
+/// The index of the bracket that closes the one at `at` (`(` or `{`),
+/// outside quotes.
+fn closing(text: &str, at: usize) -> Option<usize> {
+    let open = text[at..].chars().next()?;
+    let close = match open {
+        '(' => ')',
+        '{' => '}',
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    for (i, c) in text[at..].char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == open => depth += 1,
+            None if c == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at + i);
+                }
+            }
+            None => {}
+        }
+    }
+    None
+}
+
+/// The text inside each `{…}` at the top level of `text`, outside quotes;
+/// one that does not close runs to the last `}` there is, or the end.
+fn top_blocks(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(o) = text[i..].find('{').map(|o| i + o) {
+        let (inner, next) = match closing(text, o) {
+            Some(c) => (&text[o + 1..c], c + 1),
+            None => {
+                let rest = &text[o + 1..];
+                (rest.rfind('}').map_or(rest, |c| &rest[..c]), text.len())
+            }
+        };
+        let inner = inner.trim();
+        if !inner.is_empty() {
+            out.push(inner.to_string());
+        }
+        i = next;
+    }
+    out
+}
+
+/// `(…)` and `@(…)` around a whole expression, taken off.
+fn unwrap_parens(expr: &str) -> &str {
+    let mut e = expr;
+    loop {
+        let inner = e.strip_prefix('@').unwrap_or(e);
+        match closing(inner, 0) {
+            Some(c) if inner.starts_with('(') && c == inner.len() - 1 => e = inner[1..c].trim(),
+            _ => return e,
+        }
+    }
+}
+
+/// `text` split at each `sep` outside quotes and brackets.
+fn split_top(text: &str, sep: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut cur = String::new();
+    for c in text.chars() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                '(' | '{' | '[' => depth += 1,
+                ')' | '}' | ']' => depth -= 1,
+                _ if c == sep && depth == 0 => {
+                    out.push(cur.trim().to_string());
+                    cur.clear();
+                    continue;
+                }
+                _ => {}
+            },
+        }
+        cur.push(c);
+    }
+    out.push(cur.trim().to_string());
+    out.retain(|s| !s.is_empty());
+    out
+}
+
+/// Does a block use one of `vars` (`$_`, `$PSItem`, a loop's `$f`)?
+fn uses_item(body: &str, vars: &[&str]) -> bool {
+    let l = body.to_ascii_lowercase();
+    vars.iter().any(|v| l.contains(&v.to_ascii_lowercase()))
+}
+
+/// `name` as one word of a command line.
+fn as_word(name: &str) -> String {
+    if name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "._-/\\~:".contains(c))
+    {
+        name.to_string()
+    } else {
+        quoted(name)
+    }
+}
+
+/// A block run for one item, `vars` naming it (`$_` and `$PSItem` in a
+/// `ForEach-Object`, the loop's variable in a `foreach`): the variable, its
+/// `.FullName` and its `.PSPath` are the item's path; its `.Name` its last
+/// name; `.Delete()` and `.MoveTo(…)` take it away.
+fn with_item(body: &str, vars: &[&str], name: &str) -> Vec<String> {
+    let path = as_word(name);
+    let leaf = as_word(
+        name.trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(name),
+    );
+    let mut out = Vec::new();
+    let mut b = body.to_string();
+    for item in vars {
+        for method in ["delete", "moveto"] {
+            let (rest, any) = take_calls(&b, &format!("{item}.{method}("));
+            if any {
+                out.push(format!("Remove-Item {path}"));
+                b = rest;
+            }
+        }
+        for (prop, with) in [("fullname", &path), ("pspath", &path), ("name", &leaf)] {
+            b = replace_ci(&b, &format!("$({item}.{prop})"), with).0;
+            b = replace_ci(&b, &format!("{item}.{prop}"), with).0;
+        }
+        b = replace_var_alone(&b, item, &path);
+    }
+    if !b.trim().is_empty() {
+        out.push(b);
+    }
+    out
+}
+
+/// `text` with each call that starts with `prefix` (`$_.moveto(`), case
+/// aside, taken out to the parenthesis that closes it; and whether there was
+/// one.
+fn take_calls(text: &str, prefix: &str) -> (String, bool) {
+    let mut out = text.to_string();
+    let mut any = false;
+    while let Some(i) = out.to_ascii_lowercase().find(&prefix.to_ascii_lowercase()) {
+        let open = i + prefix.len() - 1;
+        let end = closing(&out, open).map_or(out.len(), |c| c + 1);
+        out.replace_range(i..end, "");
+        any = true;
+    }
+    (out, any)
+}
+
+/// `text` with each `needle` replaced, case aside; and whether there was one.
+fn replace_ci(text: &str, needle: &str, with: &str) -> (String, bool) {
+    let lower = text.to_ascii_lowercase();
+    let n = needle.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut at = 0;
+    let mut any = false;
+    while let Some(i) = lower[at..].find(&n) {
+        out.push_str(&text[at..at + i]);
+        out.push_str(with);
+        at += i + n.len();
+        any = true;
+    }
+    out.push_str(&text[at..]);
+    (out, any)
+}
+
+/// `text` with the variable `var` on its own (not a property, not part of
+/// a longer name), case aside, taken by `path`.
+fn replace_var_alone(text: &str, var: &str, path: &str) -> String {
+    let var: Vec<char> = var.to_ascii_lowercase().chars().collect();
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let here = chars.len() - i >= var.len()
+            && chars[i..i + var.len()]
+                .iter()
+                .zip(&var)
+                .all(|(a, b)| a.to_ascii_lowercase() == *b);
+        let next = chars.get(i + var.len()).copied();
+        if here && !next.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') {
+            out.push_str(path);
+            i += var.len();
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The items the stages of a pipeline pass on, nearest first, through the
+/// cmdlets that only filter or reorder them (`Where-Object`,
+/// `Select-Object`, `Sort-Object`): what `Get-ChildItem`, `Get-Item`,
+/// `Get-Content` or `Resolve-Path` passes, or what another command prints
+/// (`printed`). And the name of the command that passed them.
+fn items_piped(stages: &[String], r: &mut Reader) -> Option<(Vec<String>, String)> {
+    for stage in stages {
+        let segs = crate::shell::split_segments(stage);
+        let [seg] = segs.as_slice() else {
+            return None;
+        };
+        let words = delete::tokenize_words(seg.command());
+        let (head, at) = delete::resolve_head(&words)?;
+        if matches!(
+            head.as_str(),
+            "where-object"
+                | "where"
+                | "?"
+                | "select-object"
+                | "select"
+                | "sort-object"
+                | "sort"
+                | "get-unique"
+                | "gu"
+        ) || passes_through(&words)
+        {
+            continue;
+        }
+        let args = &words[at + 1..];
+        let items = match head.as_str() {
+            "get-childitem" | "gci" | "ls" | "dir" => child_items(args, r),
+            "get-item" | "gi" | "resolve-path" | "rvpa" => {
+                let (named, positional) = crate::resolve::ps_words(
+                    args,
+                    &[
+                        "path",
+                        "literalpath",
+                        "pspath",
+                        "lp",
+                        "filter",
+                        "include",
+                        "exclude",
+                    ],
+                );
+                let paths = given_paths(&named, &positional);
+                let mut out = Vec::new();
+                for p in paths {
+                    out.extend(crate::words::opened_names(&p, r.cwd)?);
+                }
+                Some(out)
+            }
+            "get-content" | "gc" | "type" | "cat" => {
+                let (named, positional) = crate::resolve::ps_words(
+                    args,
+                    &[
+                        "path",
+                        "literalpath",
+                        "pspath",
+                        "lp",
+                        "totalcount",
+                        "tail",
+                        "encoding",
+                        "delimiter",
+                    ],
+                );
+                let mut out = Vec::new();
+                for f in given_paths(&named, &positional) {
+                    out.extend(r.read_lines(&f)?);
+                }
+                (!out.is_empty()).then_some(out)
+            }
+            _ => printed(seg, r),
+        };
+        return items.map(|n| (n, head));
+    }
+    None
+}
+
+/// The paths a cmdlet names: its `-Path` or `-LiteralPath`, or its first
+/// positional word; a comma-separated list is several.
+fn given_paths(named: &[(String, String)], positional: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = named
+        .iter()
+        .filter(|(k, _)| matches!(k.as_str(), "path" | "literalpath" | "pspath" | "lp"))
+        .flat_map(|(_, v)| v.split(',').map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if v.is_empty() {
+        if let Some(p) = positional.first() {
+            v.extend(
+                p.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+            );
+        }
+    }
+    v
+}
+
+/// What `Get-ChildItem` (`gci`, `ls`, `dir`) passes on: each item in the
+/// directories it names (`.` when it names none), below them too with
+/// `-Recurse` (to `-Depth`), as `-Filter`, `-Include`, `-Exclude`, `-File`
+/// and `-Directory` choose; a file it names is itself. A name that is not
+/// there, with `-Recurse`, is looked for below where it would be (`gci -r
+/// *.json`). Hidden names are passed as well: on Windows a name starting
+/// with a dot is not hidden.
+fn child_items(args: &[String], r: &mut Reader) -> Option<Vec<String>> {
+    let (named, positional) = crate::resolve::ps_words(
+        args,
+        &[
+            "path",
+            "literalpath",
+            "pspath",
+            "lp",
+            "filter",
+            "include",
+            "exclude",
+            "depth",
+            "attributes",
+        ],
+    );
+    let switches: Vec<String> = args
+        .iter()
+        .filter_map(|a| a.strip_prefix('-'))
+        .map(|b| b.split(':').next().unwrap_or(b).to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let value = |k: &str| named.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    let list = |k: &str| -> Vec<String> {
+        named
+            .iter()
+            .filter(|(n, _)| n == k)
+            .flat_map(|(_, v)| v.split(',').map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let depth = value("depth").and_then(|d| d.parse::<usize>().ok());
+    let recurse = depth.is_some() || switches.iter().any(|s| "recurse".starts_with(s.as_str()));
+    let files_only = switches.iter().any(|s| s == "file" || s == "af");
+    let dirs_only = switches
+        .iter()
+        .any(|s| s == "directory" || s == "ad" || s == "dir");
+    let mut patterns: Vec<String> = value("filter")
+        .or_else(|| positional.get(1).cloned())
+        .into_iter()
+        .collect();
+    patterns.extend(list("include"));
+    let exclude = list("exclude");
+    let mut paths = given_paths(&named, &positional);
+    if paths.is_empty() {
+        paths.push(".".to_string());
+    }
+    let mut starts: Vec<String> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    for p in &paths {
+        let opened = crate::words::opened_names(p, r.cwd)?;
+        let any_there = opened
+            .iter()
+            .any(|o| delete::resolve_path_in(o, r.cwd).exists());
+        if !any_there && recurse {
+            // `gci -r *.json`: the last name is looked for below.
+            let t = p.trim_end_matches(['/', '\\']);
+            match t.rfind(['/', '\\']) {
+                Some(i) => starts.push(t[..i].to_string()),
+                None => starts.push(".".to_string()),
+            }
+            patterns.push(t.rsplit(['/', '\\']).next().unwrap_or(t).to_string());
+            continue;
+        }
+        for o in opened {
+            let at = delete::resolve_path_in(&o, r.cwd);
+            if at.is_dir() {
+                starts.push(o);
+            } else if at.exists() {
+                out.push(o);
+            }
+        }
+    }
+    let max_depth = if recurse {
+        depth.map(|d| d + 1)
+    } else {
+        Some(1)
+    };
+    let test = |e: &Entry| -> Tri {
+        let chosen = e.depth >= 1
+            && (!files_only || !e.dir)
+            && (!dirs_only || e.dir)
+            && (patterns.is_empty() || patterns.iter().any(|p| glob(p, &e.name, true)))
+            && !exclude.iter().any(|p| glob(p, &e.name, true));
+        yes_no(chosen)
+    };
+    out.extend(walk_names(&starts, r, max_depth, &test));
+    out.truncate(MAX_NAMES);
+    Some(out)
 }
 
 /// Are the names a substitution printed read in its place? Not what a

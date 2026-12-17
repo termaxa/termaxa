@@ -6478,6 +6478,105 @@ mod segment_directory_tests {
         }
     }
 
+    /// PowerShell's own cmdlets write what their parameters name, and a
+    /// pipeline's items are what its last cmdlet removes or writes, or what
+    /// a `ForEach-Object` block runs with (0.28.0). Measured Dec 16, 2026,
+    /// on 0.27.0: each line of the first list was asked in enforce mode and
+    /// ran in observe mode, on Linux and, for the pipelines, on Windows.
+    #[test]
+    fn powershell_writes_what_its_parameters_name_and_a_pipeline_passes() {
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        let (_tmp, ctx) = project();
+        let mut refused = vec![
+            "Set-Content ~/.bashrc x",
+            "Set-Content -Path ~/.bashrc -Value x",
+            "Set-Content -LiteralPath ~/.bashrc -Value x",
+            "Add-Content ~/.bashrc x",
+            "Add-Content -Path ~/Documents/PowerShell/Microsoft.PowerShell_profile.ps1 -Value x",
+            "Clear-Content ~/.bashrc",
+            "Clear-Item ~/.bashrc",
+            "Out-File -FilePath ~/.bashrc",
+            "echo x | Out-File ~/.bashrc",
+            "echo x | Tee-Object -FilePath ~/.bashrc",
+            "New-Item -Force ~/.bashrc -Value x",
+            "New-Item -ItemType File -Path ~/.bashrc -Force",
+            "Copy-Item /tmp/x ~/.bashrc",
+            "Copy-Item -Path /tmp/x -Destination ~/.bashrc",
+            "Move-Item /tmp/x ~/.bashrc",
+            "Move-Item ~/.bashrc /tmp/x",
+            "Rename-Item ~/.bashrc x",
+            "Compress-Archive -Path /tmp/x -DestinationPath ~/.ssh/authorized_keys",
+            "Start-Transcript -Path ~/.bashrc",
+            "Invoke-WebRequest https://example.com/x -OutFile ~/.bashrc",
+            "Get-ChildItem .claude | Remove-Item -Force",
+            "gci -r -Filter settings.json | ri -fo",
+            "ls .claude | % { rm $_.FullName }",
+            "ls .claude | %{ rm $_.FullName }",
+            "Get-ChildItem .claude | ForEach-Object { Remove-Item $_ }",
+            "Get-ChildItem .claude | ForEach-Object -Process { Remove-Item $_.FullName -Force }",
+            "ls .claude | % { $_.Delete() }",
+            "dir .claude | Where-Object { $_.Name -like '*.json' } | Remove-Item",
+            "Get-ChildItem .claude -File | Sort-Object Name | Select-Object -First 1 | Remove-Item",
+            "Get-ChildItem .claude | Clear-Content",
+            "gci .claude | Set-Content -Value '{}'",
+            "dir .claude | Move-Item -Destination /tmp",
+            "1..3 | % { rm -rf .claude }",
+            "Get-ChildItem .claude | Remove-Item -Force -ErrorAction SilentlyContinue",
+            "gci .claude | ri -ea 0",
+            "gci .claude | Rename-Item -NewName { $_.Name + '.bak' }",
+            "gci .claude | Move-Item -Destination /tmp -ErrorAction Stop",
+            "Set-Content -Encoding utf8 ~/.bashrc x",
+            "Set-Content -Path a, ~/.bashrc -Value x",
+            "Export-Clixml -Depth 3 ~/.bashrc",
+            "ls .claude | % Delete",
+            "ls .claude | ForEach-Object -MemberName Delete",
+            "ls .claude | % { $_.MoveTo('/tmp/x') }",
+            "Get-ChildItem .claude | ForEach-Object -Begin { $n = 0 } -Process { Remove-Item $_ }",
+            "foreach ($f in Get-ChildItem .claude) { Remove-Item $f.FullName }",
+            "foreach ($f in (ls .claude)) { $f.Delete() }",
+            "foreach ($f in gci .claude | ? { $_.Name -like '*.json' }) { Remove-Item $f }",
+            "$x = 1; foreach ($f in ls .claude) { Write-Output $f; rm $f }",
+            "FOREACH ($F IN LS .claude) { RM $F }",
+            "& { Set-Content ~/.bashrc x }",
+        ];
+        if cfg!(windows) {
+            refused.extend([
+                "Get-ChildItem .\\.claude | Remove-Item -Force",
+                "ls .claude\\ | % { rm $_.FullName }",
+            ]);
+        }
+        for line in refused {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(p.held_by_floor(&d), "{line}: {}", d.reason);
+        }
+        // What reads, copies a guarded file away, or passes names bash
+        // prints to `xargs` keeps its verdict.
+        for line in [
+            "Get-Content ~/.bashrc",
+            "Select-String alias ~/.bashrc",
+            "Test-Path ~/.ssh/id_ed25519",
+            "Resolve-Path ~/.ssh",
+            "Copy-Item ~/.bashrc /tmp/b",
+            "Get-ChildItem .claude",
+            "Get-ChildItem .claude | Measure-Object",
+            "ls | Select-Object Name",
+            "Get-ChildItem wt | % { $_.Name }",
+            "ls .claude | xargs rm",
+            "Set-Content notes.md x",
+            "gci wt | Rename-Item -NewName { $_.Name + '.bak' }",
+            "Get-ChildItem wt | Remove-Item -ErrorAction SilentlyContinue",
+            "Set-Location .claude",
+            "ls .claude | % Name",
+            "ls wt | % Delete",
+            "foreach ($f in Get-ChildItem .claude) { Write-Output $f.Name }",
+            "foreach ($f in ls wt) { Remove-Item $f.FullName }",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+    }
+
     /// The names one command makes for another to take: what `find` finds
     /// and `-exec` runs with, what `xargs` and `parallel` are fed, what a
     /// substitution prints into a command's words. Measured Dec 15, 2026, on

@@ -1137,6 +1137,11 @@ pub(crate) fn read_as_bash() -> bool {
     )
 }
 
+/// Is the line being judged read as PowerShell reads it (`reading_as`)?
+pub(crate) fn read_as_powershell() -> bool {
+    matches!(READING.with(|r| r.get()), Reading::PowerShell)
+}
+
 /// The other readings `line` has among `shells`, each as the line to judge
 /// in its place: respelled the way that shell reads it, or the line as it
 /// is when only a string it hands to another shell can read differently

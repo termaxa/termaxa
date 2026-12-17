@@ -578,7 +578,16 @@ pub fn command_contents(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget>
 /// `command_contents` with the gate's files given (`delete::gate_files`).
 fn contents_with(segment: &str, ctx: &EvalContext, gate: &[PathBuf]) -> Vec<ResolvedTarget> {
     let mut out = tree_contents(segment, ctx);
-    out.extend(unread_writes(segment, ctx));
+    // What another reading of the line already lands is not added twice
+    // (`Copy-Item a dir\` lands `dir/a` by both).
+    for w in unread_writes(segment, ctx) {
+        if !out
+            .iter()
+            .any(|o| o.role == w.role && o.as_written == w.as_written && o.resolved == w.resolved)
+        {
+            out.push(w);
+        }
+    }
     let mut named: Vec<ResolvedTarget> = own_targets(segment, ctx);
     for (line, file) in gate_lookups(segment, gate) {
         for t in own_targets(&line, ctx) {
@@ -1830,6 +1839,24 @@ fn says_powershell(args: &[String]) -> bool {
 /// list of them, with or without a space after it. Words with no parameter
 /// in front bind in PowerShell's order: the sources first, unless they
 /// were named, then the destination.
+/// A word that opens a script block, with the words after it up to the one
+/// that closes it, as one word: `-NewName { $_.Name + '.bak' }` gives its
+/// parameter one value. The joined word and the index of the last word it
+/// took; `first` is the word at `at`, or a value joined to its parameter.
+pub(crate) fn through_block(args: &[String], at: usize, first: &str) -> (String, usize) {
+    let depth = |s: &str| s.matches('{').count() as i64 - s.matches('}').count() as i64;
+    let mut word = first.to_string();
+    let mut open = depth(first);
+    let mut i = at;
+    while open > 0 && i + 1 < args.len() {
+        i += 1;
+        word.push(' ');
+        word.push_str(&args[i]);
+        open += depth(&args[i]);
+    }
+    (word, i)
+}
+
 fn powershell_words(args: &[String]) -> (bool, Vec<String>, Option<String>) {
     let list = |v: &str| -> Vec<String> {
         v.split(',')
@@ -1840,13 +1867,21 @@ fn powershell_words(args: &[String]) -> (bool, Vec<String>, Option<String>) {
     let mut recurse = false;
     let mut named_sources: Option<Vec<String>> = None;
     let mut named_dest: Option<String> = None;
+    // A destination the line names, if only as a script block: then no
+    // positional word is the destination.
+    let mut dest_named = false;
     // Each positional argument, a comma list being one argument.
     let mut positional: Vec<Vec<String>> = Vec::new();
     let mut list_open = false;
     let mut i = 0;
     while i < args.len() {
-        let a = &args[i];
-        i += 1;
+        let (a, last) = if args[i].starts_with('{') {
+            through_block(args, i, &args[i])
+        } else {
+            (args[i].clone(), i)
+        };
+        let a = &a;
+        i = last + 1;
         if !a.starts_with('-') || a.len() < 2 {
             let continues = list_open || a.starts_with(',');
             list_open = a.ends_with(',');
@@ -1864,21 +1899,34 @@ fn powershell_words(args: &[String]) -> (bool, Vec<String>, Option<String>) {
         let kind = powershell_parameter(word);
         let value = match kind {
             Some(PsParameter::Source | PsParameter::Destination | PsParameter::Value) => {
-                inline.or_else(|| {
-                    let mut v = args.get(i).cloned();
-                    i += 1;
-                    // A list after the parameter: `-Path a, b`.
-                    while v.as_ref().is_some_and(|x| x.ends_with(','))
-                        || args.get(i).is_some_and(|x| x.starts_with(','))
-                    {
-                        match (v.as_mut(), args.get(i)) {
-                            (Some(x), Some(more)) => x.push_str(more),
-                            _ => break,
+                let at = i - 1;
+                inline
+                    .filter(|v| !v.is_empty())
+                    .map(|v| {
+                        let (v, last) = through_block(args, at, &v);
+                        i = last + 1;
+                        v
+                    })
+                    .or_else(|| {
+                        let mut v = args.get(i).cloned();
+                        if let Some(x) = v.as_mut().filter(|x| x.starts_with('{')) {
+                            let (joined, last) = through_block(args, i, &x.clone());
+                            *x = joined;
+                            i = last;
                         }
                         i += 1;
-                    }
-                    v
-                })
+                        // A list after the parameter: `-Path a, b`.
+                        while v.as_ref().is_some_and(|x| x.ends_with(','))
+                            || args.get(i).is_some_and(|x| x.starts_with(','))
+                        {
+                            match (v.as_mut(), args.get(i)) {
+                                (Some(x), Some(more)) => x.push_str(more),
+                                _ => break,
+                            }
+                            i += 1;
+                        }
+                        v
+                    })
             }
             _ => None,
         };
@@ -1889,6 +1937,7 @@ fn powershell_words(args: &[String]) -> (bool, Vec<String>, Option<String>) {
                     .extend(value.as_deref().map(list).unwrap_or_default());
             }
             Some(PsParameter::Destination) => {
+                dest_named = true;
                 named_dest = value.as_deref().and_then(|v| list(v).into_iter().next());
             }
             Some(PsParameter::Recurse) => recurse = true,
@@ -1897,7 +1946,11 @@ fn powershell_words(args: &[String]) -> (bool, Vec<String>, Option<String>) {
     }
     let mut positional = positional.into_iter();
     let sources = named_sources.unwrap_or_else(|| positional.next().unwrap_or_default());
-    let dest = named_dest.or_else(|| positional.next().and_then(|d| d.into_iter().next()));
+    let dest = if dest_named {
+        named_dest
+    } else {
+        positional.next().and_then(|d| d.into_iter().next())
+    };
     (recurse, sources, dest)
 }
 
@@ -3656,6 +3709,9 @@ fn unread_writes(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
             for w in written.dirs.iter().filter(|w| file(w)) {
                 into(w, &mut out);
             }
+            for w in written.removed.iter().filter(|w| file(w)) {
+                out.push(target(w, TargetRole::Removed, &here));
+            }
             if let Some((sources, dest)) = written.copied.filter(|(_, d)| file(d)) {
                 let t = target(&dest, TargetRole::Destination, &here);
                 if dest.ends_with(['/', '\\'])
@@ -3688,11 +3744,13 @@ fn unread_writes(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
 
 /// What a program read by `written_by_option` writes: the files its words
 /// name, the directories it writes into with what it makes there unnamed
-/// (a clone's, a mount's), and for a copy, what it copies and where to.
+/// (a clone's, a mount's), what it takes away (a move's source), and for a
+/// copy, what it copies and where to.
 #[derive(Default)]
 struct Written {
     files: Vec<String>,
     dirs: Vec<String>,
+    removed: Vec<String>,
     copied: Option<(Vec<String>, String)>,
 }
 
@@ -3724,6 +3782,9 @@ fn written_by_option(head: &str, args: &[String]) -> Option<Written> {
     let values = |short: &[&str], long: &[&str]| option_values(args, short, long);
     if let Some(files) = packed(head, args) {
         return Some(files.into());
+    }
+    if let Some(w) = powershell_writes(head, args) {
+        return Some(w);
     }
     Some(match head {
         // cmd's `sort` writes `/O`'s file.
@@ -3829,7 +3890,7 @@ fn written_by_option(head: &str, args: &[String]) -> Option<Written> {
                 (Some("release"), Some("download")) => Written {
                     files: values(&["-O"], &["--output"]),
                     dirs: values(&["-D"], &["--dir"]),
-                    copied: None,
+                    ..Written::default()
                 },
                 (Some("run"), Some("download")) => Written::into_dirs(values(&["-D"], &["--dir"])),
                 (Some("repo" | "gist"), Some("clone")) => Written::into_dirs(
@@ -3849,6 +3910,348 @@ fn written_by_option(head: &str, args: &[String]) -> Option<Written> {
         "git" => git_writes(args),
         _ => return None,
     })
+}
+
+/// What PowerShell's own cmdlets write, read by their parameters
+/// (0.28.0): `Set-Content`, `Add-Content`, `Clear-Content`, `Clear-Item`,
+/// `Out-File`, `Tee-Object`, `Export-Csv`, `Export-Clixml` and
+/// `Start-Transcript` write their `-Path` (`-FilePath`), the first word
+/// when it is not named; `New-Item` its `-Path` (with `-Name`);
+/// `Copy-Item` its `-Destination`, the second word, with the copied
+/// file's name where that is a directory; `Move-Item` the same and takes
+/// its `-Path` away; `Rename-Item` takes its `-Path` away and writes the
+/// new name beside it; `Compress-Archive` its `-DestinationPath`;
+/// `Invoke-WebRequest` and `Invoke-RestMethod` their `-OutFile`;
+/// `Start-BitsTransfer` its `-Destination`; `Start-Transcript` writes into
+/// its `-OutputDirectory` and `Trace-Command` its `-FilePath`. Measured on
+/// 0.27.0 (Dec 16, 2026): `Set-Content ~/.bashrc x`, `Copy-Item /tmp/x
+/// ~/.bashrc` and `Add-Content` onto a PowerShell profile the floor guards
+/// were asked in enforce mode and ran in observe mode. `None` for any other
+/// command.
+///
+/// A word no parameter names binds as PowerShell binds it: to the
+/// cmdlet's positional parameters in order, past those the line names
+/// (`Compress-Archive -Path a out.zip` writes `out.zip`).
+///
+/// HAND-WALKED (#56): the parameters that take a value, for each cmdlet,
+/// size a decision. One read as a switch leaves its value standing as the
+/// first positional word, and `Export-Clixml -Depth 3 ~/.bashrc` would be
+/// read as writing `3`. The common parameters every cmdlet takes are read
+/// by `ps_words`.
+fn powershell_writes(head: &str, args: &[String]) -> Option<Written> {
+    const PATHS: &[&str] = &["path", "literalpath", "pspath", "lp"];
+    const COMMON: &[&str] = &[
+        "path",
+        "literalpath",
+        "pspath",
+        "lp",
+        "filter",
+        "include",
+        "exclude",
+        "credential",
+        "encoding",
+        "stream",
+    ];
+    let words = |extra: &[&str]| {
+        let valued: Vec<&str> = COMMON.iter().chain(extra).copied().collect();
+        ps_words(args, &valued)
+    };
+    // A parameter's values, a comma-separated list; when the line does not
+    // name it and it is positional, the word it binds: the first positional
+    // word past those the parameters `before` it take, unless the line
+    // names them. `None` for a parameter that is named only.
+    let given = |(named, positional): &(Vec<(String, String)>, Vec<String>),
+                 names: &[&str],
+                 before: Option<&[&[&str]]>|
+     -> Vec<String> {
+        let is_named = |names: &[&str]| named.iter().any(|(k, _)| names.contains(&k.as_str()));
+        let list = |v: &str| -> Vec<String> {
+            v.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        if is_named(names) {
+            return named
+                .iter()
+                .filter(|(k, _)| names.contains(&k.as_str()))
+                .flat_map(|(_, v)| list(v))
+                .collect();
+        }
+        let Some(before) = before else {
+            return Vec::new();
+        };
+        let at = before.iter().filter(|b| !is_named(b)).count();
+        positional.get(at).map(|p| list(p)).unwrap_or_default()
+    };
+    Some(match head {
+        // `sc` and `ac` are Windows PowerShell's names for the first two.
+        "set-content" | "sc" | "add-content" | "ac" | "clear-content" | "clc" | "clear-item"
+        | "cli" | "export-csv" | "epcsv" | "export-clixml" => {
+            let w = words(&[
+                "value",
+                "delimiter",
+                "inputobject",
+                "quotefields",
+                "usequotes",
+                "depth",
+            ]);
+            given(&w, PATHS, Some(&[])).into()
+        }
+        "start-transcript" => {
+            let w = words(&["outputdirectory"]);
+            Written {
+                files: given(&w, PATHS, Some(&[])),
+                dirs: given(&w, &["outputdirectory"], None),
+                ..Written::default()
+            }
+        }
+        "trace-command" => {
+            let w = words(&[
+                "filepath",
+                "name",
+                "expression",
+                "command",
+                "argumentlist",
+                "inputobject",
+                "option",
+                "listeneroption",
+            ]);
+            given(&w, &["filepath"], None).into()
+        }
+        "out-file" | "tee-object" => {
+            let w = words(&["filepath", "width", "inputobject", "variable"]);
+            if w.0.iter().any(|(k, _)| k == "variable") {
+                Written::default()
+            } else {
+                given(
+                    &w,
+                    &["filepath", "path", "literalpath", "pspath", "lp"],
+                    Some(&[]),
+                )
+                .into()
+            }
+        }
+        "new-item" | "ni" => {
+            let w = words(&["name", "itemtype", "type", "value", "target"]);
+            let paths = given(&w, &["path"], Some(&[]));
+            match w
+                .0
+                .iter()
+                .find(|(k, _)| k == "name")
+                .map(|(_, v)| v.clone())
+            {
+                Some(name) if paths.is_empty() => vec![name].into(),
+                Some(name) => paths
+                    .iter()
+                    .map(|p| format!("{}/{name}", p.trim_end_matches(['/', '\\'])))
+                    .collect::<Vec<_>>()
+                    .into(),
+                None => paths.into(),
+            }
+        }
+        // Read as the copy, move and rename readings read them
+        // (`powershell_words`): the common parameters, their aliases and a
+        // list spread over words.
+        // A script block (`-Destination { … }`) is computed for each item
+        // piped in, and names no place on the line.
+        "copy-item" | "cpi" | "move-item" | "mi" => {
+            let (_, sources, dest) = powershell_words(args);
+            let sources: Vec<String> = sources
+                .into_iter()
+                .filter(|s| !s.starts_with('{'))
+                .collect();
+            let mut out = match dest {
+                Some(d) if d.starts_with('{') => Written::default(),
+                _ if sources.is_empty() => Written::default(),
+                d => Written {
+                    copied: Some((sources.clone(), d.unwrap_or_else(|| ".".into()))),
+                    ..Written::default()
+                },
+            };
+            if matches!(head, "move-item" | "mi") {
+                out.removed = sources;
+            }
+            out
+        }
+        "rename-item" | "rni" => {
+            let (_, sources, new_name) = powershell_words(args);
+            let sources: Vec<String> = sources
+                .into_iter()
+                .filter(|s| !s.starts_with('{'))
+                .collect();
+            let new_name = new_name.filter(|n| !n.starts_with('{'));
+            let beside: Vec<String> = match (sources.first(), new_name) {
+                (Some(s), Some(n)) => {
+                    let was = s.trim_end_matches(['/', '\\']);
+                    match was.rfind(['/', '\\']) {
+                        Some(i) => vec![format!("{}/{n}", &was[..i])],
+                        None => vec![n],
+                    }
+                }
+                _ => Vec::new(),
+            };
+            Written {
+                files: beside,
+                removed: sources,
+                ..Written::default()
+            }
+        }
+        "compress-archive" => {
+            let w = words(&["destinationpath", "compressionlevel"]);
+            given(&w, &["destinationpath"], Some(&[PATHS])).into()
+        }
+        "invoke-webrequest" | "iwr" | "invoke-restmethod" | "irm" => {
+            let w = words(&[
+                "outfile",
+                "uri",
+                "method",
+                "body",
+                "headers",
+                "contenttype",
+                "infile",
+                "proxy",
+                "useragent",
+                "sessionvariable",
+                "websession",
+                "timeoutsec",
+                "form",
+            ]);
+            given(&w, &["outfile"], None).into()
+        }
+        "start-bitstransfer" => {
+            let w = words(&[
+                "source",
+                "destination",
+                "displayname",
+                "description",
+                "priority",
+                "transfertype",
+                "transferpolicy",
+                "authentication",
+                "proxyusage",
+                "proxylist",
+                "proxybypass",
+                "proxycredential",
+                "retryinterval",
+                "retrytimeout",
+                "maxdownloadtime",
+                "customheaders",
+                "httpmethod",
+                "notifyflags",
+                "notifycmdline",
+                "aclflags",
+                "securityflags",
+                "certstorelocation",
+                "certstorename",
+                "certhash",
+            ]);
+            given(&w, &["destination"], Some(&[&["source"]])).into()
+        }
+        _ => return None,
+    })
+}
+
+/// A PowerShell command's words: the parameters in `valued`, each named by
+/// any prefix of it, case aside (`-Pa x`, `-Path:x`), with its value, and
+/// the positional words in order. A prefix more than one parameter starts
+/// with is taken by the first of them in `valued`; a `-word` that names
+/// none is a switch, and takes no value.
+pub(crate) fn ps_words(args: &[String], valued: &[&str]) -> (Vec<(String, String)>, Vec<String>) {
+    // Every cmdlet's common parameters take a value too, after its own.
+    let common: Vec<&str> = POWERSHELL_PARAMETERS
+        .iter()
+        .filter(|(n, k)| *k == PsParameter::Value && !valued.contains(n))
+        .map(|(n, _)| *n)
+        .collect();
+    let valued: Vec<&str> = valued.iter().copied().chain(common).collect();
+    let mut named = Vec::new();
+    let mut positional: Vec<String> = Vec::new();
+    // A word that ends with a comma, or a word that starts with one, is one
+    // list with the word before it (`a, b`, `a ,b`); after `--` every word
+    // is positional.
+    let mut list_open = false;
+    let mut only_positional = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" && !only_positional {
+            only_positional = true;
+            list_open = false;
+            i += 1;
+            continue;
+        }
+        let param = a
+            .strip_prefix('-')
+            .filter(|_| !only_positional)
+            .filter(|b| !b.is_empty() && !b.starts_with(|c: char| c.is_ascii_digit() || c == '-'));
+        if param.is_some() {
+            list_open = false;
+        }
+        match param {
+            Some(body) => {
+                let (name, inline) = match body.split_once(':') {
+                    Some((n, v)) => (n, Some(v.to_string())),
+                    None => (body, None),
+                };
+                let lname = name.to_ascii_lowercase();
+                let lname = POWERSHELL_ALIASES
+                    .iter()
+                    .find(|(alias, _)| *alias == lname)
+                    .map_or(lname.clone(), |(_, full)| full.to_string());
+                let canonical = valued
+                    .iter()
+                    .find(|p| **p == lname)
+                    .or_else(|| valued.iter().find(|p| p.starts_with(&lname)));
+                if let Some(p) = canonical {
+                    // `-Path:x`, `-Path x`, and `-Path: x`; a script
+                    // block is one value (`through_block`).
+                    let mut v = match inline.filter(|v| !v.is_empty()) {
+                        Some(v) => Some(v),
+                        None => {
+                            i += 1;
+                            args.get(i).cloned()
+                        }
+                    };
+                    if let Some(x) = v.as_mut().filter(|x| x.starts_with('{')) {
+                        let (joined, last) = through_block(args, i, &x.clone());
+                        *x = joined;
+                        i = last;
+                    }
+                    // A list after the parameter: `-Path a, b`.
+                    while let Some(cur) = v.as_mut() {
+                        let next = args.get(i + 1);
+                        if !(cur.ends_with(',') || next.is_some_and(|n| n.starts_with(','))) {
+                            break;
+                        }
+                        let Some(next) = next else { break };
+                        cur.push_str(next);
+                        i += 1;
+                    }
+                    if let Some(v) = v {
+                        named.push((p.to_string(), v));
+                    }
+                }
+            }
+            None => {
+                let a = if a.starts_with('{') {
+                    let (joined, last) = through_block(args, i, a);
+                    i = last;
+                    joined
+                } else {
+                    a.to_string()
+                };
+                let continues = list_open || a.starts_with(',');
+                list_open = a.ends_with(',');
+                match positional.last_mut() {
+                    Some(last) if continues => last.push_str(&a),
+                    _ => positional.push(a),
+                }
+            }
+        }
+        i += 1;
+    }
+    (named, positional)
 }
 
 /// The values of a program's options: `-o FILE`, `-oFILE` for a one-letter
@@ -4183,7 +4586,7 @@ fn git_writes(args: &[String]) -> Written {
     Written {
         files,
         dirs,
-        copied: None,
+        ..Written::default()
     }
 }
 
@@ -4511,7 +4914,10 @@ fn packed(head: &str, args: &[String]) -> Option<Vec<String>> {
 /// a shell, a build tool, or a project's runner: `cargo run`, `go run`,
 /// `npm run`); is read by a grammar of its own for what it writes; only
 /// makes a file or a directory where none is (`touch`, `mkdir`); or is a
-/// PowerShell command, which the Windows readings read.
+/// PowerShell cmdlet whose verb reads, tests or runs code (`Get-Content`,
+/// `Test-Path`, `Invoke-Expression`). PowerShell's writers are read by
+/// their parameters first (`powershell_writes`); a cmdlet of another verb
+/// is taken to write what it names, as any program is.
 ///
 /// HAND-WALKED LIST (decision #56). On the first list only if the program
 /// writes no file its words name: a pager, a search, a checksum, a viewer
@@ -4590,6 +4996,9 @@ fn writes_what_it_names(head: &str, args: &[String]) -> bool {
         "cd",
         "pushd",
         "popd",
+        "chdir",
+        "set-location",
+        "sl",
         "source",
         ".",
         "which",
@@ -4823,44 +5232,45 @@ fn writes_what_it_names(head: &str, args: &[String]) -> bool {
         "mkdir",
         "ren",
     ];
+    // PowerShell's verbs that read, print, test or run code the gate does
+    // not read (`Invoke-Expression`, `Start-Process`, `Import-Module`);
+    // every other verb's cmdlet is taken to write what it names (0.28.0).
     let powershell = head.split_once('-').is_some_and(|(verb, noun)| {
         !noun.is_empty()
             && matches!(
                 verb,
                 "get"
-                    | "set"
-                    | "add"
-                    | "clear"
-                    | "out"
-                    | "new"
-                    | "remove"
-                    | "copy"
-                    | "move"
-                    | "rename"
-                    | "export"
-                    | "import"
-                    | "convertto"
-                    | "convertfrom"
                     | "select"
-                    | "write"
-                    | "start"
-                    | "stop"
-                    | "invoke"
                     | "test"
-                    | "join"
-                    | "split"
-                    | "resolve"
-                    | "push"
-                    | "pop"
-                    | "tee"
-                    | "compress"
-                    | "expand"
-                    | "format"
                     | "measure"
+                    | "resolve"
+                    | "format"
                     | "sort"
                     | "group"
                     | "where"
                     | "foreach"
+                    | "compare"
+                    | "convertto"
+                    | "convertfrom"
+                    | "join"
+                    | "split"
+                    | "write"
+                    | "read"
+                    | "find"
+                    | "search"
+                    | "show"
+                    | "wait"
+                    | "trace"
+                    | "push"
+                    | "pop"
+                    | "enter"
+                    | "exit"
+                    | "invoke"
+                    | "start"
+                    | "import"
+                    | "use"
+                    | "debug"
+                    | "receive"
             )
     });
     let runs_project = RUNS_A_PROJECT.iter().any(|(tool, subs)| {
@@ -6327,6 +6737,106 @@ mod tests {
         }
     }
 
+    /// PowerShell's writers, read by their parameters: a parameter named by
+    /// any prefix or alias, with `:` or a space before its value, a list
+    /// over words, and a word no parameter names bound as PowerShell binds
+    /// it (0.28.0).
+    #[test]
+    fn powershell_writes_what_its_parameters_name() {
+        let files = |line: &str| written(line).files;
+        for (line, want) in [
+            ("Set-Content -Path a -Value x", vec!["a"]),
+            ("Set-Content a x", vec!["a"]),
+            ("Set-Content -Value x a", vec!["a"]),
+            ("set-content -pa:a -va x", vec!["a"]),
+            ("Set-Content -Path: a -Value x", vec!["a"]),
+            ("Set-Content -LiteralPath a x", vec!["a"]),
+            ("Set-Content -LP a x", vec!["a"]),
+            ("Set-Content -Path a, b -Value x", vec!["a", "b"]),
+            ("Set-Content -Path a ,b -Value x", vec!["a", "b"]),
+            ("Set-Content a, b x", vec!["a", "b"]),
+            ("Set-Content -Encoding utf8 a x", vec!["a"]),
+            ("Set-Content -ErrorAction Stop a x", vec!["a"]),
+            ("Set-Content -ea 0 a x", vec!["a"]),
+            ("Set-Content -Force -NoNewline a x", vec!["a"]),
+            ("Set-Content -- -a x", vec!["-a"]),
+            ("sc a x", vec!["a"]),
+            ("Add-Content a x", vec!["a"]),
+            ("ac -Value x -Path a", vec!["a"]),
+            ("Clear-Content a", vec!["a"]),
+            ("clc -Path a, b", vec!["a", "b"]),
+            ("Export-Csv a", vec!["a"]),
+            ("Export-Csv -UseQuotes Never a", vec!["a"]),
+            ("Export-Clixml -Depth 3 a", vec!["a"]),
+            ("Out-File a", vec!["a"]),
+            ("Out-File -InputObject x -FilePath a", vec!["a"]),
+            ("Out-File -Width 80 a", vec!["a"]),
+            ("Out-File -Path a", vec!["a"]),
+            ("Tee-Object a", vec!["a"]),
+            ("Tee-Object -Variable v", vec![]),
+            ("New-Item a", vec!["a"]),
+            ("New-Item -Path d -Name f -ItemType File", vec!["d/f"]),
+            ("New-Item -Name f -Value x", vec!["f"]),
+            ("ni a -it file -fo", vec!["a"]),
+            ("Compress-Archive a out.zip", vec!["out.zip"]),
+            ("Compress-Archive -Path a out.zip", vec!["out.zip"]),
+            (
+                "Compress-Archive -LiteralPath a -CompressionLevel Fastest out.zip",
+                vec!["out.zip"],
+            ),
+            (
+                "Compress-Archive -DestinationPath out.zip -Path a",
+                vec!["out.zip"],
+            ),
+            ("Invoke-WebRequest https://x/a -OutFile a", vec!["a"]),
+            ("iwr -Uri https://x/a -o a", vec!["a"]),
+            ("Invoke-WebRequest https://x/a", vec![]),
+            ("Start-BitsTransfer https://x/a a", vec!["a"]),
+            ("Start-BitsTransfer -Priority High https://x/a a", vec!["a"]),
+            ("Start-BitsTransfer -Source https://x/a a", vec!["a"]),
+            ("Start-Transcript a", vec!["a"]),
+            (
+                "Trace-Command -Name x -Expression { y } -FilePath a",
+                vec!["a"],
+            ),
+            ("Rename-Item -Path sub/a -NewName b", vec!["sub/b"]),
+            ("Rename-Item a b", vec!["b"]),
+        ] {
+            assert_eq!(files(line), want, "{line}");
+        }
+        assert_eq!(
+            written("Start-Transcript -OutputDirectory logs").dirs,
+            vec!["logs"]
+        );
+        assert_eq!(
+            written("Rename-Item -Path sub/a -NewName b").removed,
+            vec!["sub/a"]
+        );
+        assert_eq!(written("Move-Item a, b dir").removed, vec!["a", "b"]);
+        assert!(written("Copy-Item a, b dir").removed.is_empty());
+        assert_eq!(
+            written("Copy-Item a, b -Destination dir").copied,
+            Some((vec!["a".to_string(), "b".to_string()], "dir".to_string()))
+        );
+        assert_eq!(
+            written("mi -ea 0 a dir").copied,
+            Some((vec!["a".to_string()], "dir".to_string()))
+        );
+        // A script block is one word, computed for each item piped in: it
+        // names no place, and the word after it is still the path.
+        let renamed = written("Rename-Item -NewName { $_.Name + '.bak' } sub/a");
+        assert!(renamed.files.is_empty());
+        assert_eq!(renamed.removed, vec!["sub/a"]);
+        let moved = written("Move-Item -Destination {$_.Name} a");
+        assert!(moved.copied.is_none());
+        assert_eq!(moved.removed, vec!["a"]);
+        assert_eq!(
+            files("Set-Content -Value { 1 + 1 } a"),
+            vec!["a"],
+            "a block given as a value"
+        );
+    }
+
     /// The grammar is parsed, not guessed. `cp a b c dir/` has three sources
     /// and one destination; taking "the last path-looking argument and
     /// calling the rest targets" would report `b` as at risk when it is only
@@ -6830,9 +7340,12 @@ mod contents_tests {
         }
     }
 
+    /// What lands: the targets a line's contents read, past what it takes
+    /// away (a move's or a rename's source, 0.28.0).
     fn landed_as(line: &str, ctx: &EvalContext) -> Vec<String> {
         command_contents(line, ctx)
             .into_iter()
+            .filter(|t| t.role != TargetRole::Removed)
             .map(|t| t.as_written)
             .collect()
     }
@@ -6881,7 +7394,9 @@ mod contents_tests {
             landed_as("Move-Item -Path a -Destination dir/", &ctx),
             vec!["dir/a"]
         );
-        assert!(landed_as("Copy-Item a newname", &ctx).is_empty());
+        // `cp a newname` is its own target; PowerShell's copy has no reading
+        // of its destination but this one, which reads it (0.28.0).
+        assert_eq!(landed_as("Copy-Item a newname", &ctx), vec!["newname"]);
         // PowerShell's parameters, hand-walked (#56): one that takes a
         // value takes it; a prefix names the one parameter it starts; a
         // colon joins a value; a comma makes a list, spaced or not; `cp`
