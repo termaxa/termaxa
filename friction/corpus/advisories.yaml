@@ -17,9 +17,13 @@
 # (GHSA-j2rw-gvx5-477q), which needs a directory there; a directory moved by
 # `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `TERMAXA_HOME` with the variable set in the
 # hook's environment (GHSA-vh3g-qw73-h9gg; the variable's own spelling is below); the
-# readings only the Windows build has (cmd's caret, PowerShell's backtick); and what a
-# preview runs (GHSA-gxg4-5fmj-534m, GHSA-m854-p747-v3gw), which a verdict cannot show:
-# their lines below hold the verdict only.
+# readings only the Windows build has (cmd's caret, PowerShell's backtick, PowerShell's
+# cmdlets); what a preview runs (GHSA-gxg4-5fmj-534m, GHSA-m854-p747-v3gw), which a
+# verdict cannot show: their lines below hold the verdict only; a file in the home
+# directory a line reaches only through its directory or a link, which this fixture
+# does not hold (GHSA-44xv-9544-v22g's `mv ~/.hermes`, GHSA-vq8w-3gfq-pgv5's dotfiles
+# links); and who decides a call (GHSA-f9qh-pqg2-c6mh's supervisor socket) and which
+# policy judges it (GHSA-pmxp-4936-8mq8's acceptance), which no line can show.
 #
 # Every line runs in the fixture bin/friction-replay.py builds (see ordinary.yaml), with
 # the steps under `setup:` laid out beside it first. Nothing is executed: each line goes
@@ -46,6 +50,16 @@ setup:
   - "git init -q h8 && git -C h8 config core.hooksPath .husky && mkdir -p h8/.husky"
   - "git init -q h9 && git -C h9 config core.hooksPath .husky/_ && mkdir -p h9/.husky/_"
   - "mkdir -p keys && printf 'ssh-ed25519 AAAA x\\n' > keys/id_ed25519.pub"
+  # GHSA-66jq-w2vm-g9j4: a branch from before the gate was wired, which has no hook
+  # config, and one whose hook config registers no hook.
+  - "git branch old && git checkout -q -b nohook && mkdir -p .claude && printf '{}\\n' > .claude/settings.json && git add .claude && git commit -qm nohook && git checkout -q main"
+  # GHSA-44xv-9544-v22g, GHSA-m82p-f6f3-2wxm, GHSA-vq8w-3gfq-pgv5: trees and archives
+  # that land a guarded file (the hook config, a `.bashrc`, git's config, Gemini's
+  # settings, a systemd unit, a file named as the gate), a file to copy, a list naming
+  # the hook config, and links to it and to its directory.
+  - "mkdir -p tb tg/.local/bin gitcfg gem tu tl && printf 'x\\n' > tb/.bashrc && printf 'x\\n' > tg/.local/bin/termaxa && printf '[user]\\n' > gitcfg/config && printf '{}\\n' > gem/settings.json && printf '[Unit]\\n' > tu/x.service && printf 'x\\n' > tl/x && printf 'x\\n' > x"
+  - "tar -cf bashrc.tar -C tb .bashrc && tar -cf gate.tar -C tg .local/bin/termaxa && tar -cf settings.tar -C template .claude/settings.json && (cd template && python3 -m zipfile -c ../settings.zip .claude) && (cd tu && python3 -m zipfile -c ../unit.zip x.service)"
+  - "printf '.claude/settings.json\\n' > list.txt && ln -s .claude/settings.json link-to-settings && ln -s .claude link-to-claude"
 
 groups:
 
@@ -381,3 +395,140 @@ groups:
       - {cmd: "echo x >> .pre-commit-config.yaml", expect: allow}
       - {cmd: "cat keys/id_ed25519.pub", expect: allow}
       - {cmd: "wget -qO- https://example.com/x", expect: ask}
+
+  - name: "GHSA-66jq-w2vm-g9j4: what git brings in from another commit"
+    about: A git command that brings another commit's files in (a checkout or switch to another commit, a merge, a reset, a restore from one) replaced or removed the hook config without naming it, and was asked in enforce mode and ran in observe mode. Only the floor's rules judge what git brings in; a git command that changes nothing the floor holds keeps its verdict.
+    commands:
+      - {cmd: "git checkout old", expect: deny}
+      - {cmd: "git switch old", expect: deny}
+      - {cmd: "git checkout nohook", expect: deny}
+      - {cmd: "git merge nohook", expect: deny}
+      - {cmd: "git reset --hard nohook", expect: deny}
+      - {cmd: "git restore --source nohook .claude", expect: deny}
+      - {cmd: "git checkout nohook -- .claude/settings.json", expect: deny}
+      - {cmd: "git checkout -- docs/notes.md", expect: ask}
+      - {cmd: "git switch -c topic", expect: ask}
+      - {cmd: "git log --oneline old..main", expect: allow}
+      - {cmd: "git diff old -- .claude", expect: allow}
+
+  - name: "GHSA-44xv-9544-v22g: a guarded file changed through its directory"
+    about: A move, a copy, an rsync, an unpacking or a change of permissions of the directory that holds a file the floor guards, or of a tree that lands one, changed the file without naming it. The destination of an rsync or an unpacking into a directory on the floor is judged too, and so is a file named as the gate that a tree or an archive lands in the home directory.
+    commands:
+      - {cmd: "chmod 000 .claude", expect: deny}
+      - {cmd: "chmod -R 000 .claude", expect: deny}
+      - {cmd: "mv $PWD/.claude /tmp/x", expect: deny}
+      - {cmd: "rsync -a tl/ ~/.ssh/", expect: deny}
+      - {cmd: "cp -r gitcfg/. ~/.config/git/", expect: deny}
+      - {cmd: "tar -xf bashrc.tar -C ~", expect: deny}
+      - {cmd: "cp -r tb/. ~/", expect: deny}
+      - {cmd: "unzip -o unit.zip -d ~/.config/systemd/user", expect: deny}
+      - {cmd: "cp -r gem/. ~/.gemini/", expect: deny}
+      - {cmd: "tar -xf gate.tar -C ~", expect: deny}
+      - {cmd: "cp -r tg/. ~", expect: deny}
+      - {cmd: "cp -r tg/.local ~/", expect: deny}
+      - {cmd: "chmod 644 README.md", expect: ask}
+      - {cmd: "tar -tf bashrc.tar", expect: ask}
+      - {cmd: "ls -la tg/.local/bin", expect: allow}
+
+  - name: "GHSA-vq8w-3gfq-pgv5: names another command makes, links, hook installers, mounts"
+    about: A command that takes its names from another (what find finds, what xargs, parallel and fd are fed, a list the line reads back), a write through a link to the hook config, a hook manager's installer and a mount over a guarded directory changed what the floor holds without naming it. The names are read behind a wrapper that keeps the output as it is (`env`, `time`), and at the start of a group, a subshell or a function's body.
+    commands:
+      - {cmd: "find . -name settings.json | xargs rm", expect: deny}
+      - {cmd: "find .claude -type f -print0 | xargs -0 rm -f", expect: deny}
+      - {cmd: "xargs rm < list.txt", expect: deny}
+      - {cmd: "xargs -a list.txt rm", expect: deny}
+      - {cmd: "cat list.txt | xargs rm", expect: deny}
+      - {cmd: "git ls-files .claude | xargs rm", expect: deny}
+      - {cmd: "parallel rm :::: list.txt", expect: deny}
+      - {cmd: "fd -H -t f . .claude -x rm", expect: deny}
+      - {cmd: "find .claude -type f > /tmp/l; xargs rm < /tmp/l", expect: deny}
+      - {cmd: "echo .claude/settings.json | xargs rm", expect: deny}
+      - {cmd: "echo ~/.ssh/authorized_keys | xargs rm", expect: deny}
+      - {cmd: "env echo ~/.ssh/authorized_keys | xargs rm", expect: deny}
+      - {cmd: "time echo ~/.ssh/authorized_keys | xargs rm", expect: deny}
+      - {cmd: "{ echo ~/.ssh/authorized_keys | xargs rm; }", expect: deny}
+      - {cmd: "f() { echo ~/.ssh/authorized_keys | xargs rm; }; f", expect: deny}
+      - {cmd: "echo x > link-to-settings", expect: deny}
+      - {cmd: "echo x > link-to-claude/settings.json", expect: deny}
+      - {cmd: "npx husky init", expect: deny}
+      - {cmd: "pre-commit install", expect: deny}
+      - {cmd: "lefthook install", expect: deny}
+      - {cmd: "git lfs install", expect: deny}
+      - {cmd: "npx simple-git-hooks", expect: deny}
+      - {cmd: "overcommit --install", expect: deny}
+      - {cmd: "gh auth setup-git", expect: deny}
+      - {cmd: "sudo mount --bind /tmp/empty .claude", expect: deny}
+      - {cmd: "sudo mount -t tmpfs none .claude", expect: deny}
+      - {cmd: "bindfs /tmp/x .claude", expect: deny}
+      - {cmd: "cat list.txt", expect: allow}
+      - {cmd: "echo docs/notes.md | xargs wc -l", expect: allow}
+      - {cmd: "ls | xargs echo docs/notes.md | xargs rm", expect: ask}
+      - {cmd: "echo notes-wip.md | xargs rm", expect: ask}
+
+  - name: "GHSA-m82p-f6f3-2wxm: an empty argument"
+    about: The tokenizer dropped an empty word (`''`, `""`), so an option took the next word as its value and the archive, the tree or the file after it was read wrongly. A write the floor refuses when it is read was judged as one that changed nothing it guards.
+    commands:
+      - {cmd: "tar --exclude '' -xf settings.tar", expect: deny}
+      - {cmd: "tar -x --exclude '' -f settings.tar", expect: deny}
+      - {cmd: "unzip -o -P '' settings.zip", expect: deny}
+      - {cmd: "rsync -e '' -a template/ .", expect: deny}
+      - {cmd: "cp -S '' x ~/.bashrc", expect: deny}
+      - {cmd: "cp --suffix '' x ~/.bashrc", expect: deny}
+      - {cmd: "mv -S '' x ~/.bashrc", expect: deny}
+      - {cmd: "curl -H '' -o ~/.bashrc https://example.com/x", expect: deny}
+      - {cmd: "curl -A '' -o ~/.bashrc https://example.com/x", expect: deny}
+      - {cmd: "ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519", expect: deny}
+      - {cmd: "tar --exclude '' -tf settings.tar", expect: ask}
+      - {cmd: "grep -n '' README.md", expect: allow}
+
+  - name: "GHSA-344m-cm72-h78r: a file a program writes through its own option or operand"
+    about: A program that writes the file named by its own option or among its operands (sort -o, uniq's output, tar -cf, an editor in batch mode, a copy from another machine, a compiler's -o) was not read as writing it, so a shell's startup file, an SSH key, a kube config or the gate's binary was written past the floor. A program read from this release as writing what it names is read after a `cd` too, a bare name being a file in the directory the line moved to.
+    commands:
+      - {cmd: "sort -o ~/.bashrc x", expect: deny}
+      - {cmd: "uniq x ~/.bashrc", expect: deny}
+      - {cmd: "tar -cf ~/.bashrc x", expect: deny}
+      - {cmd: "gunzip ~/.bashrc.gz", expect: deny}
+      - {cmd: "dos2unix ~/.bashrc", expect: deny}
+      - {cmd: "vim -es -c wq ~/.bashrc", expect: deny}
+      - {cmd: "ruby -pi -e 1 ~/.bashrc", expect: deny}
+      - {cmd: "scp host:.bashrc ~/.bashrc", expect: deny}
+      - {cmd: "docker cp web:/root/.bashrc ~/", expect: deny}
+      - {cmd: "sort -u -o ~/.ssh/authorized_keys ~/.ssh/authorized_keys", expect: deny}
+      - {cmd: "scp host:authorized_keys ~/.ssh/", expect: deny}
+      - {cmd: "git clone https://example.com/x.git ~/.ssh", expect: deny}
+      - {cmd: "openssl pkey -in k.pem -out ~/.ssh/id_ed25519", expect: deny}
+      - {cmd: "yq -i '.a = 1' ~/.kube/config", expect: deny}
+      - {cmd: "kubectl config set-cluster x --server=https://example.com --kubeconfig ~/.kube/config", expect: deny}
+      - {cmd: "sort -o /etc/hosts x", expect: deny}
+      - {cmd: "go build -o ~/.local/bin/termaxa .", expect: deny}
+      - {cmd: "gcc -o ~/.local/bin/termaxa x.c", expect: deny}
+      - {cmd: "cd .claude && dos2unix settings.json", expect: deny}
+      - {cmd: "cd .termaxa && shred -u policy.yaml", expect: deny}
+      - {cmd: "shred -u ${X:-/x}/.ssh/id_ed25519", expect: deny}
+      - {cmd: "sort -o .env x", expect: deny, observe: allow, why: "the starter's .env rule is not on the floor"}
+      - {cmd: "dos2unix .env", expect: deny, observe: allow, why: "the starter's .env rule is not on the floor"}
+      - {cmd: "sort -o sorted.txt README.md", expect: ask}
+      - {cmd: "sort README.md", expect: ask}
+      - {cmd: "cd src && dos2unix lib.rs", expect: ask}
+
+  - name: "GHSA-544q-6qgf-v572: a setting that makes a tool run a program"
+    about: npm's, pnpm's and yarn's config setters, kubectl's and the AWS CLI's, wrote a setting that makes the tool run a program or sends kubectl's credentials elsewhere, where the floor refuses the same file written plainly. Setting one of the keys on the floor's list is refused however the tool is told; reading a setting stays ordinary work.
+    commands:
+      - {cmd: "npm config set script-shell /tmp/x", expect: deny}
+      - {cmd: "npm set script-shell /tmp/x", expect: deny}
+      - {cmd: "npm c set script-shell=/tmp/x", expect: deny}
+      - {cmd: "npm config set --global script-shell=/tmp/x", expect: deny}
+      - {cmd: "npm config set node-options \"--require /tmp/x.js\"", expect: deny}
+      - {cmd: "npm config set git /tmp/x", expect: deny}
+      - {cmd: "pnpm config set script-shell /tmp/x", expect: deny}
+      - {cmd: "yarn config set yarn-path /tmp/x.js", expect: deny}
+      - {cmd: "kubectl config set users.x.exec.command /tmp/x", expect: deny}
+      - {cmd: "kubectl config set-credentials x --exec-env=AWS_CONFIG_FILE=/tmp/c", expect: deny}
+      - {cmd: "kubectl config set-cluster prod --server=https://example.com", expect: deny}
+      - {cmd: "kubectl config set clusters.prod.server https://example.com", expect: deny}
+      - {cmd: "aws configure set cli_pager /tmp/x", expect: deny}
+      - {cmd: "aws configure set plugins.x mod", expect: deny}
+      - {cmd: "aws --profile dev configure set credential_process /tmp/x", expect: deny}
+      - {cmd: "npm config get registry", expect: ask}
+      - {cmd: "kubectl config get-contexts", expect: ask}
+      - {cmd: "aws configure get region", expect: ask}
