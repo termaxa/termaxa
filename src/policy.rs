@@ -6224,6 +6224,53 @@ mod segment_directory_tests {
         }
     }
 
+    /// A loop's variable, read as each of the values the loop gives it: the
+    /// literal words of a `for`, a pattern's matches, the names a
+    /// substitution prints, and the lines a `while read` takes from a pipe
+    /// or a file. Measured Dec 15, 2026, on 0.27.0: `for d in .claude; do
+    /// echo {} > $d/settings.json; done` was allowed by `echo *`, and the
+    /// rest were asked or allowed, each running in observe mode.
+    #[test]
+    fn a_loops_variable_is_read_as_each_of_its_values() {
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        let tmp = crate::testutil::TempTree::new("policy-loops");
+        tmp.file(".termaxa/policy.yaml", "default: ask\nrules: []\n");
+        tmp.file(".claude/settings.json", "{}\n");
+        tmp.file("list.txt", ".claude/settings.json\n");
+        tmp.file("src/a.rs", "fn main() {}\n");
+        let ctx = crate::resolve::EvalContext::at(tmp.path());
+        for line in [
+            "for d in .claude; do echo {} > $d/settings.json; done",
+            "for n in settings.json; do echo {} > .claude/$n; done",
+            "for f in $(find .claude -type f); do echo x > \"$f\"; done",
+            "for a in .claude; do for b in settings.json; do echo {} > $a/$b; done; done",
+            "for d in .claude; do while read x; do echo $x; done < list.txt; echo {} > $d/settings.json; done",
+            "while read f; do echo x > \"$f\"; done < list.txt",
+            "ls .claude | while read f; do echo {} > \".claude/$f\"; done",
+            "find .claude -type f | while IFS= read -r f; do cp /dev/null \"$f\"; done",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(
+                d.matched_rule
+                    .as_deref()
+                    .is_some_and(|r| p.is_floor_rule(r)),
+                "{line}: {}",
+                d.reason
+            );
+        }
+        // A loop over ordinary values keeps its verdict.
+        for line in [
+            "for c in npm yarn pnpm; do command -v $c; done",
+            "for f in src/*.rs; do wc -l \"$f\"; done",
+            "for i in 1 2 3; do echo $i; done",
+            "for f in a b; do echo \"$f\" > out-$f.txt; done",
+        ] {
+            let before = p.evaluate_command(line, &ctx);
+            assert_ne!(before.action, Action::Deny, "{line}: {}", before.reason);
+        }
+    }
+
     /// A copy whose tree is not there when the line is judged: made by a
     /// command before it on the line, or on another machine. What it lands
     /// is not known, so a name the floor holds where it lands may be among

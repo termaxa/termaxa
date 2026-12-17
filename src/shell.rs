@@ -2763,6 +2763,7 @@ fn strip_control_keywords(seg: &mut Segment) -> (bool, bool) {
         if LEADING.contains(&head) {
             rest = rest[head.len()..].trim_start();
             stripped = true;
+            seg.leaders.push(head.to_string());
             if rest.is_empty() {
                 return (true, false);
             }
@@ -2811,7 +2812,7 @@ fn with_bindings(text: &str, bindings: &[(String, String)]) -> String {
 // `$NAME` and `${NAME}` outside single quotes; inside them the shell
 // expands nothing, so the text stays what it is. `$NAMEX` is a different
 // name and stays too.
-fn subst(text: &str, name: &str, value: &str) -> String {
+pub(crate) fn subst(text: &str, name: &str, value: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut in_single = false;
@@ -4958,6 +4959,10 @@ pub struct Segment {
     /// What the stages print is what a command that reads its input as
     /// words takes as its words (`names::fed_segments`).
     pub upstream: Vec<String>,
+    /// The control keywords taken off the front of this segment, in order:
+    /// `do` for `do rm $f`, `while` for `while read f`. What opens a loop
+    /// and what runs in it are read from them (`names::fed_segments`).
+    pub leaders: Vec<String>,
     /// The directory this segment runs in, relative to the one the command
     /// line starts in: every `cd` before it on the same line, in order.
     /// `split_segments_deep` fills it; read it with `run_dir`.
@@ -5211,6 +5216,7 @@ fn flush(
             unread: false,
             joiner,
             upstream: Vec::new(),
+            leaders: Vec::new(),
             dir: RunDir::Start,
         });
     } else {
