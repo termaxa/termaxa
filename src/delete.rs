@@ -548,6 +548,11 @@ fn segment_delete(segment: &crate::shell::Segment) -> Option<(String, Vec<Tok>)>
     }
     let texts: Vec<String> = tokens.iter().map(|t| t.text.clone()).collect();
     let (head, at) = delete_head(&texts)?;
+    // The name a runner fills in with each path it found is not a path on
+    // the line: `find -exec rm {} +` and `xargs -I{} rm {}` delete what find
+    // and the input name, and read as written the preview said `./{}` did
+    // not exist and nothing would be deleted.
+    let placeholders = runner_placeholders(segment, &texts);
     // Targets start after the command, not after token zero: with a
     // wrapper present those are different positions, and reading from
     // token zero would take the wrapper's own arguments as targets.
@@ -555,9 +560,49 @@ fn segment_delete(segment: &crate::shell::Segment) -> Option<(String, Vec<Tok>)>
         .iter()
         .skip(at + 1)
         .filter(|t| !is_flag(&head, &t.text))
+        .filter(|t| !placeholders.iter().any(|p| t.text.contains(p.as_str())))
         .cloned()
         .collect();
     Some((head, targets))
+}
+
+/// The names a runner replaces with each path it passes the command: `{}`
+/// in what `find -exec` runs, and `xargs`'s `-I` string (`{}` for a bare
+/// `-i`).
+fn runner_placeholders(segment: &crate::shell::Segment, texts: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    if segment.via.as_deref() == Some("find -exec") {
+        out.push("{}".to_string());
+    }
+    let chain = runner_chain(texts);
+    for (k, (name, at)) in chain.iter().enumerate() {
+        if name != "xargs" {
+            continue;
+        }
+        let end = chain.get(k + 1).map(|(_, n)| *n).unwrap_or(texts.len());
+        let own = &texts[at + 1..end.max(at + 1)];
+        let args = runner_args("xargs");
+        // `--replace` takes its string attached only, so it is read below
+        // and not as a long option that takes the next word.
+        out.extend(
+            option_values(&args, own, 'I', "")
+                .into_iter()
+                .filter(|v| !v.is_empty()),
+        );
+        if own.iter().any(|t| t == "-i" || t == "--replace") {
+            out.push("{}".to_string());
+        }
+        out.extend(
+            own.iter()
+                .filter_map(|t| {
+                    t.strip_prefix("-i")
+                        .or_else(|| t.strip_prefix("--replace="))
+                })
+                .filter(|v| !v.is_empty())
+                .map(str::to_string),
+        );
+    }
+    out
 }
 
 /// Every delete target in the command, with the directory it resolves in
@@ -570,7 +615,7 @@ pub fn targets_in(command: &str, start: &Path) -> Vec<(Tok, Option<PathBuf>, Str
     let mut out = Vec::new();
     for seg in crate::shell::split_segments_deep(command)
         .into_iter()
-        .filter(|s| !s.body_line)
+        .filter(|s| !s.body_line && !s.elsewhere)
     {
         let Some((head, targets)) = segment_delete(&seg) else {
             continue;
@@ -688,9 +733,55 @@ pub fn command_head(token: &str) -> String {
 /// still not here: `strace`, `ionice`, `chrt`, `flock`, `script -c`, a
 /// container's or a remote shell's `exec`, and an interpreter's inline code,
 /// none of which anything has observed.
-const COMMAND_WRAPPERS: [&str; 15] = [
-    "sudo", "doas", "env", "command", "nohup", "nice", "xargs", "timeout", "time", "exec",
-    "setsid", "stdbuf", "watch", "!", "{",
+///
+/// Dec 2026: the rest, measured rather than waited for. On the released
+/// 0.26.3 with the starter, `kubectl delete pod web-1` behind `strace`,
+/// `ionice`, `taskset`, `flock`, `pkexec`, `runuser`, `chroot`, `nsenter`,
+/// `unshare`, `systemd-run` and `coproc` was asked in enforce mode and ran
+/// in observe mode, while behind `nice` it was refused (measured Dec 8,
+/// 2026, among the limits SECURITY.md documented). Each is here now with its
+/// own options
+/// (`runner_args`), and so are the runners that sit beside them: `ltrace`,
+/// `chrt`, `setpriv` and macOS's `caffeinate`. The runners that take their
+/// command as a string (`su -c`, `script -c`, `flock -c`, `runuser -c`,
+/// `env -S`, `watch '…'`, `parallel`, `trap`) and the ones that run it on
+/// another machine or in a container (`ssh`, `docker exec`, `kubectl exec`)
+/// are read by the shell reader (`shell::runner_lines`), as are the words
+/// `eval` joins and runs. `builtin` is here for the builtins it names
+/// (`builtin exec …`, `builtin eval '…'`). Still not read: an interpreter's
+/// inline code, and a program a runner takes from a file.
+const COMMAND_WRAPPERS: [&str; 31] = [
+    "sudo",
+    "doas",
+    "env",
+    "command",
+    "nohup",
+    "nice",
+    "xargs",
+    "timeout",
+    "time",
+    "exec",
+    "setsid",
+    "stdbuf",
+    "watch",
+    "!",
+    "{",
+    "strace",
+    "ltrace",
+    "ionice",
+    "taskset",
+    "chrt",
+    "flock",
+    "pkexec",
+    "runuser",
+    "chroot",
+    "nsenter",
+    "unshare",
+    "systemd-run",
+    "setpriv",
+    "caffeinate",
+    "coproc",
+    "builtin",
 ];
 
 /// The wrappers that add no privilege: what they run is what the user's own
@@ -702,12 +793,6 @@ const COMMAND_WRAPPERS: [&str; 15] = [
 /// npm test` reads as `npm test` to the rule that allows it. The others are
 /// seen through by deny rules only.
 const UNPRIVILEGED_WRAPPERS: [&str; 6] = ["env", "command", "nohup", "nice", "xargs", "timeout"];
-
-/// A wrapper whose first operand is its own, not the command: `timeout 60
-/// rm -rf x` runs `rm`, and `60` is how long it may take.
-fn wrapper_takes_operand(wrapper: &str) -> bool {
-    wrapper == "timeout"
-}
 
 /// How many tokens at `i` are a function's header, which stands in front of
 /// the first command of its body the way a wrapper does: `f()`, `f ()`,
@@ -746,47 +831,402 @@ fn function_header_len(tokens: &[String], i: usize) -> usize {
     0
 }
 
-/// Flags on a wrapper that consume the FOLLOWING token as their value. Without
-/// this, `sudo -u alice rm -rf x` reads `alice` as the command name and the
-/// delete is invisible again — the same miss in a different spelling.
-fn wrapper_flag_takes_value(wrapper: &str, flag: &str) -> bool {
-    match wrapper {
-        "sudo" | "doas" => matches!(
-            flag,
-            "-u" | "-g" | "-p" | "-C" | "-D" | "-h" | "-R" | "-T" | "--user" | "--group"
+/// How a runner's own arguments are read, so that the command after them is
+/// found: the short options that take a value (`-o FILE`, `-oFILE`, `-fo
+/// FILE`, where the value is the rest of the cluster or the next word), the
+/// long options that do (`--output FILE`; `--output=FILE` carries its own),
+/// and how many operands of its own come before the command (`timeout 60`,
+/// `taskset 0x3`, `chrt 10`, `flock /tmp/l`, `chroot /srv`). Without this,
+/// `sudo -u alice rm -rf x` read `alice` as the command name and the delete
+/// was invisible again, the same miss in a different spelling.
+///
+/// The runners that were here before keep the options they had, read the
+/// same way, with two corrections made with the new ones (Dec 2026): a
+/// cluster is read letter by letter, so `sudo -iu root rm -rf x` reaches
+/// `rm` (the cluster was a flag of its own and `root` the command), and
+/// `xargs -i`, `-l` and `-e` take their value only when it is attached, as
+/// GNU's xargs has them, so `xargs -i rm -rf {}` reaches `rm` (the `-i` took
+/// `rm` as its value and `{}` was the command).
+struct RunnerArgs {
+    short: &'static str,
+    long: &'static [&'static str],
+    operands: usize,
+}
+
+fn runner_args(wrapper: &str) -> RunnerArgs {
+    let (short, long, operands): (&'static str, &'static [&'static str], usize) = match wrapper {
+        "sudo" | "doas" => (
+            "ugpCDhRT",
+            &[
+                "user",
+                "group",
+                "prompt",
+                "close-from",
+                "chdir",
+                "host",
+                "chroot",
+                "command-timeout",
+                "role",
+                "type",
+            ],
+            0,
         ),
-        "env" => matches!(flag, "-u" | "--unset" | "-S" | "--split-string"),
-        "nice" => matches!(flag, "-n" | "--adjustment"),
-        "timeout" => matches!(flag, "-s" | "--signal" | "-k" | "--kill-after"),
-        "time" => matches!(flag, "-o" | "--output" | "-f" | "--format"),
-        "exec" => flag == "-a",
-        "stdbuf" => matches!(flag, "-i" | "-o" | "-e"),
-        "watch" => matches!(flag, "-n" | "--interval"),
+        "env" => ("uSCP", &["unset", "split-string", "chdir"], 0),
+        "nice" => ("n", &["adjustment"], 0),
+        "timeout" => ("sk", &["signal", "kill-after"], 1),
+        "time" => ("of", &["output", "format"], 0),
+        "exec" => ("a", &[], 0),
+        "stdbuf" => ("ioe", &["input", "output", "error"], 0),
+        "watch" => ("n", &["interval"], 0),
         // `xargs -I {} rm -rf {}`: the classic spelling that hides the verb
         // behind a pipe (measured against Claude Code's own matcher, Sep 27,
-        // 2026: `… | xargs -I{} <denied cmd> {}` runs there). `-I{}` attached
-        // is one token and is skipped as a flag; `-I {}` takes the next.
-        "xargs" => matches!(
-            flag,
-            "-I" | "-i"
-                | "-n"
-                | "-P"
-                | "-L"
-                | "-l"
-                | "-d"
-                | "-a"
-                | "-E"
-                | "-e"
-                | "-s"
-                | "--max-args"
-                | "--max-procs"
-                | "--delimiter"
-                | "--arg-file"
-                | "--replace"
-                | "--max-lines"
+        // 2026: `… | xargs -I{} <denied cmd> {}` runs there). BSD's `-J`,
+        // `-R` and `-S` take a value too.
+        "xargs" => (
+            "InPLdaEsJRS",
+            &[
+                "max-args",
+                "max-procs",
+                "delimiter",
+                "arg-file",
+                "max-chars",
+                "process-slot-var",
+            ],
+            0,
         ),
-        _ => false,
+        "strace" => (
+            "abeEIoOpPsSuX",
+            &[
+                "output",
+                "signal",
+                "trace",
+                "env",
+                "user",
+                "string-limit",
+                "summary-sort-by",
+                "trace-path",
+                "attach",
+                "columns",
+                "detach-on",
+                "interruptible",
+                "const-print-style",
+                "raw",
+                "read",
+                "write",
+                "inject",
+                "fault",
+                "status",
+                "argv0",
+            ],
+            0,
+        ),
+        "ltrace" => (
+            "aADeFlnopsuwx",
+            &["align", "output", "library", "indent", "config"],
+            0,
+        ),
+        "ionice" => ("cnpPu", &["class", "classdata", "pid", "pgid", "uid"], 0),
+        "taskset" => ("", &[], 1),
+        "chrt" => (
+            "TPD",
+            &["sched-runtime", "sched-period", "sched-deadline"],
+            1,
+        ),
+        "flock" => (
+            "wEc",
+            &["wait", "timeout", "conflict-exit-code", "command"],
+            1,
+        ),
+        "pkexec" => ("", &["user"], 0),
+        "runuser" => (
+            "ugGcsw",
+            &[
+                "user",
+                "group",
+                "supp-group",
+                "command",
+                "session-command",
+                "shell",
+                "whitelist-environment",
+            ],
+            0,
+        ),
+        "chroot" => ("", &["groups", "userspec"], 1),
+        "nsenter" => ("tSGW", &["target", "setuid", "setgid", "wdns"], 0),
+        "unshare" => (
+            "SGRwl",
+            &[
+                "setuid",
+                "setgid",
+                "root",
+                "wd",
+                "load-interp",
+                "propagation",
+                "setgroups",
+                "map-user",
+                "map-group",
+                "map-users",
+                "map-groups",
+                "monotonic",
+                "boottime",
+            ],
+            0,
+        ),
+        "systemd-run" => (
+            "upEHMC",
+            &[
+                "unit",
+                "property",
+                "description",
+                "slice",
+                "expand-environment",
+                "service-type",
+                "uid",
+                "gid",
+                "nice",
+                "working-directory",
+                "setenv",
+                "json",
+                "host",
+                "machine",
+                "capsule",
+                "on-active",
+                "on-boot",
+                "on-startup",
+                "on-unit-active",
+                "on-unit-inactive",
+                "on-calendar",
+                "timer-property",
+                "path-property",
+                "socket-property",
+                "job-mode",
+            ],
+            0,
+        ),
+        "setpriv" => (
+            "",
+            &[
+                "reuid",
+                "regid",
+                "ruid",
+                "euid",
+                "rgid",
+                "egid",
+                "groups",
+                "inh-caps",
+                "ambient-caps",
+                "bounding-set",
+                "securebits",
+                "pdeathsig",
+                "selinux-label",
+                "apparmor-profile",
+                "landlock-access",
+                "landlock-rule",
+                "seccomp-filter",
+            ],
+            0,
+        ),
+        "caffeinate" => ("tw", &[], 0),
+        _ => ("", &[], 0),
+    };
+    RunnerArgs {
+        short,
+        long,
+        operands,
     }
+}
+
+/// Whether an option word of a runner takes the next word as its value.
+fn option_takes_next(args: &RunnerArgs, tok: &str) -> bool {
+    if let Some(name) = tok.strip_prefix("--") {
+        return !name.is_empty() && !name.contains('=') && args.long.contains(&name);
+    }
+    let letters: Vec<char> = tok.chars().skip(1).collect();
+    for (k, c) in letters.iter().enumerate() {
+        if args.short.contains(*c) {
+            return k + 1 == letters.len();
+        }
+    }
+    false
+}
+
+/// Whether an option word is `-<short>` (alone or in a cluster, before any
+/// letter that takes the rest as its value) or `--<long>`, with or without
+/// `=value`.
+fn is_option(args: &RunnerArgs, tok: &str, short: char, long: &str) -> bool {
+    if let Some(name) = tok.strip_prefix("--") {
+        return name.split('=').next() == Some(long);
+    }
+    for c in tok.chars().skip(1) {
+        if c == short {
+            return true;
+        }
+        if args.short.contains(c) {
+            return false;
+        }
+    }
+    false
+}
+
+/// The values a runner's option `-<short>` / `--<long>` is given in
+/// `words`, its own options only: `-o out`, `-oout`, `-fo out`,
+/// `--output=out`, `--output out`.
+fn option_values(args: &RunnerArgs, words: &[String], short: char, long: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(tok) = words.get(i) {
+        if let Some(name) = tok.strip_prefix("--") {
+            match name.split_once('=') {
+                Some((n, v)) if n == long => out.push(v.to_string()),
+                None if name == long => {
+                    out.extend(words.get(i + 1).cloned());
+                    i += 1;
+                }
+                None if args.long.contains(&name) => i += 1,
+                _ => {}
+            }
+        } else if tok.starts_with('-') {
+            let letters: Vec<char> = tok.chars().skip(1).collect();
+            for (k, c) in letters.iter().enumerate() {
+                if *c == short || args.short.contains(*c) {
+                    let rest: String = letters[k + 1..].iter().collect();
+                    let value = if rest.is_empty() {
+                        i += 1;
+                        words.get(i).cloned()
+                    } else {
+                        Some(rest)
+                    };
+                    if *c == short {
+                        out.extend(value);
+                    }
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Steps over a runner's options from `i`, and the `KEY=VALUE` assignments
+/// `env` and `sudo` take before the command, collecting the option words.
+fn skip_runner_options<'a>(
+    args: &RunnerArgs,
+    tokens: &'a [String],
+    mut i: usize,
+    seen: &mut Vec<&'a str>,
+) -> usize {
+    while let Some(tok) = tokens.get(i) {
+        if tok.starts_with('-') {
+            seen.push(tok);
+            if option_takes_next(args, tok) {
+                i += 1;
+            }
+            i += 1;
+        } else if is_env_assignment(tok) {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Where the command starts after a runner whose own arguments begin at
+/// `start`. `None` when the runner, as written, runs no command out of the
+/// line's words: `taskset -p` and `chrt -p` act on a process already
+/// running, and `runuser` without `-u` and `flock … -c` take their command
+/// as a string, which the shell reader reads as a command line of its own
+/// (`shell::runner_lines`).
+fn after_runner(wrapper: &str, tokens: &[String], start: usize) -> Option<usize> {
+    let args = runner_args(wrapper);
+    let mut seen: Vec<&str> = Vec::new();
+    let mut i = skip_runner_options(&args, tokens, start, &mut seen);
+    if wrapper == "coproc" {
+        // `coproc NAME { …; }` names the coprocess; a simple command after
+        // `coproc` takes no name, and its first word is the command (bash's
+        // own rule).
+        if tokens.get(i + 1).map(String::as_str) == Some("{")
+            && tokens.get(i).is_some_and(|t| is_shell_name(t))
+        {
+            i += 1;
+        }
+        return Some(i);
+    }
+    for _ in 0..args.operands {
+        if tokens.get(i).is_some() {
+            i += 1;
+        }
+    }
+    if wrapper == "flock" {
+        // `flock /tmp/l -c '…'`: the options may follow the lock file.
+        i = skip_runner_options(&args, tokens, i, &mut seen);
+    }
+    let has = |short: char, long: &str| seen.iter().any(|t| is_option(&args, t, short, long));
+    match wrapper {
+        "taskset" | "chrt" if has('p', "pid") => None,
+        "flock" if has('c', "command") => None,
+        "runuser" if !has('u', "user") => None,
+        _ => Some(i),
+    }
+}
+
+/// A name the shell takes for a variable, a function or a coprocess.
+fn is_shell_name(t: &str) -> bool {
+    !t.is_empty()
+        && !t.starts_with(|c: char| c.is_ascii_digit())
+        && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Each runner in front of the command, with the index of its name, in
+/// order, and the command's own head last when there is one: `sudo
+/// timeout 60 rm -rf x` is `sudo` at 0, `timeout` at 1, `rm` at 3. The
+/// shell reader reads a runner's string here (`runuser -c`, `flock -c`,
+/// `env -S`, `watch '…'`) and the command a runner hands elsewhere.
+pub fn runner_chain(tokens: &[String]) -> Vec<(String, usize)> {
+    let mut chain = Vec::new();
+    let mut i = tokens.iter().take_while(|t| is_env_assignment(t)).count();
+    loop {
+        let header = function_header_len(tokens, i);
+        if header > 0 && tokens.get(i + header).map(String::as_str) == Some("{") {
+            i += header;
+            continue;
+        }
+        let Some(tok) = tokens.get(i) else {
+            return chain;
+        };
+        let head = command_head(tok);
+        let wrapper = COMMAND_WRAPPERS.contains(&head.as_str());
+        chain.push((head.clone(), i));
+        if !wrapper {
+            return chain;
+        }
+        match after_runner(&head, tokens, i + 1) {
+            Some(next) => i = next,
+            None => return chain,
+        }
+    }
+}
+
+/// The files a runner writes through its own options, in front of the
+/// command it runs: `time -o FILE`, `strace -o FILE`, `ltrace -o FILE`.
+/// `time -o .claude/settings.json ls` truncates the hook config, and no
+/// reader looked at a runner's own words for a write until Dec 2026. A
+/// value that names a pipe (`strace -o '|cmd'`) or standard output is not
+/// a file.
+pub fn runner_writes(tokens: &[String]) -> Vec<String> {
+    let chain = runner_chain(tokens);
+    let mut out = Vec::new();
+    for (k, (name, at)) in chain.iter().enumerate() {
+        if !matches!(name.as_str(), "time" | "strace" | "ltrace") {
+            continue;
+        }
+        let end = chain.get(k + 1).map(|(_, n)| *n).unwrap_or(tokens.len());
+        let own = &tokens[at + 1..end.max(at + 1)];
+        out.extend(option_values(&runner_args(name), own, 'o', "output"));
+    }
+    out.retain(|f| !f.is_empty() && f != "-" && !f.starts_with('|') && !f.starts_with('!'));
+    out
 }
 
 /// The real command's normalized head, and the index of the token it came
@@ -818,26 +1258,11 @@ pub fn resolve_head(tokens: &[String]) -> Option<(String, usize)> {
         if !COMMAND_WRAPPERS.contains(&head.as_str()) {
             return Some((head, i));
         }
-        let wrapper = head;
-        i += 1;
-        // Skip the wrapper's own arguments: flags (and their values, where the
-        // flag takes one) and `KEY=VALUE` environment assignments, which `env`
-        // and `sudo` both accept before the command name.
-        while let Some(tok) = tokens.get(i) {
-            if tok.starts_with('-') {
-                if wrapper_flag_takes_value(&wrapper, tok) {
-                    i += 1;
-                }
-                i += 1;
-            } else if is_env_assignment(tok) {
-                i += 1;
-            } else {
-                break;
-            }
-        }
-        if wrapper_takes_operand(&wrapper) && tokens.get(i).is_some() {
-            i += 1;
-        }
+        // Skip the wrapper's own arguments: options (and their values, where
+        // the option takes one), its operands, and `KEY=VALUE` environment
+        // assignments, which `env` and `sudo` both accept before the command
+        // name (`after_runner`).
+        i = after_runner(&head, tokens, i + 1)?;
     }
 }
 
@@ -863,23 +1288,7 @@ pub fn without_unprivileged_wrappers(tokens: &[String]) -> Option<Vec<String>> {
         if !UNPRIVILEGED_WRAPPERS.contains(&head.as_str()) {
             break;
         }
-        let wrapper = head;
-        i += 1;
-        while let Some(t) = tokens.get(i) {
-            if t.starts_with('-') {
-                if wrapper_flag_takes_value(&wrapper, t) {
-                    i += 1;
-                }
-                i += 1;
-            } else if is_env_assignment(t) {
-                i += 1;
-            } else {
-                break;
-            }
-        }
-        if wrapper_takes_operand(&wrapper) && tokens.get(i).is_some() {
-            i += 1;
-        }
+        i = after_runner(&head, tokens, i + 1)?;
     }
     let mut out: Vec<String> = tokens[i..].to_vec();
     let mut changed = i > 0;
@@ -4178,6 +4587,119 @@ mod tests {
         // A word that only looks like a header is the command it is.
         assert_eq!(head(&["foo()", "bar"]), Some(("foo()".to_string(), 0)));
         assert_eq!(head(&["function", "x"]), Some(("function".to_string(), 0)));
+    }
+
+    /// The runners measured unread on 0.26.3 (Dec 8, 2026), and the ones
+    /// beside them, each read with its own options
+    /// (Dec 2026). A cluster is read letter by letter, and `xargs -i` takes
+    /// its value only attached.
+    #[test]
+    fn the_head_is_found_past_every_runner_with_its_own_options() {
+        let head = |line: &str| -> Option<String> { resolve_head(&tokenize(line)).map(|(h, _)| h) };
+        for line in [
+            "strace -f -o trace.txt rm x",
+            "strace -fo trace.txt rm x",
+            "strace -e trace=file -s 200 rm x",
+            "strace --output=t.txt rm x",
+            "ltrace -o t.txt rm x",
+            "ionice -c3 rm x",
+            "ionice -c 2 -n 7 rm x",
+            "taskset 0x3 rm x",
+            "taskset -c 0,1 rm x",
+            "chrt -r 10 rm x",
+            "flock /tmp/l rm x",
+            "flock -w 5 /tmp/l rm x",
+            "pkexec rm x",
+            "pkexec --user bob rm x",
+            "runuser -u bob -- rm x",
+            "chroot / rm x",
+            "chroot --userspec=bob:bob /srv rm x",
+            "nsenter -t 1 -m -u rm x",
+            "unshare -r rm x",
+            "unshare --map-user=0 -R /srv rm x",
+            "systemd-run --user rm x",
+            "systemd-run -p MemoryMax=1G --unit=x rm x",
+            "setpriv --reuid=1000 --regid=1000 --init-groups rm x",
+            "caffeinate -i -t 60 rm x",
+            "coproc rm x",
+            "coproc NAME { rm x",
+            "sudo -iu root rm x",
+            "xargs -i rm x",
+            "xargs -I {} rm x",
+            "xargs -I{} rm x",
+            "xargs -0 -n 1 rm x",
+            "builtin exec rm x",
+        ] {
+            assert_eq!(head(line).as_deref(), Some("rm"), "{line}");
+        }
+        // A runner that, as written, runs no command out of the line's words:
+        // a process already running, or a command given as a string (read by
+        // the shell reader as a line of its own).
+        for line in [
+            "taskset -p 0x3 1234",
+            "chrt -p 10 1234",
+            "runuser -l bob -c whoami",
+            "flock /tmp/l -c whoami",
+            "flock -c whoami /tmp/l",
+            "ionice -c3 -p 1234",
+        ] {
+            assert_eq!(head(line), None, "{line}");
+        }
+        // The runners in front of the command, in order.
+        let chain: Vec<String> = runner_chain(&tokenize("sudo timeout 60 strace -f rm -rf x"))
+            .into_iter()
+            .map(|(h, _)| h)
+            .collect();
+        assert_eq!(chain, ["sudo", "timeout", "strace", "rm"]);
+    }
+
+    /// A runner's own output file is a write, made before the command it
+    /// runs starts (Dec 2026). A pipe, stdout and a command's own `-o` are
+    /// not.
+    #[test]
+    fn a_runner_writes_the_file_its_own_output_option_names() {
+        let w = |line: &str| -> Vec<String> { runner_writes(&tokenize(line)) };
+        assert_eq!(w("time -o t.log ls"), ["t.log"]);
+        assert_eq!(w("/usr/bin/time --output=t.log ls"), ["t.log"]);
+        assert_eq!(w("strace -fo s.txt ls"), ["s.txt"]);
+        assert_eq!(w("strace -o s.txt -e trace=file ls"), ["s.txt"]);
+        assert_eq!(w("sudo ltrace --output s.txt ls"), ["s.txt"]);
+        assert_eq!(w("timeout 5 strace -o s.txt ls"), ["s.txt"]);
+        assert_eq!(w("strace -o s.txt -p 1234"), ["s.txt"]);
+        assert!(w("strace -o '|cat' ls").is_empty());
+        assert!(w("strace -o - ls").is_empty());
+        assert!(w("sort -o out.txt x").is_empty());
+        assert!(w("time ls -o x").is_empty());
+    }
+
+    /// The name a runner fills in with each path is not a target: what
+    /// `find -exec` and `xargs -I` delete is not on the line.
+    #[test]
+    fn a_runners_placeholder_is_not_a_delete_target() {
+        let dir = crate::testutil::TempTree::new("delete-placeholder");
+        let targets = |line: &str| -> Vec<String> {
+            targets_in(line, dir.path())
+                .into_iter()
+                .map(|(t, _, _)| t.text)
+                .collect()
+        };
+        for line in [
+            "find . -name '*.orig' -exec rm {} +",
+            "find . -name '*.orig' -exec rm -f {} ';'",
+            "ls | xargs -I{} rm {}",
+            "ls | xargs -I % rm %",
+            "ls | xargs -i rm {}",
+            "ls | xargs --replace=F rm F.bak",
+        ] {
+            assert!(targets(line).is_empty(), "{line}: {:?}", targets(line));
+        }
+        // A path the command names beside the placeholder is still one.
+        assert_eq!(
+            targets("find . -name x -exec rm {} old.txt ';'"),
+            ["old.txt"]
+        );
+        assert_eq!(targets("ls | xargs -I{} rm {} log.txt"), ["log.txt"]);
+        assert_eq!(targets("rm {}"), ["{}"]);
     }
 
     /// `timeout` is the one newer runner an allow rule reads through; the

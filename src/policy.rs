@@ -1970,7 +1970,11 @@ impl Policy {
         let spoken = segments.iter().filter(|s| !s.inside).count();
         let denied_inside = spoken <= 1
             && segments.iter().filter(|s| s.inside).any(|s| {
-                self.evaluate_segment(s, &ctx.for_segment(s), aside).action == Action::Deny
+                if s.elsewhere {
+                    self.deny_rule_for(s).is_some()
+                } else {
+                    self.evaluate_segment(s, &ctx.for_segment(s), aside).action == Action::Deny
+                }
             });
         if spoken <= 1 && !denied_inside {
             // A file written through a literal heredoc (`cat > page.tsx
@@ -1994,8 +1998,11 @@ impl Policy {
             // verdict. Judged as a command, `import x from "y"` fell to the
             // default and a JavaScript template literal was refused as an
             // unresolved path (the SynCircles record, Oct 26 to Nov 5,
-            // 2026). No target in such a line is resolved.
-            if seg.body_line {
+            // 2026). No target in such a line is resolved. A command that
+            // runs on another machine or in a container (`Segment::elsewhere`)
+            // is read the same way: a hard stop is one wherever it runs, and
+            // none of its paths is this machine's.
+            if seg.body_line || seg.elsewhere {
                 let Some(d) = self.deny_rule_for(seg) else {
                     continue;
                 };
@@ -2263,7 +2270,7 @@ impl Policy {
         segments
             .iter()
             .enumerate()
-            .filter(|(_, s)| !s.body_line)
+            .filter(|(_, s)| !s.body_line && !s.elsewhere)
             .filter_map(|(i, s)| {
                 let sctx = ctx.for_segment(s);
                 let cwd = sctx.cwd_known.then_some(sctx.cwd.as_path());
@@ -5998,6 +6005,95 @@ mod segment_directory_tests {
             "the reason names what was read, and where: {}",
             d.reason
         );
+    }
+
+    /// The runners measured unread, with the ones beside them, a literal
+    /// substitution and PowerShell's encoded command. Measured Dec 8, 2026,
+    /// on 0.26.3 with the
+    /// starter: each line asked in enforce mode and ran in observe mode,
+    /// while `nice kubectl delete pod web-1` was refused. The floor's
+    /// anchored rule decides now; what was asked or allowed stays so, and a
+    /// path on another machine is not this one's.
+    #[test]
+    fn a_hard_stop_is_read_behind_every_runner_measured_unread() {
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        let (_tmp, ctx) = project();
+        let enc = "awB1AGIAZQBjAHQAbAAgAGQAZQBsAGUAdABlACAAcABvAGQAIAB3AGUAYgAtADEA";
+        let encoded = format!("powershell -EncodedCommand {enc}");
+        for line in [
+            "strace -f kubectl delete pod web-1",
+            "ltrace kubectl delete pod web-1",
+            "ionice -c3 kubectl delete pod web-1",
+            "taskset -c 0 kubectl delete pod web-1",
+            "chrt -r 10 kubectl delete pod web-1",
+            "flock /tmp/l kubectl delete pod web-1",
+            "flock /tmp/l -c 'kubectl delete pod web-1'",
+            "script -qc 'kubectl delete pod web-1' /dev/null",
+            "su -c 'kubectl delete pod web-1'",
+            "runuser -u bob -- kubectl delete pod web-1",
+            "runuser -l bob -c 'kubectl delete pod web-1'",
+            "pkexec kubectl delete pod web-1",
+            "chroot / kubectl delete pod web-1",
+            "nsenter -t 1 -m kubectl delete pod web-1",
+            "unshare -r kubectl delete pod web-1",
+            "setpriv --reuid=1000 kubectl delete pod web-1",
+            "parallel kubectl delete pod ::: web-1",
+            "find . -maxdepth 0 -exec kubectl delete pod web-1 \\;",
+            "docker exec web kubectl delete pod web-1",
+            "docker compose exec -T web kubectl delete pod web-1",
+            "kubectl exec -it web -- kubectl delete pod web-1",
+            "ssh host kubectl delete pod web-1",
+            "echo 'kubectl delete pod web-1' | sh",
+            "bash <<< 'kubectl delete pod web-1'",
+            "trap 'kubectl delete pod web-1' EXIT",
+            "alias k=kubectl; k delete pod web-1",
+            "eval \"$(echo kubectl delete pod web-1)\"",
+            "coproc kubectl delete pod web-1",
+            "$(echo kubectl) delete pod web-1",
+            "$(printf kubectl) delete pod web-1",
+            "env -S 'kubectl delete pod web-1'",
+            "sudo -iu root kubectl delete pod web-1",
+            &encoded,
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert_eq!(
+                d.matched_rule.as_deref(),
+                Some("kubectl delete*"),
+                "{line}: {}",
+                d.reason
+            );
+        }
+        assert!(p.is_floor_rule("kubectl delete*"));
+        // `systemd-run` is on the floor of its own, as a job that runs later
+        // outside the gate.
+        let d = p.evaluate_command("systemd-run --user kubectl delete pod web-1", &ctx);
+        assert_eq!(d.action, Action::Deny, "{}", d.reason);
+        assert!(
+            d.matched_rule
+                .as_deref()
+                .is_some_and(|r| p.is_floor_rule(r)),
+            "{}",
+            d.reason
+        );
+        for (line, action) in [
+            ("strace ls", Action::Ask),
+            ("ssh host ls", Action::Ask),
+            ("ssh host 'git pull'", Action::Ask),
+            ("docker exec web npm test", Action::Ask),
+            ("watch -n 2 git status", Action::Ask),
+            ("su -c whoami", Action::Ask),
+            ("echo hello | sh", Action::Ask),
+            ("find . -name '*.py' -exec grep -l foo {} +", Action::Ask),
+            ("git status", Action::Allow),
+            ("powershell -Command 'Get-ChildItem'", Action::Allow),
+            // `.env` on another machine is not this project's `.env`.
+            ("ssh host 'echo x > notes/.env'", Action::Ask),
+            ("su -c 'echo x > notes/.env'", Action::Deny),
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, action, "{line}: {}", d.reason);
+        }
     }
 
     /// A write into the gate's own files or a hook config, spelled after a

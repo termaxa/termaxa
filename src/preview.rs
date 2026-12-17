@@ -76,10 +76,14 @@ pub fn generate_copied(
     // the gate cannot follow has no live preview: it would describe a
     // directory nobody knows it runs in (#84).
     let segments = crate::shell::split_segments_deep(command);
-    if let Some(p) = segments.iter().filter(|s| !s.body_line).find_map(|s| {
-        let dir = crate::delete::operand_base(s, cwd)?;
-        generate_one(s, &dir, live)
-    }) {
+    if let Some(p) = segments
+        .iter()
+        .filter(|s| !s.body_line && !s.elsewhere)
+        .find_map(|s| {
+            let dir = crate::delete::operand_base(s, cwd)?;
+            generate_one(s, &dir, live)
+        })
+    {
         return Some(p);
     }
     // No per-command preview, but a segment may still overwrite something.

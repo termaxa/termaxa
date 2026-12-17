@@ -235,7 +235,7 @@ pub fn propose(watched: &Watched, policy_text: &str, root: &Path) -> Result<Prop
         };
         let ctx = EvalContext::new_for_preview(&cwd, root);
         for seg in crate::shell::split_segments_deep(&e.command) {
-            if seg.wraps || seg.scaffold || seg.binds || seg.keyword {
+            if seg.wraps || seg.scaffold || seg.binds || seg.keyword || seg.elsewhere {
                 continue;
             }
             let typed = seg.command().trim().to_string();
