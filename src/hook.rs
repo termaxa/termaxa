@@ -2293,7 +2293,10 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
 
     // ---- supervised mode (v0.16 groundwork, v0.17 daemon) ----
     //
-    // Detected from the filesystem: the socket is either there or it is not.
+    // Detected from the filesystem: another user's socket is either there or
+    // it is not. A socket of this hook's own user is not a supervisor (see
+    // `supervise::endpoint`): in basic mode that user is the agent, and until
+    // 0.28.0 a listener of the agent's own answered for the gate.
     // When it IS there, this hook is inside the agent's trust domain and has
     // no authority of its own - it forwards the payload and prints what comes
     // back. Until the daemon ships there is nothing to forward TO, so the

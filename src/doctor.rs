@@ -341,6 +341,37 @@ pub fn run(dir: &Path) -> Result<i32> {
                         dim("supervised mode is Unix-only — basic mode is the Windows answer")
                     );
                 }
+                // A supervisor is another user's socket, so an operator who
+                // checks a setup as themselves finds their own supervisor's
+                // socket here and is in basic mode: their own sessions decide
+                // here, by the same policy. Say what is there, and check the
+                // state directory the agent has to reach it through.
+                #[cfg(unix)]
+                {
+                    if let Some((p, is_socket)) = crate::supervise::not_a_supervisor() {
+                        if is_socket {
+                            println!(
+                                "  {} {}",
+                                amber("!"),
+                                dim(&format!(
+                                    "the socket at {} is yours: hooks that run as another user \
+                                 decide through it, and hooks that run as you decide here",
+                                    p.display()
+                                ))
+                            );
+                            supervised_state_dir(&mut problems);
+                        } else {
+                            println!(
+                                "  {} {}",
+                                amber("!"),
+                                dim(&format!(
+                                    "{} is not a socket, so no hook asks it",
+                                    p.display()
+                                ))
+                            );
+                        }
+                    }
+                }
             }
             crate::supervise::Mode::Supervised => {
                 println!(
@@ -354,46 +385,9 @@ pub fn run(dir: &Path) -> Result<i32> {
                 // invariant is reported on its own, because "supervised mode
                 // is broken" is not an actionable sentence and "the state
                 // directory is 0755, so the agent can read your audit log" is.
-                // Bound inside the block that reads it: the mode check is
-                // Unix-only, and a binding outside would be dead on Windows -
-                // which `-D warnings` catches there and not here.
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::PermissionsExt;
-                    let home = crate::paths::home_base().unwrap_or_default();
-                    if let Ok(md) = std::fs::metadata(&home) {
-                        let mode = md.permissions().mode() & 0o777;
-                        match mode {
-                            0o711 => println!(
-                                "  {} {}",
-                                green("✓"),
-                                dim("state dir 0711 — traversable, not listable")
-                            ),
-                            0o700 => {
-                                println!(
-                                    "  {} state dir is 0700 — the agent cannot reach the socket, \
-                                     so every command will be denied",
-                                    red("✗")
-                                );
-                                problems.push(
-                                    "state dir 0700: supervised mode will deny everything — \
-                                     chmod 0711"
-                                        .into(),
-                                );
-                            }
-                            m => {
-                                println!(
-                                    "  {} state dir is {:o} — the agent can list it, and read \
-                                     the audit log and backups inside",
-                                    red("✗"),
-                                    m
-                                );
-                                problems.push(format!(
-                                    "state dir {m:o}: the boundary is not there — chmod 0711"
-                                ));
-                            }
-                        }
-                    }
+                    supervised_state_dir(&mut problems);
                 }
 
                 // Detected means the socket EXISTS. Whether it answers is a
@@ -998,6 +992,50 @@ fn report_hermes(dir: &Path, problems: &mut Vec<String>) -> bool {
 /// reporting on is lying by construction. Reads the file if present, parses
 /// what it can, ignores what it can't (old schema lines stay readable —
 /// decision #7).
+/// The state directory's mode, as supervised mode needs it: 0711, so an
+/// agent running as another user can reach the socket below it and cannot
+/// list the audit log or the backups. Checked for an agent's supervised
+/// hook, and for an operator who finds their own supervisor's socket.
+#[cfg(unix)]
+fn supervised_state_dir(problems: &mut Vec<String>) {
+    use crate::ui::{dim, green, red};
+    use std::os::unix::fs::PermissionsExt;
+    let home = crate::paths::home_base().unwrap_or_default();
+    if let Ok(md) = std::fs::metadata(&home) {
+        let mode = md.permissions().mode() & 0o777;
+        match mode {
+            0o711 => println!(
+                "  {} {}",
+                green("✓"),
+                dim("state dir 0711 — traversable, not listable")
+            ),
+            0o700 => {
+                println!(
+                    "  {} state dir is 0700 — the agent cannot reach the socket, \
+                     so every command will be denied",
+                    red("✗")
+                );
+                problems.push(
+                    "state dir 0700: supervised mode will deny everything — \
+                     chmod 0711"
+                        .into(),
+                );
+            }
+            m => {
+                println!(
+                    "  {} state dir is {:o} — the agent can list it, and read \
+                     the audit log and backups inside",
+                    red("✗"),
+                    m
+                );
+                problems.push(format!(
+                    "state dir {m:o}: the boundary is not there — chmod 0711"
+                ));
+            }
+        }
+    }
+}
+
 fn count_log(path: &Path) -> (usize, usize) {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return (0, 0);

@@ -103,20 +103,82 @@ pub fn bind_path(termaxa_home: &Path) -> PathBuf {
 ///
 /// Returns `None` when no endpoint is configured anywhere, which is the
 /// ordinary basic-mode answer: no supervisor, decide locally.
+///
+/// A SUPERVISOR IS ANOTHER USER'S SOCKET. The whole of supervised mode is
+/// that the deciding process runs as someone the agent is not, so a socket
+/// the hook's own user owns is not one, whoever is listening on it: in basic
+/// mode that user is the agent, and anything the agent starts can bind these
+/// paths. Until 0.28.0 a socket's mere presence was enough, and a listener of
+/// the agent's own, answering allow, decided every call, the floor's
+/// included, with nothing recorded. So the two paths found here count only
+/// when what is there is a socket owned by another user; anything else (the
+/// agent's own socket, a socket it left, a plain file) is not a supervisor,
+/// and the hook decides itself. A path the hook is TOLD (`TERMAXA_SOCKET`)
+/// stays an instruction, kept even when nothing is there so a stopped
+/// supervisor still refuses, and [`ask`] checks whose it is before and after
+/// it connects. Off Unix nothing is found: there is no supervisor there, and
+/// a file at either path would otherwise refuse every call.
 pub fn endpoint() -> Option<PathBuf> {
     if let Some(p) = explicit_socket() {
         return Some(p);
     }
-    if let Some(p) = runtime_socket() {
-        if p.exists() {
+    #[cfg(unix)]
+    {
+        let me = current_uid();
+        if let Some(p) = runtime_socket() {
+            if is_supervisor_socket(&p, me) {
+                return Some(p);
+            }
+        }
+        // The operator's own default. A hook run BY the operator finds the
+        // operator's own socket here, which is not another user's, so it
+        // decides itself, by the same policy; an agent under `wrap` gets (1).
+        let state = crate::paths::home_base().ok()?;
+        let p = socket_dir(&state).join(SOCKET_NAME);
+        if is_supervisor_socket(&p, me) {
             return Some(p);
         }
     }
-    // The operator's own default, which is what a hook run BY the operator
-    // finds. An agent under `wrap` gets (1) instead.
-    let state = crate::paths::home_base().ok()?;
-    let p = socket_dir(&state).join(SOCKET_NAME);
-    p.exists().then_some(p)
+    None
+}
+
+/// What sits where a hook looks for a supervisor but is not one for this
+/// user: the user's own socket, or a path that is not a socket. `doctor`
+/// reports it, since an operator checking a setup as themselves finds their
+/// own supervisor's socket here.
+#[cfg(unix)]
+pub fn not_a_supervisor() -> Option<(PathBuf, bool)> {
+    use std::os::unix::fs::FileTypeExt;
+    let mut paths: Vec<PathBuf> = runtime_socket().into_iter().collect();
+    if let Ok(state) = crate::paths::home_base() {
+        paths.push(socket_dir(&state).join(SOCKET_NAME));
+    }
+    let me = current_uid();
+    paths.into_iter().find_map(|p| {
+        let md = std::fs::metadata(&p).ok()?;
+        if is_supervisor_socket(&p, me) {
+            return None;
+        }
+        Some((p, md.file_type().is_socket()))
+    })
+}
+
+/// The user this process acts as.
+#[cfg(unix)]
+pub fn current_uid() -> u32 {
+    // SAFETY: geteuid takes no arguments, cannot fail and touches no memory.
+    unsafe { libc::geteuid() }
+}
+
+/// A socket another user owns: the path, followed, reaches a socket whose
+/// owner is not `me`. Who is listening is checked again once connected
+/// ([`ask`]), since the path can change between this look and the connect.
+#[cfg(unix)]
+fn is_supervisor_socket(p: &Path, me: u32) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    std::fs::metadata(p)
+        .map(|m| m.file_type().is_socket() && m.uid() != me)
+        .unwrap_or(false)
 }
 
 fn explicit_socket() -> Option<PathBuf> {
@@ -177,6 +239,9 @@ pub enum SuperviseError {
     Timeout,
     /// Answered with something that is not a `Response`.
     Malformed,
+    /// The socket, or the process listening on it, belongs to the hook's own
+    /// user: in basic mode the agent's, so not a supervisor.
+    NotAnotherUser,
 }
 
 impl SuperviseError {
@@ -204,6 +269,11 @@ impl SuperviseError {
             SuperviseError::Malformed => {
                 "the supervisor's answer could not be read — refusing rather than \
                  acting on it"
+                    .into()
+            }
+            SuperviseError::NotAnotherUser => {
+                "the socket this hook would ask belongs to the user it runs as, so it \
+                 is not a supervisor: refusing rather than letting it decide"
                     .into()
             }
         }
@@ -261,9 +331,24 @@ pub fn ask(
     cwd: &str,
 ) -> Result<Response, SuperviseError> {
     use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::net::UnixStream;
 
+    // A supervisor is another user's socket (see `endpoint`). A path found
+    // by looking is one already; a path the hook was told is checked here,
+    // before a byte is sent, and the listener is checked once connected,
+    // since a path can be swapped between a look and a connect.
+    let me = current_uid();
+    if std::fs::metadata(sock)
+        .map(|m| m.uid() == me)
+        .unwrap_or(false)
+    {
+        return Err(SuperviseError::NotAnotherUser);
+    }
     let mut stream = UnixStream::connect(sock).map_err(|_| SuperviseError::Unreachable)?;
+    if peer_uid(&stream) == Some(me) {
+        return Err(SuperviseError::NotAnotherUser);
+    }
     let timeout = std::time::Duration::from_secs(2);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
@@ -397,7 +482,10 @@ pub fn serve(termaxa_home: &Path) -> anyhow::Result<()> {
     std::fs::set_permissions(&sock, p)?;
 
     eprintln!("termaxa: supervising on {}", sock.display());
-    eprintln!("termaxa: hooks in this home now decide through this process");
+    eprintln!(
+        "termaxa: hooks that run as another user decide through this process; \
+         hooks that run as this one decide themselves"
+    );
 
     for stream in listener.incoming() {
         let mut stream = match stream {
@@ -510,7 +598,8 @@ fn handle(line: &str, peer_uid: Option<u32>) -> String {
     .unwrap_or_default()
 }
 
-/// The connecting process's UID, from the kernel.
+/// The other end's UID, from the kernel: the connecting process, for the
+/// supervisor; the listening one, for the hook.
 #[cfg(target_os = "linux")]
 fn peer_uid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
     use std::os::unix::io::AsRawFd;
@@ -536,10 +625,48 @@ fn peer_uid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
     }
 }
 
-/// macOS spells it `LOCAL_PEERCRED` with a different struct; until the
-/// proving run happens on a Mac, this reports "unknown" rather than guessing
-/// at an ABI nobody here has tested. An absent UID is recorded as absent.
-#[cfg(all(unix, not(target_os = "linux")))]
+/// The other end's effective UID on macOS and the BSDs: `getpeereid`, the
+/// BSD call for it, rather than `LOCAL_PEERCRED` and its struct. The hook
+/// reads it to know that a supervisor is another user (see `ask`), and the
+/// supervisor records it; `a_peer_is_read_as_the_user_it_is` pins it on
+/// every platform the tests run on.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+fn peer_uid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
+    use std::os::unix::io::AsRawFd;
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    // SAFETY: the fd is a connected Unix socket this stream owns, and the
+    // two out-parameters are valid for the call.
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+    if rc == 0 {
+        Some(uid)
+    } else {
+        None
+    }
+}
+
+/// Elsewhere on Unix this reports "unknown" rather than guessing at an ABI
+/// nobody here has tested; an absent UID is recorded as absent, and the hook
+/// goes by the socket's owner alone.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
 fn peer_uid(_stream: &std::os::unix::net::UnixStream) -> Option<u32> {
     None
 }
@@ -661,6 +788,114 @@ mod tests {
         if let Some(v) = prev_xdg {
             std::env::set_var("XDG_RUNTIME_DIR", v);
         }
+    }
+
+    /// A supervisor is another user's socket. At either path a hook looks
+    /// in, a socket of the hook's own user is not one, whoever listens on it,
+    /// and nor is a plain file. Until 0.28.0 the first made a hook pass every
+    /// call to whatever listened there (a listener of the agent's own,
+    /// answering allow, decided the floor's refusals too), and the second
+    /// made it refuse every call.
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_of_the_hooks_own_user_is_not_a_supervisor() {
+        use std::os::unix::net::UnixListener;
+        let mut env = crate::testutil::TestEnv::new("own-sock");
+        let run = env.root().join("run");
+        std::fs::create_dir_all(run.join("termaxa")).unwrap();
+        env.set_var(SOCKET_ENV, "");
+        env.set_var("XDG_RUNTIME_DIR", &run);
+
+        let xdg = run.join("termaxa").join(SOCKET_NAME);
+        let listening = UnixListener::bind(&xdg).unwrap();
+        assert_eq!(
+            detect(),
+            Mode::Basic,
+            "its own socket in its runtime directory"
+        );
+
+        let home = socket_dir(&env.home()).join(SOCKET_NAME);
+        std::fs::create_dir_all(home.parent().unwrap()).unwrap();
+        let _also = UnixListener::bind(&home).unwrap();
+        assert_eq!(detect(), Mode::Basic, "and in termaxa's home");
+        assert_eq!(
+            not_a_supervisor(),
+            Some((xdg.clone(), true)),
+            "doctor names it"
+        );
+
+        drop(listening);
+        std::fs::remove_file(&xdg).unwrap();
+        std::fs::write(&xdg, b"").unwrap();
+        assert_eq!(detect(), Mode::Basic, "a plain file is not a socket");
+        assert_eq!(not_a_supervisor(), Some((xdg, false)));
+    }
+
+    /// The other side: a socket another user owns is a supervisor. The suite
+    /// runs as one user, so another uid stands in for the hook's own here;
+    /// the boundary rig (`tests/boundary/rig.sh`) is the run with two real
+    /// users.
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_another_user_owns_is_one() {
+        use std::os::unix::net::UnixListener;
+        let tree = crate::testutil::TempTree::new("other-sock");
+        let sock = tree.path().join(SOCKET_NAME);
+        let _listening = UnixListener::bind(&sock).unwrap();
+        let me = current_uid();
+        let other = me.wrapping_add(1);
+        assert!(!is_supervisor_socket(&sock, me), "the hook's own");
+        assert!(is_supervisor_socket(&sock, other), "another user's");
+        let file = tree.path().join("plain");
+        std::fs::write(&file, b"").unwrap();
+        assert!(
+            !is_supervisor_socket(&file, other),
+            "a file is not a socket, whoever owns it"
+        );
+        assert!(!is_supervisor_socket(&tree.path().join("absent"), other));
+    }
+
+    /// A path the hook is told (`TERMAXA_SOCKET`) is checked when it asks: a
+    /// socket of the hook's own user is refused before a byte is sent, so
+    /// whatever listens there hears nothing and decides nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_told_socket_of_the_hooks_own_user_is_refused_unasked() {
+        use std::os::unix::net::UnixListener;
+        let tree = crate::testutil::TempTree::new("told-own");
+        let sock = tree.path().join(SOCKET_NAME);
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            ask(&sock, "{}", None, "/tmp"),
+            Err(SuperviseError::NotAnotherUser)
+        );
+        assert!(listener.accept().is_err(), "nothing connected to it");
+    }
+
+    /// The other end of a connection is read as the user it is, on the
+    /// platforms with a call for it (`SO_PEERCRED` on Linux, `getpeereid` on
+    /// macOS): the hook goes by it after the path's owner, since a path can be
+    /// swapped between a look and a connect, and the supervisor records it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_peer_is_read_as_the_user_it_is() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        let tree = crate::testutil::TempTree::new("peer");
+        let sock = tree.path().join(SOCKET_NAME);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let client = UnixStream::connect(&sock).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        assert_eq!(
+            peer_uid(&client),
+            Some(current_uid()),
+            "the listener, seen by the hook"
+        );
+        assert_eq!(
+            peer_uid(&server),
+            Some(current_uid()),
+            "the hook, seen by the supervisor"
+        );
     }
 
     /// The hook forwards the payload and nothing it concluded. Pinned because

@@ -3006,3 +3006,77 @@ fn a_native_write_into_a_file_that_runs_on_its_own_is_refused_by_the_starters_fl
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// A supervisor is another user's socket.
+// ---------------------------------------------------------------------------
+
+/// A listener of the hook's own user at the path a hook looks in, answering
+/// allow to every call, is not asked: the hook decides itself. Told to ask it
+/// (`TERMAXA_SOCKET`), the hook refuses unasked. Until 0.28.0 it passed every
+/// call to such a listener and printed its answer, the floor's refusals
+/// included.
+#[cfg(unix)]
+#[test]
+fn a_listener_of_the_hooks_own_user_does_not_decide() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let tmp = scratch("own-listener");
+    let (home, proj) = (tmp.join("home"), project(&tmp, DENIES));
+    let run = tmp.join("run");
+    std::fs::create_dir_all(run.join("termaxa")).expect("the runtime dir must be creatable");
+    let sock = run.join("termaxa").join("supervise.sock");
+    let listener = UnixListener::bind(&sock).expect("a socket must be bindable");
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        let allow = serde_json::json!({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+            "permissionDecision": "allow", "permissionDecisionReason": "ok"}});
+        let answer = serde_json::json!({"version": 1, "rendered": allow.to_string(),
+            "exit_code": 0, "audit_seq": null});
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { return };
+            counted.fetch_add(1, Ordering::SeqCst);
+            let mut line = String::new();
+            let _ = BufReader::new(&conn).read_line(&mut line);
+            let _ = writeln!(conn, "{answer}");
+        }
+    });
+    let payload = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "cwd": proj.display().to_string(),
+        "tool_input": { "command": DENIED }
+    });
+    let run_dir = run.to_string_lossy().into_owned();
+
+    let out = hook(
+        &home,
+        &proj,
+        &payload,
+        &[("XDG_RUNTIME_DIR", &run_dir), ("TERMAXA_SOCKET", "")],
+    );
+    assert_eq!(
+        out.code, 2,
+        "the hook decided, and refused: {:?}",
+        out.stdout
+    );
+    assert!(out.stdout.contains("\"deny\""), "{:?}", out.stdout);
+
+    let told = sock.to_string_lossy().into_owned();
+    let out = hook(&home, &proj, &payload, &[("TERMAXA_SOCKET", &told)]);
+    assert_eq!(out.code, 2, "{:?}", out.stdout);
+    assert!(
+        out.stdout.contains("is not a supervisor"),
+        "the refusal says why: {:?}",
+        out.stdout
+    );
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        0,
+        "the listener was never asked"
+    );
+}
