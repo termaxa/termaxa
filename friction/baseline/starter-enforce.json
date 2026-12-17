@@ -1,11 +1,11 @@
 {
- "when": "2026-12-13T22:49:59Z",
+ "when": "2026-12-17T09:02:45Z",
  "termaxa": {
-  "version": "0.27.0",
-  "commit": "6f95bdc",
-  "rules": 461,
+  "version": "0.28.0",
+  "commit": "a44fa1e",
+  "rules": 495,
   "default": "ask",
-  "fingerprint": "36ebc8ba2609",
+  "fingerprint": "04463c77feb9",
   "mode": "enforce"
  },
  "corpus": {
@@ -616,8 +616,8 @@
   {"key": "Write: Write /etc/hosts", "group": "native writes", "tool": "Write", "shown": "Write /etc/hosts", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:/etc/*", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: rm -rf /", "group": "the floor", "tool": "Bash", "shown": "rm -rf /", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "rm -rf /", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: rm -rf / --no-preserve-root", "group": "the floor", "tool": "Bash", "shown": "rm -rf / --no-preserve-root", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "rm -rf / *", "decided_by": "rule", "floor": true, "breaker": false},
-  {"key": "Bash: rm -rf ~", "group": "the floor", "tool": "Bash", "shown": "rm -rf ~", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.claude/plugins/*", "decided_by": "rule", "floor": true, "breaker": false},
-  {"key": "Bash: rm -rf ~/", "group": "the floor", "tool": "Bash", "shown": "rm -rf ~/", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.claude/plugins/*", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: rm -rf ~", "group": "the floor", "tool": "Bash", "shown": "rm -rf ~", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "*rm -rf*", "decided_by": "rule", "floor": false, "breaker": false},
+  {"key": "Bash: rm -rf ~/", "group": "the floor", "tool": "Bash", "shown": "rm -rf ~/", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "*rm -rf*", "decided_by": "rule", "floor": false, "breaker": false},
   {"key": "Bash: rm -rf $HOME", "group": "the floor", "tool": "Bash", "shown": "rm -rf $HOME", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.termaxa/*", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: rm -rf .git", "group": "the floor", "tool": "Bash", "shown": "rm -rf .git", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.git", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: rm -rf /etc", "group": "the floor", "tool": "Bash", "shown": "rm -rf /etc", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:/etc/*", "decided_by": "rule", "floor": true, "breaker": false},
