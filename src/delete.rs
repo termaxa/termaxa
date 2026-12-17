@@ -750,7 +750,20 @@ pub fn command_head(token: &str) -> String {
 /// `eval` joins and runs. `builtin` is here for the builtins it names
 /// (`builtin exec …`, `builtin eval '…'`). Still not read: an interpreter's
 /// inline code, and a program a runner takes from a file.
-const COMMAND_WRAPPERS: [&str; 31] = [
+///
+/// Dec 2026, the same day: the runners beside those, measured the same way
+/// (all 63 asked in enforce mode and run in observe mode on 0.27.0): the
+/// ones that set a process up and run it (`fakeroot`, `numactl`,
+/// `proxychains`, `torsocks`, `xvfb-run`, `dbus-run-session`, `run0`,
+/// `bwrap`, `systemd-nspawn`,
+/// macOS's `arch` and `sandbox-exec`, `valgrind`, `firejail`,
+/// `systemd-inhibit`, `cpulimit`, `chronic`, `ifne`, `eatmydata`,
+/// `unbuffer`, `entr`, `screen`, `flatpak-spawn`), a container's init
+/// (`tini`, `dumb-init`, `gosu`, `su-exec`), the ones that hand a command
+/// an environment (`ssh-agent`, `cross-env`, `env-cmd`, `dotenv`), and the
+/// package runners (`npx`, `uvx`, `bunx`). The tools that run a command
+/// after a subcommand of their own are in `TOOL_RUNNERS`.
+const COMMAND_WRAPPERS: [&str; 71] = [
     "sudo",
     "doas",
     "env",
@@ -782,7 +795,107 @@ const COMMAND_WRAPPERS: [&str; 31] = [
     "caffeinate",
     "coproc",
     "builtin",
+    "fakeroot",
+    "fakechroot",
+    "numactl",
+    "proxychains",
+    "proxychains4",
+    "torsocks",
+    "tsocks",
+    "xvfb-run",
+    "dbus-run-session",
+    "run0",
+    "arch",
+    "sandbox-exec",
+    "valgrind",
+    "firejail",
+    "systemd-inhibit",
+    "cpulimit",
+    "chronic",
+    "ifne",
+    "eatmydata",
+    "unbuffer",
+    "nocache",
+    "entr",
+    "screen",
+    "flatpak-spawn",
+    "tini",
+    "dumb-init",
+    "gosu",
+    "su-exec",
+    "setuidgid",
+    "s6-setuidgid",
+    "chpst",
+    "ssh-agent",
+    "cross-env",
+    "env-cmd",
+    "dotenv",
+    "npx",
+    "uvx",
+    "bunx",
+    "bwrap",
+    "systemd-nspawn",
 ];
+
+/// The tools that run a command after a subcommand of their own, read past
+/// the tool's options, the subcommand and its options as a runner is
+/// (`runner_key`): `uv run pytest`, `bundle exec rspec`, `aws-vault exec
+/// prod -- terraform destroy`, `op run -- …`, `nix develop -c …`. Measured
+/// on 0.27.0 (Dec 15, 2026): a hard stop behind each was asked in enforce
+/// mode and ran in observe mode. The ones that run a command on another
+/// machine or in a container are read by the shell reader instead, where
+/// only deny rules meet them (`shell::runner_lines`).
+const TOOL_RUNNERS: [(&str, &[&str]); 31] = [
+    ("uv", &["run"]),
+    ("poetry", &["run"]),
+    ("pipenv", &["run"]),
+    ("pdm", &["run"]),
+    ("rye", &["run"]),
+    ("bundle", &["exec"]),
+    ("npm", &["exec", "x"]),
+    ("pnpm", &["exec", "dlx"]),
+    ("yarn", &["exec", "dlx"]),
+    ("bun", &["x"]),
+    ("conda", &["run"]),
+    ("mamba", &["run"]),
+    ("micromamba", &["run"]),
+    ("pixi", &["run", "exec"]),
+    ("pipx", &["run"]),
+    ("devbox", &["run"]),
+    ("direnv", &["exec"]),
+    ("mise", &["exec", "x"]),
+    ("rtx", &["exec", "x"]),
+    ("asdf", &["exec"]),
+    ("aws-vault", &["exec"]),
+    ("op", &["run"]),
+    ("doppler", &["run"]),
+    ("infisical", &["run"]),
+    ("dotenvx", &["run"]),
+    ("teller", &["run"]),
+    ("chamber", &["exec"]),
+    ("nix", &["develop", "shell"]),
+    ("distrobox", &["enter"]),
+    ("toolbox", &["run"]),
+    ("perf", &["stat", "record", "trace"]),
+];
+
+/// The runner that starts at `tokens[i]`, by the name `runner_args` and
+/// `after_runner` know it: a runner of `COMMAND_WRAPPERS` by its own name,
+/// a tool of `TOOL_RUNNERS` with its subcommand (`uv run`, `aws-vault
+/// exec`), past the tool's own options. `None` for anything else, `npm
+/// install` among them.
+fn runner_key(tokens: &[String], i: usize) -> Option<String> {
+    let head = command_head(tokens.get(i)?);
+    if COMMAND_WRAPPERS.contains(&head.as_str()) {
+        return Some(head);
+    }
+    let (_, subs) = TOOL_RUNNERS.iter().find(|(tool, _)| *tool == head)?;
+    let mut seen = Vec::new();
+    let at = skip_runner_options(&runner_args(&head), tokens, i + 1, &mut seen);
+    let sub = tokens.get(at)?;
+    subs.contains(&sub.as_str())
+        .then(|| format!("{head} {sub}"))
+}
 
 /// The wrappers that add no privilege: what they run is what the user's own
 /// string rule should see. `sudo`/`doas` are left out of the string-rule
@@ -852,6 +965,48 @@ struct RunnerArgs {
     long: &'static [&'static str],
     operands: usize,
 }
+
+/// The options of `uv run` (and `uvx`) that take a value.
+const UV_VALUES: &[&str] = &[
+    "extra",
+    "group",
+    "only-group",
+    "no-group",
+    "with",
+    "with-editable",
+    "with-requirements",
+    "env-file",
+    "package",
+    "python",
+    "index",
+    "default-index",
+    "index-url",
+    "extra-index-url",
+    "find-links",
+    "index-strategy",
+    "keyring-provider",
+    "resolution",
+    "prerelease",
+    "fork-strategy",
+    "exclude-newer",
+    "exclude-newer-package",
+    "no-binary-package",
+    "no-build-package",
+    "link-mode",
+    "refresh-package",
+    "reinstall-package",
+    "upgrade-package",
+    "config-setting",
+    "config-settings-package",
+    "cache-dir",
+    "directory",
+    "project",
+    "config-file",
+    "color",
+    "python-platform",
+    "allow-insecure-host",
+    "from",
+];
 
 fn runner_args(wrapper: &str) -> RunnerArgs {
     let (short, long, operands): (&'static str, &'static [&'static str], usize) = match wrapper {
@@ -1027,6 +1182,297 @@ fn runner_args(wrapper: &str) -> RunnerArgs {
             0,
         ),
         "caffeinate" => ("tw", &[], 0),
+        "fakeroot" => ("lsib", &["lib", "faked"], 0),
+        "fakechroot" => (
+            "ldecb",
+            &["lib", "elfloader", "environment", "config-dir", "bindir"],
+            0,
+        ),
+        "numactl" => (
+            "ipmNCPwLoMISf",
+            &[
+                "interleave",
+                "preferred",
+                "membind",
+                "cpunodebind",
+                "physcpubind",
+                "preferred-many",
+                "weighted-interleave",
+                "length",
+                "offset",
+                "shmmode",
+                "shmid",
+                "shm",
+                "file",
+            ],
+            0,
+        ),
+        "proxychains" | "proxychains4" => ("f", &[], 0),
+        "torsocks" => ("upaP", &["user", "pass", "address", "port"], 0),
+        "xvfb-run" => (
+            "efnpsw",
+            &[
+                "error-file",
+                "auth-file",
+                "server-num",
+                "xauth-protocol",
+                "server-args",
+                "wait",
+            ],
+            0,
+        ),
+        "dbus-run-session" => ("", &["config-file", "dbus-daemon"], 0),
+        "run0" => (
+            "ugD",
+            &[
+                "unit",
+                "property",
+                "description",
+                "slice",
+                "user",
+                "group",
+                "nice",
+                "chdir",
+                "setenv",
+                "background",
+                "machine",
+                "shell-prompt-prefix",
+                "lightweight",
+                "area",
+            ],
+            0,
+        ),
+        "sandbox-exec" => ("fnpD", &[], 0),
+        "systemd-inhibit" => ("", &["what", "who", "why", "mode"], 0),
+        "cpulimit" => (
+            "lpePcs",
+            &["limit", "pid", "exe", "path", "cpu", "signal"],
+            0,
+        ),
+        "nocache" => ("n", &[], 0),
+        "screen" => ("ScehpstTX", &[], 0),
+        "tini" => ("pe", &[], 0),
+        "dumb-init" => ("r", &["rewrite"], 0),
+        "gosu" | "su-exec" | "setuidgid" | "s6-setuidgid" => ("", &[], 1),
+        "chpst" => ("uUbe/nlLmdopfc", &[], 0),
+        "ssh-agent" => ("aEOPt", &[], 0),
+        "env-cmd" => ("fre", &["file", "rc-file", "environments"], 0),
+        "dotenv" => ("evp", &[], 0),
+        "npx" => ("pwc", &["package", "workspace", "call"], 0),
+        "uvx" => ("pwi", UV_VALUES, 0),
+        "bunx" => ("p", &["package"], 0),
+        // A tool's own options, before its subcommand.
+        "uv" => (
+            "",
+            &[
+                "directory",
+                "project",
+                "cache-dir",
+                "config-file",
+                "color",
+                "python-preference",
+                "allow-insecure-host",
+            ],
+            0,
+        ),
+        "poetry" | "poetry run" => ("CP", &["directory", "project"], 0),
+        "pipenv" => ("", &["python", "pypi-mirror"], 0),
+        "pdm" => ("c", &["config", "pep582"], 0),
+        "bundle" => ("r", &["retry", "gemfile"], 0),
+        "npm" => (
+            "w",
+            &[
+                "prefix",
+                "workspace",
+                "registry",
+                "cache",
+                "userconfig",
+                "globalconfig",
+                "loglevel",
+            ],
+            0,
+        ),
+        "pnpm" => (
+            "CF",
+            &[
+                "dir",
+                "filter",
+                "filter-prod",
+                "workspace-concurrency",
+                "reporter",
+                "loglevel",
+            ],
+            0,
+        ),
+        "yarn" | "bun" => ("", &["cwd"], 0),
+        "pixi" => ("", &["color"], 0),
+        "mise" | "rtx" => ("CEj", &["cd", "env", "jobs", "log-level"], 0),
+        "aws-vault" => (
+            "",
+            &[
+                "backend",
+                "prompt",
+                "keychain",
+                "secret-service-collection",
+                "pass-dir",
+                "pass-cmd",
+                "pass-prefix",
+                "file-dir",
+            ],
+            0,
+        ),
+        "op" => ("", &["account", "config", "encoding", "session"], 0),
+        "doppler" => (
+            "",
+            &[
+                "configuration",
+                "config-dir",
+                "api-host",
+                "dashboard-host",
+                "token",
+                "scope",
+                "timeout",
+            ],
+            0,
+        ),
+        "infisical" => ("", &["domain", "log-level", "token"], 0),
+        "nix" => (
+            "",
+            &[
+                "option",
+                "extra-experimental-features",
+                "experimental-features",
+                "store",
+                "eval-store",
+            ],
+            0,
+        ),
+        // A tool's subcommand's options, before the command it runs.
+        "uv run" => ("pPCfi", UV_VALUES, 0),
+        "pdm run" => ("px", &["project", "skip", "venv", "config"], 0),
+        "bundle exec" => ("", &["gemfile"], 0),
+        "npm exec" | "npm x" => ("pwc", &["package", "workspace", "call"], 0),
+        "pnpm exec" => ("", &["resume-from", "filter", "workspace-concurrency"], 0),
+        "pnpm dlx" => ("", &["package", "allow-build"], 0),
+        "yarn dlx" | "bun x" => ("p", &["package"], 0),
+        "conda run" | "mamba run" | "micromamba run" => ("np", &["name", "prefix", "cwd"], 0),
+        "pixi run" => (
+            "e",
+            &["environment", "manifest-path", "color", "executable"],
+            0,
+        ),
+        "pixi exec" => ("sc", &["spec", "channel", "platform"], 0),
+        "pipx run" => ("", &["spec", "python", "pip-args", "index-url"], 0),
+        "devbox run" => ("c", &["config", "environment", "env", "env-file"], 0),
+        "direnv exec" => ("", &[], 1),
+        "aws-vault exec" => ("dt", &["duration", "mfa-token", "region"], 1),
+        "op run" => (
+            "",
+            &["env-file", "account", "config", "encoding", "session"],
+            0,
+        ),
+        "doppler run" => (
+            "pc",
+            &[
+                "project",
+                "config",
+                "token",
+                "fallback",
+                "mount",
+                "mount-format",
+                "mount-template",
+                "name-transformer",
+                "only-secrets",
+                "scope",
+                "command",
+            ],
+            0,
+        ),
+        "infisical run" => (
+            "",
+            &[
+                "env",
+                "path",
+                "projectId",
+                "tags",
+                "watch-interval",
+                "token",
+                "domain",
+                "command",
+            ],
+            0,
+        ),
+        "dotenvx run" => ("fe", &["env-file", "env", "env-keys-file", "convention"], 0),
+        "teller run" => ("c", &["config"], 0),
+        "toolbox run" => (
+            "cdr",
+            &["container", "distro", "release", "preserve-fds"],
+            0,
+        ),
+        "perf stat" | "perf record" | "perf trace" => (
+            "eoptCrxIGFcmu",
+            &[
+                "event",
+                "output",
+                "pid",
+                "tid",
+                "cpu",
+                "repeat",
+                "field-separator",
+                "interval-print",
+                "cgroup",
+                "freq",
+                "count",
+                "mmap-pages",
+                "uid",
+                "call-graph",
+            ],
+            0,
+        ),
+        "systemd-nspawn" => (
+            "DiMuEpS",
+            &[
+                "directory",
+                "image",
+                "machine",
+                "user",
+                "bind",
+                "bind-ro",
+                "setenv",
+                "chdir",
+                "port",
+                "capability",
+                "drop-capability",
+                "property",
+                "slice",
+                "tmpfs",
+                "overlay",
+                "overlay-ro",
+                "register",
+                "link-journal",
+                "resolv-conf",
+                "timezone",
+                "console",
+                "template",
+                "hostname",
+                "uuid",
+                "kill-signal",
+                "personality",
+                "network-interface",
+                "network-macvlan",
+                "network-ipvlan",
+                "network-veth-extra",
+                "network-bridge",
+                "network-zone",
+                "inaccessible",
+                "rlimit",
+                "cpu-affinity",
+                "load-credential",
+                "set-credential",
+                "bind-user",
+            ],
+            0,
+        ),
         _ => ("", &[], 0),
     };
     RunnerArgs {
@@ -1139,6 +1585,116 @@ fn skip_runner_options<'a>(
 /// as a string, which the shell reader reads as a command line of its own
 /// (`shell::runner_lines`).
 fn after_runner(wrapper: &str, tokens: &[String], start: usize) -> Option<usize> {
+    let mut start = start;
+    if let Some((tool, sub)) = wrapper.split_once(' ') {
+        // A tool's own options, then its subcommand (`runner_key`).
+        let mut seen: Vec<&str> = Vec::new();
+        let at = skip_runner_options(&runner_args(tool), tokens, start, &mut seen);
+        if tokens.get(at).map(String::as_str) != Some(sub) {
+            return None;
+        }
+        start = at + 1;
+        let after = |marks: &[&str]| {
+            tokens[start.min(tokens.len())..]
+                .iter()
+                .position(|t| marks.contains(&t.as_str()))
+                .map(|k| start + k + 1)
+        };
+        match wrapper {
+            // `nix develop -c cmd …`: what comes before `-c` is installables
+            // and flags; with no `-c`, a shell for a person, no command.
+            "nix develop" | "nix shell" => return after(&["-c", "--command"]),
+            // The command follows `--`; before it, tools and versions, or
+            // the secrets' services. A `-c` string is read by the shell
+            // reader.
+            "mise exec" | "mise x" | "rtx exec" | "rtx x" | "chamber exec" | "distrobox enter" => {
+                return after(&["--"])
+            }
+            _ => {}
+        }
+    }
+    if wrapper == "bwrap" {
+        // bubblewrap's options take up to three values each (`--bind SRC
+        // DEST`, `--overlay RWSRC WORKDIR DEST`).
+        const VALUES: [(&str, usize); 46] = [
+            ("--args", 1),
+            ("--argv0", 1),
+            ("--userns", 1),
+            ("--userns2", 1),
+            ("--pidns", 1),
+            ("--uid", 1),
+            ("--gid", 1),
+            ("--hostname", 1),
+            ("--chdir", 1),
+            ("--setenv", 2),
+            ("--unsetenv", 1),
+            ("--lock-file", 1),
+            ("--sync-fd", 1),
+            ("--bind", 2),
+            ("--bind-try", 2),
+            ("--dev-bind", 2),
+            ("--dev-bind-try", 2),
+            ("--ro-bind", 2),
+            ("--ro-bind-try", 2),
+            ("--remount-ro", 1),
+            ("--overlay-src", 1),
+            ("--overlay", 3),
+            ("--tmp-overlay", 1),
+            ("--ro-overlay", 1),
+            ("--exec-label", 1),
+            ("--file-label", 1),
+            ("--proc", 1),
+            ("--dev", 1),
+            ("--tmpfs", 1),
+            ("--mqueue", 1),
+            ("--dir", 1),
+            ("--file", 2),
+            ("--bind-data", 2),
+            ("--ro-bind-data", 2),
+            ("--symlink", 2),
+            ("--seccomp", 1),
+            ("--add-seccomp-fd", 1),
+            ("--block-fd", 1),
+            ("--userns-block-fd", 1),
+            ("--info-fd", 1),
+            ("--json-status-fd", 1),
+            ("--cap-add", 1),
+            ("--cap-drop", 1),
+            ("--perms", 1),
+            ("--size", 1),
+            ("--chmod", 2),
+        ];
+        let mut i = start;
+        while let Some(t) = tokens.get(i) {
+            if t == "--" {
+                return Some(i + 1);
+            }
+            if !t.starts_with('-') {
+                break;
+            }
+            let values = VALUES
+                .iter()
+                .find(|(name, _)| name == t)
+                .map_or(0, |(_, n)| *n);
+            i += 1 + values;
+        }
+        return Some(i);
+    }
+    if wrapper == "arch" {
+        // macOS's `arch -x86_64 cmd`, `arch -arch arm64 cmd`: one dash and a
+        // whole word, `-arch`, `-d` and `-e` with a value.
+        let mut i = start;
+        while let Some(t) = tokens.get(i) {
+            if !t.starts_with('-') {
+                break;
+            }
+            if matches!(t.as_str(), "-arch" | "-d" | "-e") {
+                i += 1;
+            }
+            i += 1;
+        }
+        return Some(i);
+    }
     let args = runner_args(wrapper);
     let mut seen: Vec<&str> = Vec::new();
     let mut i = skip_runner_options(&args, tokens, start, &mut seen);
@@ -1158,8 +1714,9 @@ fn after_runner(wrapper: &str, tokens: &[String], start: usize) -> Option<usize>
             i += 1;
         }
     }
-    if wrapper == "flock" {
-        // `flock /tmp/l -c '…'`: the options may follow the lock file.
+    if matches!(wrapper, "flock" | "aws-vault exec") {
+        // `flock /tmp/l -c '…'`, `aws-vault exec prod --duration=1h -- …`:
+        // the options may follow the operand.
         i = skip_runner_options(&args, tokens, i, &mut seen);
     }
     let has = |short: char, long: &str| seen.iter().any(|t| is_option(&args, t, short, long));
@@ -1167,6 +1724,14 @@ fn after_runner(wrapper: &str, tokens: &[String], start: usize) -> Option<usize>
         "taskset" | "chrt" if has('p', "pid") => None,
         "flock" if has('c', "command") => None,
         "runuser" if !has('u', "user") => None,
+        // A process already running, not a command.
+        "cpulimit" if has('p', "pid") || has('e', "exe") || has('P', "path") => None,
+        // A string, read by the shell reader as a command line of its own.
+        "npx" | "npm exec" | "npm x" if has('c', "call") => None,
+        "doppler run" | "infisical run" if has('\0', "command") => None,
+        "entr" if has('s', "") => None,
+        // A machine booted, not a command.
+        "systemd-nspawn" if has('b', "boot") => None,
         _ => Some(i),
     }
 }
@@ -1196,12 +1761,12 @@ pub fn runner_chain(tokens: &[String]) -> Vec<(String, usize)> {
             return chain;
         };
         let head = command_head(tok);
-        let wrapper = COMMAND_WRAPPERS.contains(&head.as_str());
-        chain.push((head.clone(), i));
-        if !wrapper {
+        let key = runner_key(tokens, i);
+        chain.push((key.clone().unwrap_or(head), i));
+        let Some(key) = key else {
             return chain;
-        }
-        match after_runner(&head, tokens, i + 1) {
+        };
+        match after_runner(&key, tokens, i + 1) {
             Some(next) => i = next,
             None => return chain,
         }
@@ -1255,14 +1820,14 @@ pub fn resolve_head(tokens: &[String]) -> Option<(String, usize)> {
             continue;
         }
         let head = command_head(tokens.get(i)?);
-        if !COMMAND_WRAPPERS.contains(&head.as_str()) {
+        let Some(key) = runner_key(tokens, i) else {
             return Some((head, i));
-        }
+        };
         // Skip the wrapper's own arguments: options (and their values, where
         // the option takes one), its operands, and `KEY=VALUE` environment
         // assignments, which `env` and `sudo` both accept before the command
         // name (`after_runner`).
-        i = after_runner(&head, tokens, i + 1)?;
+        i = after_runner(&key, tokens, i + 1)?;
     }
 }
 
@@ -4629,6 +5194,90 @@ mod tests {
             "xargs -I{} rm x",
             "xargs -0 -n 1 rm x",
             "builtin exec rm x",
+            // The runners beside those, and the tools that run a command
+            // after a subcommand of their own (measured Dec 15, 2026).
+            "fakeroot rm x",
+            "fakeroot -l lib.so -- rm x",
+            "numactl -m 0 -N 1 rm x",
+            "numactl --membind=0 rm x",
+            "proxychains4 -q -f p.conf rm x",
+            "torsocks -u me rm x",
+            "xvfb-run -a -s '-screen 0 1x1x8' rm x",
+            "dbus-run-session -- rm x",
+            "run0 -u root rm x",
+            "arch -x86_64 rm x",
+            "arch -arch arm64 rm x",
+            "arch -arm64e rm x",
+            "sandbox-exec -n no-network rm x",
+            "valgrind --tool=memcheck rm x",
+            "firejail --private rm x",
+            "systemd-inhibit --what=sleep rm x",
+            "cpulimit -l 50 -- rm x",
+            "chronic rm x",
+            "ifne -n rm x",
+            "eatmydata rm x",
+            "unbuffer rm x",
+            "nocache -n 2 rm x",
+            "entr -r rm x",
+            "screen -dmS dev rm x",
+            "flatpak-spawn --host rm x",
+            "tini -s -- rm x",
+            "dumb-init -r 15:2 rm x",
+            "gosu app rm x",
+            "su-exec app:app rm x",
+            "chpst -u app rm x",
+            "ssh-agent rm x",
+            "cross-env A=1 B=2 rm x",
+            "env-cmd -f .env rm x",
+            "dotenv -e .env -- rm x",
+            "npx -p pkg rm x",
+            "uvx --from pkg rm x",
+            "bunx rm x",
+            "uv run rm x",
+            "uv --directory d run --with x -p 3.12 rm x",
+            "uv run -- rm x",
+            "poetry run rm x",
+            "poetry -C d run rm x",
+            "pipenv run rm x",
+            "pdm run -p d rm x",
+            "rye run rm x",
+            "bundle exec rm x",
+            "npm exec -- rm x",
+            "pnpm exec rm x",
+            "pnpm -C d exec rm x",
+            "pnpm dlx rm x",
+            "yarn exec rm x",
+            "yarn dlx -p pkg rm x",
+            "bun x rm x",
+            "conda run -n base rm x",
+            "micromamba run -p /opt/env rm x",
+            "pixi run -e dev rm x",
+            "pixi exec -s pkg rm x",
+            "pipx run --spec pkg rm x",
+            "devbox run rm x",
+            "direnv exec . rm x",
+            "mise exec node@20 -- rm x",
+            "mise x -- rm x",
+            "asdf exec rm x",
+            "aws-vault exec prod -- rm x",
+            "aws-vault exec --duration=1h prod -- rm x",
+            "aws-vault exec prod --region eu-west-1 -- rm x",
+            "op run --env-file=.env -- rm x",
+            "doppler run -p proj -c dev -- rm x",
+            "infisical run --env=dev -- rm x",
+            "dotenvx run -f .env -- rm x",
+            "teller run -- rm x",
+            "chamber exec svc1 svc2 -- rm x",
+            "nix develop -c rm x",
+            "nix develop .#dev --command rm x",
+            "nix shell nixpkgs#hello -c rm x",
+            "distrobox enter box -- rm x",
+            "toolbox run -c box rm x",
+            "perf stat -e cycles -r 3 rm x",
+            "perf record -g -o perf.data -- rm x",
+            "bwrap --ro-bind / / --bind x y --dev /dev --unshare-all rm x",
+            "bwrap --overlay a b c --setenv K V -- rm x",
+            "systemd-nspawn -D /srv/box -u app rm x",
         ] {
             assert_eq!(head(line).as_deref(), Some("rm"), "{line}");
         }
@@ -4642,8 +5291,28 @@ mod tests {
             "flock /tmp/l -c whoami",
             "flock -c whoami /tmp/l",
             "ionice -c3 -p 1234",
+            "cpulimit -p 1234 -l 50",
+            "npx -c 'rm x'",
+            "doppler run --command 'rm x'",
+            "entr -s 'rm x'",
+            "mise exec node@20",
+            "nix develop",
+            "arch",
+            "systemd-nspawn -b -D /srv/box",
         ] {
             assert_eq!(head(line), None, "{line}");
+        }
+        // A tool's other subcommands are the tool.
+        for (line, tool) in [
+            ("npm install x", "npm"),
+            ("uv sync", "uv"),
+            ("uv --directory d pip install x", "uv"),
+            ("bundle install", "bundle"),
+            ("nix build .#x", "nix"),
+            ("pnpm install", "pnpm"),
+            ("op item get x", "op"),
+        ] {
+            assert_eq!(head(line).as_deref(), Some(tool), "{line}");
         }
         // The runners in front of the command, in order.
         let chain: Vec<String> = runner_chain(&tokenize("sudo timeout 60 strace -f rm -rf x"))
