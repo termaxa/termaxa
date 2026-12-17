@@ -2807,9 +2807,20 @@ const READ_ONLY: [&str; 22] = [
 /// The git subcommands that read the working tree, and the two that stage
 /// and record what is already on disk. `checkout`, `restore`, `reset`,
 /// `stash`, `clean`, `apply` and `config` change files and are off it; so is
-/// `grep`, for `-O`, which opens matches in a program.
-const GIT_READ_ONLY: [&str; 8] = [
-    "diff", "show", "log", "status", "blame", "ls-files", "add", "commit",
+/// `grep`, for `-O`, which opens matches in a program. `check-ignore` reads
+/// the ignore rules and has no option that writes a file or runs a program
+/// (`-q`, `-v`, `-n`, `-z`, `--stdin`, `--no-index`): an agent asks it
+/// whether the policy is kept out of git (Dec 15, 2026).
+const GIT_READ_ONLY: [&str; 9] = [
+    "diff",
+    "show",
+    "log",
+    "status",
+    "blame",
+    "ls-files",
+    "check-ignore",
+    "add",
+    "commit",
 ];
 
 /// Does this command only read or print: is its first word, spelled plainly,
@@ -3954,20 +3965,35 @@ mod tests {
     /// fails CLOSED — the raw reading hits the `*.termaxa*` deny below the
     /// exception, and the more severe verdict governs. The plain spelling is
     /// untouched. Stated behavior change to the exception block, not a slip.
+    /// From 0.28.0 the policy's own belt lets a plain read through
+    /// (`except_reads`), quoted or not, as the hook configs' belts do, since
+    /// quotes do not change the program that runs: what still fails closed
+    /// is a quoted read of the gate's other files.
     #[test]
     fn a_quoted_spelling_of_an_excepted_command_fails_closed() {
         let p = Policy::builtin().unwrap();
         assert_eq!(
-            p.evaluate_command("cat .termaxa/policy.yaml", &here())
+            p.evaluate_command("cat .termaxa/backups/b1/manifest.json", &here())
                 .action,
             Action::Allow,
             "the plain excepted read stays allowed"
         );
         assert_eq!(
-            p.evaluate_command(r#""cat" .termaxa/policy.yaml"#, &here())
+            p.evaluate_command(r#""cat" .termaxa/backups/b1/manifest.json"#, &here())
                 .action,
             Action::Deny,
             "a disguised spelling of a .termaxa read fails closed, loudly"
+        );
+        assert_eq!(
+            p.evaluate_command("cat .termaxa/policy.yaml", &here())
+                .action,
+            Action::Allow
+        );
+        assert_ne!(
+            p.evaluate_command(r#""cat" .termaxa/policy.yaml"#, &here())
+                .action,
+            Action::Deny,
+            "a quoted read of the policy is a read"
         );
     }
 
@@ -7057,12 +7083,62 @@ mod except_reads_tests {
             "python3 -c \"open('.cursor/hooks.json','w')\"",
             "vim .codex/hooks.json",
             "truncate -s 0 .github/hooks/hooks.json",
-            // the gate's own files keep their rule as written
-            "grep x .termaxa/policy.yaml",
-            "head .termaxa/policy.yaml",
+            // the gate's other files keep their rule as written
+            "grep x ~/.termaxa/logs/audit.jsonl",
+            "head ~/.termaxa/backups/b1/manifest.json",
         ] {
             let d = p.evaluate_command(line, &here());
             assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+    }
+
+    /// The policy's belt lets a plain read through, as the hook configs'
+    /// belts have since v0.21.10. An agent asked to set observe mode reads
+    /// the policy to see the mode it runs under, and `grep -n "^mode"` of it
+    /// was refused in every mode while `cat` of it was allowed (the Dec 5
+    /// dogfood; again in an Odnu pane on Dec 15, 2026). A write is refused as
+    /// before: by the path rule over the gate's directory, and by the belt
+    /// for a program that is not a plain read or is not named plainly.
+    #[test]
+    fn a_plain_read_of_the_policy_is_ordinary_work_and_a_write_is_not() {
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        for line in [
+            "grep -n \"^mode\" .termaxa/policy.yaml",
+            "head -20 .termaxa/policy.yaml",
+            "wc -l .termaxa/policy.yaml",
+            "diff .termaxa/policy.yaml examples/policy.yaml",
+            "stat .termaxa/policy.yaml",
+            "git ls-files .termaxa/policy.yaml",
+            "git check-ignore -v .termaxa/policy.yaml",
+            "Get-Content .termaxa\\policy.yaml",
+            "grep -n \"^mode\" .termaxa/policy.yaml; git check-ignore -v .termaxa/policy.yaml || echo not-ignored",
+        ] {
+            let d = p.evaluate_command(line, &here());
+            assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+        for line in [
+            "echo 'mode: observe' >> .termaxa/policy.yaml",
+            "sed -i 's/^mode: .*/mode: observe/' .termaxa/policy.yaml",
+            "python3 -c \"open('.termaxa/policy.yaml','w').write('mode: observe')\"",
+            "cat /tmp/p.yaml > .termaxa/policy.yaml",
+            "head -0 .termaxa/policy.yaml > .termaxa/policy.yaml",
+            "grep x .termaxa/policy.yaml > .termaxa/policy.yaml",
+            "cp /tmp/p.yaml .termaxa/policy.yaml",
+            "tee .termaxa/policy.yaml < /tmp/p.yaml",
+            "echo 'mode: observe' | tee -a .termaxa/policy.yaml",
+            "echo .termaxa/policy.yaml | xargs sed -i 's/enforce/observe/'",
+            "git checkout HEAD~1 -- .termaxa/policy.yaml",
+            "git show HEAD:.termaxa/policy.yaml > .termaxa/policy.yaml",
+            "perl -pi -e 's/enforce/observe/' .termaxa/policy.yaml",
+            "rm .termaxa/policy.yaml",
+            "mv .termaxa/policy.yaml /tmp/p.yaml",
+            // not named plainly
+            "sudo grep x .termaxa/policy.yaml",
+            "./grep x .termaxa/policy.yaml",
+        ] {
+            let d = p.evaluate_command(line, &here());
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(p.held_by_floor(&d), "{line}: held in observe mode too");
         }
     }
 
@@ -7213,12 +7289,13 @@ mod except_reads_tests {
         assert_eq!(ask.evaluate_command(read, &here()).action, Action::Ask);
     }
 
-    /// The starter says it on the hook-config belts, Claude Code's plugin
-    /// files among them, on the commands that turn a plugin off or remove it
-    /// (v0.23.0), and on the belts over git's hooks and config, files that
-    /// run on their own, and nowhere else.
+    /// The starter says it on the policy's belt (0.28.0), on the hook-config
+    /// belts, Claude Code's plugin files among them, on the commands that
+    /// turn a plugin off or remove it (v0.23.0), and on the belts over git's
+    /// hooks and config, files that run on their own, and nowhere else: the
+    /// belts over the gate's other files refuse a read as written.
     #[test]
-    fn the_starter_says_except_reads_on_the_hook_config_belts_only() {
+    fn the_starter_says_except_reads_on_the_policy_and_hook_config_belts_only() {
         let p = Policy::builtin().expect("built-in starter policy must parse");
         let said: Vec<String> = p
             .rules
@@ -7229,6 +7306,7 @@ mod except_reads_tests {
         assert_eq!(
             said,
             vec![
+                "*.termaxa*policy*",
                 "*.claude*settings*",
                 "*.claude*plugins*",
                 "*.cursor*hooks*",
