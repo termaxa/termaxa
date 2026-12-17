@@ -331,12 +331,40 @@ fn loop_lines(
                 open[level].1.push(read);
             }
         }
-        let words: Vec<&str> = s.split_whitespace().collect();
-        let lead = words
-            .iter()
-            .take_while(|w| matches!(**w, "then" | "do" | "else" | "!"))
-            .count();
-        match words.get(lead).copied() {
+        let words: Vec<String> = s.split_whitespace().map(str::to_string).collect();
+        // What stands in front of the command: a keyword, `time`, a
+        // subshell's `(`, a function's header, and a group's `{` in front
+        // of a loop, which opens a group its `}` closes (0.28.0: `(for f in
+        // ~/.bashrc; do …; done)`, `f() { for …; }; f` and `! { for …; }`
+        // were not read as loops, and their writes were allowed by `echo *`).
+        let mut lead = 0;
+        while let Some(w) = words.get(lead) {
+            let w = w.trim_start_matches('(');
+            let header = delete::function_header_len(&words, lead);
+            let loop_next = || {
+                words.get(lead + 1).is_some_and(|n| {
+                    matches!(
+                        n.trim_start_matches('('),
+                        "for" | "while" | "until" | "select" | "{" | "!" | "time"
+                    )
+                })
+            };
+            let timed = w == "-p" && lead > 0 && words[lead - 1] == "time";
+            if w.is_empty() || timed || matches!(w, "then" | "do" | "else" | "!" | "time") {
+                lead += 1;
+            } else if header > 0 && words.get(lead + header).map(String::as_str) == Some("{") {
+                lead += header;
+            } else if w == "{" && loop_next() {
+                open[level].2.push(None);
+                lead += 1;
+            } else {
+                break;
+            }
+        }
+        let first = words
+            .get(lead)
+            .map(|w| w.trim_start_matches('(').trim_end_matches(')'));
+        match first {
             Some("done") => {
                 open[level].1.pop();
                 continue;
@@ -1487,6 +1515,9 @@ fn line_names(line: &str, r: &mut Reader) -> Option<(Vec<String>, String)> {
 /// it (`passes_through`). And the name of the command that printed them.
 fn pipeline_names(stages: &[String], r: &mut Reader) -> Option<(Vec<String>, String)> {
     for stage in stages {
+        // A stage that opens a subshell, as written (`(echo x | xargs rm)`):
+        // its command is past the `(`.
+        let stage = stage.trim_start().trim_start_matches(['(', ' ', '\t']);
         let segs = crate::shell::split_segments(stage);
         let [seg] = segs.as_slice() else {
             return None;
