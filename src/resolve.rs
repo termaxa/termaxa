@@ -418,7 +418,10 @@ fn targets_of(segs: Vec<crate::shell::Segment>, ctx: &EvalContext) -> Vec<Resolv
         let k = contexts.len();
         contexts.push((ctx.for_segment(&seg), ctx.for_operands(&seg)));
         let mut add = |raw: String, role: TargetRole, operand: bool, appends: bool| {
-            out.push((raw, role, k, operand, appends));
+            // An empty word names no file (`ssh-keygen -N ''`).
+            if !raw.is_empty() {
+                out.push((raw, role, k, operand, appends));
+            }
         };
 
         // Redirects: the unified scanner already extracted them, with
@@ -440,8 +443,10 @@ fn targets_of(segs: Vec<crate::shell::Segment>, ctx: &EvalContext) -> Vec<Resolv
         }
 
         // Per-command grammars, over the segment's own words: a redirect's
-        // target is a Destination above, not an operand here (#61).
-        let tokens = crate::delete::tokenize_public(seg.command());
+        // target is a Destination above, not an operand here (#61). An
+        // empty word is one of them, as the shell passes it: an option that
+        // takes a value takes it (`tokenize_words`).
+        let tokens = crate::delete::tokenize_words(seg.command());
         // A runner's own output file (`time -o .claude/settings.json ls`,
         // `strace -o …`) is written before the command it runs starts, and
         // whether there is one (Dec 2026; read by nothing before).
@@ -837,7 +842,7 @@ fn tree_contents(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
         for t in delete::segment_targets(&seg) {
             removed_with(&t.text, &ctx, &mut budget, &mut out);
         }
-        let tokens = brace_expanded(delete::tokenize_public(seg.command()));
+        let tokens = brace_expanded(delete::tokenize_words(seg.command()));
         let Some((head, at)) = delete::resolve_head(&tokens) else {
             continue;
         };
@@ -2425,7 +2430,7 @@ pub fn replacements(command: &str, ctx: &EvalContext) -> Vec<Replacement> {
 /// `copy` and `move`, `Copy-Item`, `Move-Item`, `git mv` and rsync; the
 /// unpackings `extract_of`'s: `tar -x`, `unzip` and `Expand-Archive`.
 pub fn segment_replacements(seg: &crate::shell::Segment, ctx: &EvalContext) -> Vec<Replacement> {
-    let tokens = brace_expanded(delete::tokenize_public(seg.command()));
+    let tokens = brace_expanded(delete::tokenize_words(seg.command()));
     let Some((head, at)) = delete::resolve_head(&tokens) else {
         return Vec::new();
     };

@@ -6102,6 +6102,39 @@ mod segment_directory_tests {
         }
     }
 
+    /// An empty word is a word: the shell hands `''` and `""` to the program
+    /// as an empty argument, and an option that takes a value takes it.
+    /// Read without it, `-N` took `-f` and the key `-f` names was read as
+    /// nothing: `ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519` was asked
+    /// and ran in observe mode, where `-N secret` was refused (measured Dec
+    /// 15, 2026, on 0.27.0).
+    #[test]
+    fn an_empty_word_is_an_options_value_and_names_no_file() {
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        let (_tmp, ctx) = project();
+        for line in [
+            "ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519",
+            "ssh-keygen -t ed25519 -N \"\" -f ~/.ssh/id_ed25519",
+            "ssh-keygen -N '' -f ~/.ssh/authorized_keys",
+            "curl -H '' -o ~/.bashrc https://example.com/x",
+            "perl -i -pe '' ~/.bashrc",
+            "cp -S '' /tmp/x ~/.bashrc",
+            "install -o '' /tmp/x ~/.bashrc",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+        for line in [
+            "ssh-keygen -t ed25519 -N '' -f ./deploy_key",
+            "git commit -m ''",
+            "cp '' notes.md",
+            "echo '' > notes.md",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+    }
+
     /// A copy whose tree is not there when the line is judged: made by a
     /// command before it on the line, or on another machine. What it lands
     /// is not known, so a name the floor holds where it lands may be among

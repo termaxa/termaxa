@@ -116,9 +116,7 @@ fn plan_segment(segment: &crate::shell::Segment, cwd: &Path) -> Option<String> {
     // report and the mechanism disagreeing is the bug shape this release
     // keeps finding; found by roadmap 2.2, which is the first caller to ask
     // `plan` about a write.
-    if let Some(paths) =
-        all_overwrite_paths(segment, &tokens, shell.as_deref(), operands.as_deref(), cwd)
-    {
+    if let Some(paths) = all_overwrite_paths(segment, shell.as_deref(), operands.as_deref(), cwd) {
         return Some(format!(
             "copy {} path(s) to .termaxa/backups before they are overwritten",
             paths.len()
@@ -235,14 +233,7 @@ pub fn deleted_copies(command: &str, cwd: &Path) -> Option<Vec<PathBuf>> {
             return Some(copied);
         }
         if tf_state_target(&tokens, shell.as_deref()).is_some()
-            || all_overwrite_paths(
-                &segment,
-                &tokens,
-                shell.as_deref(),
-                operands.as_deref(),
-                cwd,
-            )
-            .is_some()
+            || all_overwrite_paths(&segment, shell.as_deref(), operands.as_deref(), cwd).is_some()
         {
             return Some(Vec::new());
         }
@@ -327,7 +318,7 @@ fn take_segment(
     } else if let Some(state) = tf_state_target(&tokens, shell.as_deref()) {
         backup_files(termaxa_dir, &id, &ts, command, &[state])?
     } else if let Some(paths) =
-        all_overwrite_paths(segment, &tokens, shell.as_deref(), operands.as_deref(), cwd)
+        all_overwrite_paths(segment, shell.as_deref(), operands.as_deref(), cwd)
     {
         backup_files(termaxa_dir, &id, &ts, command, &paths)?
     } else {
@@ -797,6 +788,7 @@ fn option_overwrite_paths(tokens: &[String], cwd: Option<&Path>) -> Option<Vec<P
     }
     let paths: Vec<PathBuf> = written
         .iter()
+        .filter(|p| !p.is_empty())
         .filter_map(|p| resolve_in(p, cwd))
         .filter(|p| p.is_file())
         .collect();
@@ -813,13 +805,16 @@ fn option_overwrite_paths(tokens: &[String], cwd: Option<&Path>) -> Option<Vec<P
 /// command's own operands (`operands`, after git's `-C`).
 fn all_overwrite_paths(
     segment: &crate::shell::Segment,
-    tokens: &[String],
     shell: Option<&Path>,
     operands: Option<&Path>,
     cwd: &Path,
 ) -> Option<Vec<PathBuf>> {
     let mut paths = overwrite_paths_in(&segment.redirects, shell).unwrap_or_default();
-    let more = option_overwrite_paths(tokens, operands)
+    // An option's written file is read over the words as the program gets
+    // them, an empty one among them (`tokenize_words`), as the path rules
+    // read it.
+    let words = crate::delete::tokenize_words(segment.command());
+    let more = option_overwrite_paths(&words, operands)
         .unwrap_or_default()
         .into_iter()
         .chain(replaced_paths(segment, operands, cwd));
