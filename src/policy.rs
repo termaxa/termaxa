@@ -6882,6 +6882,45 @@ mod segment_directory_tests {
         }
     }
 
+    /// A project reached through a link above it, as every temporary
+    /// directory is on macOS (`/var` leads to `/private/var`): the link
+    /// changes no name a rule reads, beside the project either, and a link
+    /// beside the project still leads where it leads. Measured Dec 17, 2026,
+    /// on macOS: `cd .. && rm -rf proj` was refused by the floor's
+    /// `*/.termaxa/*`, read through that link, where Linux and Windows
+    /// refuse it by the starter's `*rm -rf*`.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_above_the_project_changes_no_name_beside_it() {
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        let tmp = crate::testutil::TempTree::new("policy-link-above");
+        tmp.file(
+            "real/proj/.termaxa/policy.yaml",
+            "default: ask\nrules: []\n",
+        );
+        tmp.file("real/proj/.claude/settings.json", "{}\n");
+        tmp.file("real/proj/src/a.rs", "fn main() {}\n");
+        let var = tmp.path().join("var");
+        std::os::unix::fs::symlink(tmp.path().join("real"), &var).unwrap();
+        let proj = var.join("proj");
+        let ctx = crate::resolve::EvalContext::at(&proj);
+        for line in ["cd .. && rm -rf proj", "rm -rf ../proj"] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert_eq!(
+                d.matched_rule.as_deref(),
+                Some("*rm -rf*"),
+                "{line}: {}",
+                d.reason
+            );
+        }
+        // A link beside the project is on the way, and leads where it leads.
+        std::os::unix::fs::symlink(proj.join(".claude"), var.join("side")).unwrap();
+        let d = p.evaluate_command("echo x > ../side/settings.json", &ctx);
+        assert_eq!(d.action, Action::Deny, "{}", d.reason);
+        assert!(d.reason.contains(" -> "), "the link is named: {}", d.reason);
+    }
+
     /// A loop's variable, read as each of the values the loop gives it: the
     /// literal words of a `for`, a pattern's matches, the names a
     /// substitution prints, and the lines a `while read` takes from a pipe

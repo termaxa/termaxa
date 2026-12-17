@@ -700,11 +700,16 @@ fn through_links<'a>(
             || t.as_written.ends_with('/')
             || t.as_written.ends_with('\\');
         // A link on the way, below the project or the home directory: one
-        // above them (`/tmp` on macOS) changes no name a rule reads.
+        // at or above them (`/tmp` and `/var` on macOS, where a temporary
+        // directory is) changes no name a rule reads, on the way to a path
+        // beside them too: the project's own name from its parent.
         let mut on_the_way = false;
         let mut cur: Option<&std::path::Path> = if follows_last { Some(p) } else { p.parent() };
         while let Some(c) = cur {
-            if stops.iter().any(|s| s == c) || c.parent().is_none() {
+            let at_one = stops.iter().any(|s| s == c);
+            let above_one =
+                stops.iter().any(|s| s.starts_with(c)) && !stops.iter().any(|s| c.starts_with(s));
+            if at_one || above_one || c.parent().is_none() {
                 break;
             }
             if is_link(c) {
