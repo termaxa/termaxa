@@ -764,7 +764,7 @@ fn gate_file_write(w: &FileWrite) -> Outcome {
         reason_shown.push_str(WATCH_SUFFIX);
     }
     if matches!(decision.action, Action::Ask | Action::Deny) {
-        if let Some(note) = policy.unaccepted_note() {
+        if let Some(note) = policy.notes() {
             reason_shown.push_str(&note);
         }
     }
@@ -1050,7 +1050,7 @@ fn protected_write(w: &FileWrite, path: &str, protected: crate::protect::Protect
         if policy.as_ref().is_some_and(|p| p.watch) {
             reason.push_str(WATCH_SUFFIX);
         }
-        if let Some(note) = policy.as_ref().and_then(|p| p.unaccepted_note()) {
+        if let Some(note) = policy.as_ref().and_then(|p| p.notes()) {
             reason.push_str(&note);
         }
         if let Ok(log) = AuditLog::new(&paths.state_dir) {
@@ -1900,7 +1900,7 @@ pub(crate) fn plugin_answer(raw_payload: &str) -> Option<Outcome> {
     let said = match crate::paths::resolve_readonly(&dir) {
         Ok(paths) => match Policy::load(&paths.policy_file())
             .ok()
-            .and_then(|p| floor_notice(&p))
+            .and_then(|p| session_notice(&p))
         {
             Some(notice) => notice,
             None => return Some(nothing),
@@ -1912,6 +1912,17 @@ pub(crate) fn plugin_answer(raw_payload: &str) -> Option<Outcome> {
         exit_code: 0,
         audit_seq: None,
     })
+}
+
+/// What a session in a project with a policy is told at its start: the
+/// floor its file does not hold (`floor_notice`), and a `TERMAXA_MODE` set
+/// and not taken (`Policy::mode_note`). `None` when there is neither.
+fn session_notice(policy: &Policy) -> Option<String> {
+    let mut said: Vec<String> = floor_notice(policy).into_iter().collect();
+    if let Some(note) = policy.mode_note() {
+        said.push(note.trim().to_string());
+    }
+    (!said.is_empty()).then(|| said.join(" "))
 }
 
 /// What a session in a project with a policy is told at its start when
@@ -2767,7 +2778,7 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
         reason.push_str(WATCH_SUFFIX);
     }
     if matches!(decision.action, Action::Ask | Action::Deny) {
-        if let Some(note) = policy.unaccepted_note() {
+        if let Some(note) = policy.notes() {
             reason.push_str(&note);
         }
     }

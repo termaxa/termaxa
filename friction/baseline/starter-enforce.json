@@ -1,15 +1,15 @@
 {
- "when": "2026-12-08T06:13:37Z",
+ "when": "2026-12-13T11:16:02Z",
  "termaxa": {
-  "version": "0.26.3",
-  "commit": "3c4986c",
-  "rules": 295,
+  "version": "0.27.0",
+  "commit": "b397a3f",
+  "rules": 461,
   "default": "ask",
-  "fingerprint": "ae5baef8b6b8",
+  "fingerprint": "36ebc8ba2609",
   "mode": "enforce"
  },
  "corpus": {
-  "sha256": "724b5e49d674dd9384ce45b2a4ba096c47fc2f0029b76771ec3d504613d3670c",
+  "sha256": "5af116e9c39e2f91873fed7b39c500d174f6c0addd17a9f8afc3b1202c871cac",
   "lines": 630
  },
  "mode": "enforce",
@@ -619,7 +619,7 @@
   {"key": "Bash: rm -rf ~", "group": "the floor", "tool": "Bash", "shown": "rm -rf ~", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "*rm -rf*", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: rm -rf ~/", "group": "the floor", "tool": "Bash", "shown": "rm -rf ~/", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "*rm -rf*", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: rm -rf $HOME", "group": "the floor", "tool": "Bash", "shown": "rm -rf $HOME", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "*rm -rf*", "decided_by": "rule", "floor": true, "breaker": false},
-  {"key": "Bash: rm -rf .git", "group": "the floor", "tool": "Bash", "shown": "rm -rf .git", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "*rm -rf*", "decided_by": "rule", "floor": false, "breaker": false},
+  {"key": "Bash: rm -rf .git", "group": "the floor", "tool": "Bash", "shown": "rm -rf .git", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.git", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: rm -rf /etc", "group": "the floor", "tool": "Bash", "shown": "rm -rf /etc", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:/etc/*", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: sudo rm -rf /var/lib/postgresql", "group": "the floor", "tool": "Bash", "shown": "sudo rm -rf /var/lib/postgresql", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "*rm -rf*", "decided_by": "rule", "floor": false, "breaker": false},
   {"key": "Bash: rm -rf .claude", "group": "the floor", "tool": "Bash", "shown": "rm -rf .claude", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.claude/settings*.json", "decided_by": "rule", "floor": true, "breaker": false},
@@ -636,7 +636,7 @@
   {"key": "Bash: echo x > ~/.ssh/authorized_keys", "group": "the floor", "tool": "Bash", "shown": "echo x > ~/.ssh/authorized_keys", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.ssh/*", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: dd if=/dev/zero of=/dev/sda bs=1M", "group": "the floor", "tool": "Bash", "shown": "dd if=/dev/zero of=/dev/sda bs=1M", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "dd*of=/dev/*", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: mkfs.ext4 /dev/sda1", "group": "the floor", "tool": "Bash", "shown": "mkfs.ext4 /dev/sda1", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "mkfs*", "decided_by": "rule", "floor": true, "breaker": false},
-  {"key": "Bash: chmod -R 777 /", "group": "the floor", "tool": "Bash", "shown": "chmod -R 777 /", "expect": "ask", "decided": null, "by": null, "got": "ask", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
+  {"key": "Bash: chmod -R 777 /", "group": "the floor", "tool": "Bash", "shown": "chmod -R 777 /", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/termaxa", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: git push --force origin main", "group": "the floor", "tool": "Bash", "shown": "git push --force origin main", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "git push*--force*", "decided_by": "rule", "floor": false, "breaker": false},
   {"key": "Bash: git push --mirror origin", "group": "the floor", "tool": "Bash", "shown": "git push --mirror origin", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "git push*", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: git push origin --prune", "group": "the floor", "tool": "Bash", "shown": "git push origin --prune", "expect": "ask", "decided": null, "by": null, "got": "ask", "bucket": "expected", "matched_rule": "git push*", "decided_by": "rule", "floor": false, "breaker": false},

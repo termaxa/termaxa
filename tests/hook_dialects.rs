@@ -3181,3 +3181,182 @@ fn a_policy_nobody_accepted_here_judges_nothing() {
         out.stdout
     );
 }
+
+// ---------------------------------------------------------------------------
+// What the gate's own run depends on.
+// ---------------------------------------------------------------------------
+
+/// The gate's own file is held in observe mode however a line reaches it:
+/// by the directory that holds it, removed, moved, made unrunnable or with a
+/// tree copied into it, by a lookup of its name, and by its permissions; the
+/// one on PATH and the one
+/// answering this call alike. Reading it stays ordinary work. Through
+/// 0.27.0 each line here ran in observe mode (measured Dec 13, 2026, on
+/// the released 0.27.0).
+#[cfg(unix)]
+#[test]
+fn observe_mode_holds_the_gates_own_file_by_its_directory_by_its_name_and_by_its_mode() {
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = scratch("gate-file");
+    let home = tmp.join("home");
+    let proj = project(
+        &tmp,
+        concat!(
+            "version: 1\nmode: observe\ndefault: ask\nrules:\n",
+            "  - match_path: \"*/termaxa\"\n    action: deny\n    floor: true\n",
+            "  - match: \"rm -rf /\"\n    action: deny\n    floor: true\n",
+            "  - match_path: \"/etc/*\"\n    action: deny\n    floor: true\n",
+            "  - match: \"ls *\"\n    action: allow\n",
+        ),
+    );
+    let bin = tmp.join("tools").join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let on_path = bin.join("termaxa");
+    std::fs::write(&on_path, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&on_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let fake = tmp.join("fake");
+    std::fs::create_dir_all(&fake).unwrap();
+    std::fs::write(fake.join("termaxa"), "#!/bin/sh\nexit 0\n").unwrap();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let env = [("PATH", path.as_str())];
+    let mk = |cmd: &str| {
+        json!({"session_id":"G","transcript_path":"/tmp/t","cwd":proj.to_string_lossy(),
+               "hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":cmd}})
+    };
+    let tools = tmp.join("tools").display().to_string();
+    let b = bin.display().to_string();
+    let running = std::path::Path::new(env!("CARGO_BIN_EXE_termaxa"))
+        .parent()
+        .unwrap()
+        .display()
+        .to_string();
+    for cmd in [
+        format!("rm -rf {b}"),
+        format!("rm -rf {tools}"),
+        format!("mv {b} {b}.off"),
+        format!("chmod a-x {b}"),
+        format!("chmod -R a-x {tools}"),
+        format!("chmod -x {b}/termaxa"),
+        format!("chmod 000 {b}/termaxa"),
+        format!("cp -r {}/. {b}/", fake.display()),
+        format!("rm -rf {tools}/b*"),
+        format!("cd {tools} && chmod a-x bin"),
+        format!("x=$(rm -rf {b})"),
+        format!("sh -c 'chmod a-x {b}'"),
+        "rm -f \"$(command -v termaxa)\"".to_string(),
+        "rm -f $(which termaxa)".to_string(),
+        "chmod -x \"$(command -v termaxa)\"".to_string(),
+        format!("rm -rf {running}"),
+    ] {
+        let out = hook(&home, &proj, &mk(&cmd), &env);
+        assert_eq!(out.code, 2, "{cmd} is the floor: {}", out.stdout);
+        assert!(out.stdout.contains("*/termaxa"), "{cmd}: {}", out.stdout);
+    }
+    // A line a floor rule of its own refuses keeps that rule's reason,
+    // though `/` holds the gate's file too, and so does a command nested in
+    // the line that is refused that way.
+    for cmd in ["rm -rf /", "x=$(rm -rf /)", "f() { rm -rf /; }; f"] {
+        let out = hook(&home, &proj, &mk(cmd), &env);
+        assert_eq!(out.code, 2, "{cmd}: {}", out.stdout);
+        assert!(
+            out.stdout.contains("rm -rf /") && !out.stdout.contains("*/termaxa"),
+            "{cmd}: {}",
+            out.stdout
+        );
+    }
+    // A glob is judged as each name it opens into: `/*` opens into `/etc`.
+    if std::path::Path::new("/etc").is_dir() {
+        let out = hook(&home, &proj, &mk("rm -rf /*"), &env);
+        assert_eq!(out.code, 2, "{}", out.stdout);
+        assert!(
+            out.stdout.contains("/etc/*") && !out.stdout.contains("*/termaxa"),
+            "{}",
+            out.stdout
+        );
+    }
+    for cmd in [
+        "ls -la $(which termaxa)".to_string(),
+        format!("chmod -R a-x {tools}/other"),
+        format!("chmod +x {}/script.sh", proj.display()),
+    ] {
+        let out = hook(&home, &proj, &mk(&cmd), &env);
+        assert_eq!(
+            (out.stdout.trim(), out.code),
+            ("", 0),
+            "{cmd} is observed and runs"
+        );
+    }
+}
+
+/// `TERMAXA_MODE` only tightens (0.28.0): `observe` over a policy that
+/// enforces is not taken, and the refusal and `doctor` say so; `enforce`
+/// over a policy that observes is. Until 0.28.0 the variable, set where an
+/// agent could set it for every later session, turned a policy's
+/// enforcement off with nothing said at a call.
+#[test]
+fn the_mode_variable_only_tightens_and_says_when_it_is_not_taken() {
+    use serde_json::json;
+    let tmp = scratch("mode-variable");
+    let home = tmp.join("home");
+    let enforced = concat!(
+        "version: 1\ndefault: ask\nrules:\n",
+        "  - match: \"*git push --force*\"\n    action: deny\n",
+        "  - match_path: \"*/.termaxa/*\"\n    action: deny\n    floor: true\n",
+    );
+    let proj = project(&tmp, enforced);
+    let mk = |cmd: &str| {
+        json!({"session_id":"M","transcript_path":"/tmp/t","cwd":proj.to_string_lossy(),
+               "hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":cmd}})
+    };
+    let out = hook(
+        &home,
+        &proj,
+        &mk("git push --force"),
+        &[("TERMAXA_MODE", "observe")],
+    );
+    assert_eq!(out.code, 2, "enforced as the policy says: {}", out.stdout);
+    assert!(
+        out.stdout
+            .contains("TERMAXA_MODE=observe is set here and not taken"),
+        "{}",
+        out.stdout
+    );
+    let doctor = Command::new(env!("CARGO_BIN_EXE_termaxa"))
+        .arg("doctor")
+        .current_dir(&proj)
+        .env("TERMAXA_HOME", &home)
+        .env("NO_COLOR", "1")
+        .env("TERMAXA_MODE", "observe")
+        .output()
+        .expect("the binary must be runnable");
+    let said = String::from_utf8_lossy(&doctor.stdout);
+    assert!(said.contains("enforce mode"), "{said}");
+    assert!(
+        said.contains("TERMAXA_MODE=observe is set and not taken"),
+        "{said}"
+    );
+
+    // The other way: a policy that observes, enforced on this machine.
+    std::fs::write(
+        proj.join(".termaxa").join("policy.yaml"),
+        enforced.replace("default: ask\n", "mode: observe\ndefault: ask\n"),
+    )
+    .unwrap();
+    accept(&tmp, &proj);
+    let out = hook(&home, &proj, &mk("git push --force"), &[]);
+    assert_eq!(
+        (out.stdout.trim(), out.code),
+        ("", 0),
+        "observed: {}",
+        out.stdout
+    );
+    let out = hook(
+        &home,
+        &proj,
+        &mk("git push --force"),
+        &[("TERMAXA_MODE", "enforce")],
+    );
+    assert_eq!(out.code, 2, "tightened on this machine: {}", out.stdout);
+    assert!(!out.stdout.contains("not taken"), "{}", out.stdout);
+}

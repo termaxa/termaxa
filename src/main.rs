@@ -359,7 +359,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
                 // has accepted it, the starter until then.
                 Some(p) => {
                     let policy = Policy::load_accepted(&p.policy_file(), &p.state_dir)?;
-                    if let Some(note) = policy.unaccepted_note() {
+                    if let Some(note) = policy.notes() {
                         eprintln!("{}\n", ui::dim(&format!("ℹ{note}")));
                     }
                     (policy, p.state_dir.clone())

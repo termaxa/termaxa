@@ -654,6 +654,9 @@ pub enum ModeSource {
     Default,
     PolicyFile,
     Environment,
+    /// `TERMAXA_MODE=observe` was set and not taken: the variable only
+    /// tightens (0.28.0), so the policy file's enforcement stands.
+    EnvironmentNotTaken,
     /// No policy in the project: a plugin's hook is watching it.
     NoPolicy,
 }
@@ -1048,8 +1051,14 @@ impl Policy {
                 // A stash keeps what it takes, so a rule that guards a
                 // file's contents is not asked; a rule on the floor is,
                 // because the tree a stash leaves has the hook config as
-                // committed (`TargetRole::Stashed`).
-                if t.role == crate::resolve::TargetRole::Stashed && !rule.floor {
+                // committed (`TargetRole::Stashed`). A permission change
+                // keeps what the file holds too, and a gate that cannot be
+                // run is gone all the same (`TargetRole::Changed`).
+                if matches!(
+                    t.role,
+                    crate::resolve::TargetRole::Stashed | crate::resolve::TargetRole::Changed
+                ) && !rule.floor
+                {
                     continue;
                 }
                 // A resolved target by its path; one in a directory the
@@ -1212,6 +1221,29 @@ impl Policy {
                 p.display()
             )
         })
+    }
+
+    /// What a refusal or an ask adds while `TERMAXA_MODE=observe` is set
+    /// and not taken (`ModeSource::EnvironmentNotTaken`): someone who
+    /// observed that way until 0.28.0 is told why the gate asks now.
+    pub fn mode_note(&self) -> Option<String> {
+        (self.effective_mode().1 == ModeSource::EnvironmentNotTaken).then(|| {
+            " TERMAXA_MODE=observe is set here and not taken: since 0.28.0 the \
+             variable only tightens, and `mode: observe` in the policy, accepted with \
+             `termaxa accept`, is how to observe."
+                .to_string()
+        })
+    }
+
+    /// What a refusal or an ask adds about how it was judged: the starter
+    /// in place of a policy nobody accepted here, and a `TERMAXA_MODE` not
+    /// taken.
+    pub fn notes(&self) -> Option<String> {
+        let notes: String = [self.unaccepted_note(), self.mode_note()]
+            .into_iter()
+            .flatten()
+            .collect();
+        (!notes.is_empty()).then_some(notes)
     }
 
     /// Take the floor built into Termaxa (decided Dec 9, 2026): each floor
@@ -1396,10 +1428,14 @@ impl Policy {
     /// MOST DANGEROUS segment govern the combined verdict (deny > ask > allow).
     /// Closes the v0.6.1 field-report bypass where `git status && <anything>`
     /// rode the `git status*` wildcard.
-    /// The mode in force: `TERMAXA_MODE` (`observe` or `enforce`) over the
-    /// policy file's `mode`, over the default. Observe mode needs a floor to
-    /// stand on: a policy with no `floor: true` rule (one written before
-    /// v0.20, say) is enforced regardless, and `doctor` says why.
+    /// The mode in force: the policy file's `mode`, over the default, and
+    /// `TERMAXA_MODE=enforce` over a file's `observe`. The variable only
+    /// tightens (0.28.0): set for every later session where an agent can
+    /// set it (a harness's env file, the operating system's environment),
+    /// `observe` turned a policy's enforcement off with nothing said at a
+    /// call. Observe mode needs a floor to stand on: a policy with no
+    /// `floor: true` rule (one written before v0.20, say) is enforced
+    /// regardless, and `doctor` says why.
     pub fn effective_mode(&self) -> (Mode, ModeSource) {
         self.effective_mode_with(MODE_ENVIRONMENT.get().and_then(|v| v.as_deref()))
     }
@@ -1418,9 +1454,9 @@ impl Policy {
             .map(|v| v.trim().to_ascii_lowercase())
             .as_deref()
         {
-            Some("observe") => (Mode::Observe, ModeSource::Environment),
             Some("enforce") => (Mode::Enforce, ModeSource::Environment),
             _ if self.mode == Mode::Observe => (Mode::Observe, ModeSource::PolicyFile),
+            Some("observe") => (Mode::Enforce, ModeSource::EnvironmentNotTaken),
             _ => (Mode::Enforce, ModeSource::Default),
         };
         // A policy that asks for observe mode with no floor of its own is
@@ -2460,13 +2496,29 @@ impl Policy {
         // lands there and what it takes with it are targets for the path
         // rules too (`resolve::command_contents`).
         let contents = crate::resolve::command_contents(command, ctx);
-        let path_hit = if contents.is_empty() {
-            self.path_rule_for(&targets)
-        } else {
-            let mut all = targets.clone();
-            all.extend(contents);
-            self.path_rule_for(&all)
-        };
+        // The gate's own files that a line reaches without naming them (a
+        // directory that holds one, a lookup of its name) are asked about
+        // last: a line a floor rule of its own refuses keeps that rule's
+        // reason, so `rm -rf /` is still a delete from the filesystem root
+        // and not the gate's file that `/` holds (0.28.0).
+        let gate = crate::delete::gate_files();
+        let (by_gate, contents): (Vec<_>, Vec<_>) = contents.into_iter().partition(|t| {
+            t.resolved.as_ref().is_some_and(|p| gate.contains(p))
+                && !targets.iter().any(|n| n.resolved == t.resolved)
+        });
+        let mut all = targets.clone();
+        all.extend(contents);
+        let mut path_hit = self.path_rule_for(&all);
+        let floor_refuses = best.is_some_and(|(_, r)| r.action == Action::Deny && r.floor);
+        if !by_gate.is_empty()
+            && !floor_refuses
+            && !path_hit
+                .as_ref()
+                .is_some_and(|(_, r, _, _)| r.action == Action::Deny)
+        {
+            all.extend(by_gate);
+            path_hit = self.path_rule_for(&all);
+        }
 
         // An unresolved target carrying a sensitive shape fails closed. NOT a
         // short-circuit: it enters the same most-severe-wins tournament as
@@ -2479,9 +2531,13 @@ impl Policy {
         // path as a destination, or under `mv` or `rm`, still is. Max
         // Petrusenko's field report (Oct 9, 2026): 24% of his denies were
         // this refusal, and its reason called the source the "target".
+        // A permission change is asked about by the floor's path rules alone
+        // (`TargetRole::Changed`), and so is not refused here either.
         let shape_deny = targets.iter().find(|t| {
-            t.role != crate::resolve::TargetRole::Source
-                && t.is_unresolved()
+            !matches!(
+                t.role,
+                crate::resolve::TargetRole::Source | crate::resolve::TargetRole::Changed
+            ) && t.is_unresolved()
                 && !t.shapes.is_empty()
         });
 
@@ -7096,18 +7152,60 @@ mod watching_tests {
         assert_eq!(starter.mode_label(Mode::Enforce), "enforce");
     }
 
+    /// A permission change is judged by the floor's path rules alone
+    /// (`TargetRole::Changed`, 0.28.0): a rule that guards what a file
+    /// holds has nothing to say about `chmod`, and the floor's rule on the
+    /// gate's own file does. A variable in the path is not refused for
+    /// itself, as a write's is.
+    #[test]
+    fn a_permission_change_is_judged_by_the_floors_path_rules_alone() {
+        let p: Policy = serde_yaml::from_str(concat!(
+            "version: 1\ndefault: ask\nrules:\n",
+            "  - match_path: \"*/.env\"\n    action: deny\n",
+            "  - match_path: \"*/termaxa\"\n    action: deny\n    floor: true\n",
+        ))
+        .unwrap();
+        let tmp = crate::testutil::TempTree::new("policy-changed");
+        let ctx = crate::resolve::EvalContext::at(tmp.path());
+        let d = p.evaluate_command("chmod 600 .env", &ctx);
+        assert_eq!(d.action, Action::Ask, "{}", d.reason);
+        let d = p.evaluate_command("chmod -x bin/termaxa", &ctx);
+        assert_eq!(d.action, Action::Deny, "{}", d.reason);
+        assert!(
+            d.reason.contains("(its permissions changed)"),
+            "{}",
+            d.reason
+        );
+        let d = p.evaluate_command("chmod +x $HOME/bin/tool", &ctx);
+        assert_eq!(d.action, Action::Ask, "{}", d.reason);
+        let d = p.evaluate_command("cp x $HOME/bin/tool", &ctx);
+        assert_eq!(
+            d.action,
+            Action::Deny,
+            "a write's variable still is: {}",
+            d.reason
+        );
+        let d = p.evaluate_command("echo x > .env", &ctx);
+        assert_eq!(d.action, Action::Deny, "{}", d.reason);
+    }
+
     /// `TERMAXA_MODE` reaches a judgement only as a value passed in
-    /// (decision #102); `main` reads it once. A policy with a floor goes
-    /// either way by it, one with no floor is enforced whatever it says, and
-    /// a watched project ignores it. The suite's own proof is run with
-    /// `TERMAXA_MODE=observe` exported: six hook tests failed that way while
-    /// `effective_mode` read the variable itself.
+    /// (decision #102); `main` reads it once. It only tightens (0.28.0):
+    /// `enforce` over a file's `observe`, and `observe` over enforcement is
+    /// not taken, and says so. A policy with no floor is enforced whatever
+    /// it says, and a watched project ignores the variable. The suite's own
+    /// proof is run with `TERMAXA_MODE=observe` exported: six hook tests
+    /// failed that way while `effective_mode` read the variable itself.
     #[test]
     fn the_mode_comes_from_the_value_passed_in() {
         let starter = Policy::builtin().unwrap();
         assert!(matches!(
             starter.effective_mode_with(Some("observe")),
-            (Mode::Observe, ModeSource::Environment)
+            (Mode::Enforce, ModeSource::EnvironmentNotTaken)
+        ));
+        assert!(matches!(
+            starter.effective_mode_with(Some(" Observe ")),
+            (Mode::Enforce, ModeSource::EnvironmentNotTaken)
         ));
         assert!(matches!(
             starter.effective_mode_with(Some(" Enforce ")),
@@ -7128,14 +7226,19 @@ mod watching_tests {
             (Mode::Observe, ModeSource::PolicyFile)
         ));
         assert!(matches!(
+            observed.effective_mode_with(Some("observe")),
+            (Mode::Observe, ModeSource::PolicyFile)
+        ));
+        assert!(matches!(
             observed.effective_mode_with(Some("enforce")),
             (Mode::Enforce, ModeSource::Environment)
         ));
         let mut floorless = Policy::builtin().unwrap();
         floorless.rules.retain(|r| !r.floor);
+        floorless.mode = Mode::Observe;
         assert!(matches!(
-            floorless.effective_mode_with(Some("observe")),
-            (Mode::Enforce, ModeSource::Environment)
+            floorless.effective_mode_with(None),
+            (Mode::Enforce, ModeSource::PolicyFile)
         ));
         let watching = Policy::watching().unwrap();
         assert!(matches!(
@@ -7308,7 +7411,7 @@ mod moved_directory_tests {
             "cat \"$CLAUDE_CONFIG_DIR/settings.json\"".to_string(),
             format!("wc -l {x}/hooks.json"),
             format!("touch {c}/notes.md"),
-            format!("chmod 644 {x}/config.toml"),
+            format!("chmod 644 {x}/notes.md"),
             "echo $CLAUDE_CONFIG_DIR".to_string(),
         ] {
             let d = p.evaluate_command(&line, &here());

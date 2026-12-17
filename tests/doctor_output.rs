@@ -330,12 +330,16 @@ fn a_live_hook_over_a_policy_that_denies_nothing_is_flagged() {
     // Live means "answered when doctor invoked it", which is not the same as
     // "will stop anything". A green tick over a policy that denies nothing is
     // worth one more line. With the floor built into Termaxa, a policy
-    // denies `rm -rf /` unless it turns that rule of the floor off.
+    // denies `rm -rf /` unless it turns that rule of the floor off, and
+    // since 0.28.0 the rules on the gate's own file, which `/` holds.
     let tmp = scratch("permissive");
     let bin = controlled_path(&tmp);
     let proj = project(
         &tmp,
-        "version: 1\ndefault: allow\nrules: []\nfloor_off: [\"rm -rf /\"]\n",
+        concat!(
+            "version: 1\ndefault: allow\nrules: []\n",
+            "floor_off: [\"rm -rf /\", \"path:*/termaxa\", \"path:*/termaxa.exe\"]\n",
+        ),
     );
     wire_claude(&proj);
 

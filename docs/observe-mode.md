@@ -1,9 +1,18 @@
 # Observe mode
 
-`mode: observe` in `.termaxa/policy.yaml` (or `TERMAXA_MODE=observe` on one
-machine) makes the gate record what enforcement would have done without
-interrupting execution, except for a floor it cannot lower. The default is
-`enforce`. Observe mode applies in the hook and in `termaxa run`.
+`mode: observe` in `.termaxa/policy.yaml` makes the gate record what
+enforcement would have done without interrupting execution, except for a
+floor it cannot lower. The default is `enforce`. Observe mode applies in the
+hook and in `termaxa run`.
+
+`TERMAXA_MODE=enforce` tightens a policy's `observe` on one machine. Until
+0.28.0, `TERMAXA_MODE=observe` loosened a policy's enforcement the same way;
+since 0.28.0 the variable only tightens. An agent could set it for every
+later session in places the gate reads nothing of (a harness's env file, the
+operating system's own environment), and a policy that said `enforce` then
+observed with nothing said at a call. A refusal or an ask, `termaxa doctor`
+and a plugin's line at a session's start say when the variable is set and
+not taken.
 
 ## What runs
 
@@ -172,7 +181,7 @@ that flag a project with no policy is watched:
   observe mode, whatever `TERMAXA_MODE` says. Nobody chose that policy, so
   nothing on the machine turns it into one that asks and refuses.
 - The floor above is what is refused, all three parts of it, with the
-  starter's 195 rules as the first. A refusal ends by saying that the
+  starter's 247 rules as the first. A refusal ends by saying that the
   project is watched by the built-in starter and that `termaxa init` writes
   a policy. The gate's own files are on that floor, so a session cannot
   write the policy, or the hook registration, that would end the watching.
@@ -302,7 +311,8 @@ shows the lines themselves, and since v0.22.0 marks a verdict that was not
 enforced (`→ observed, not enforced`, or `→ watched, not enforced`), since
 the mark beside it is the verdict's and the command ran. `termaxa doctor`
 names the mode in force, where it came from (the policy file,
-`TERMAXA_MODE`, or the default) and the floor-rule count.
+`TERMAXA_MODE=enforce`, or the default), a `TERMAXA_MODE=observe` it did not
+take, and the floor-rule count.
 
 The report's `Asks` line counts the asks that were put to somebody. Until
 v0.22.0 it counted an observed ask as well, and took that command's own

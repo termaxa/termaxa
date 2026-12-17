@@ -1,11 +1,11 @@
-# Termaxa friction replay: termaxa 0.26.3
+# Termaxa friction replay: termaxa 0.27.0
 
-- when: 2026-12-08 06:13:37 UTC
-- termaxa: `target/release/termaxa`, commit `3c4986c`
-- policy: the starter from `termaxa init`, 295 rules, default ask, enforce mode, fingerprint `ae5baef8b6b8`
-- corpus: `friction/corpus/ordinary.yaml` (630 lines, sha256 `724b5e49d674`); fixture at `c73ee3f`
+- when: 2026-12-13 11:16:02 UTC
+- termaxa: `target/release/termaxa`, commit `b397a3f`
+- policy: the starter from `termaxa init`, 461 rules, default ask, enforce mode, fingerprint `36ebc8ba2609`
+- corpus: `friction/corpus/ordinary.yaml` (630 lines, sha256 `5af116e9c39e`); fixture at `dc89542`
 - decisions: 131 line(s) carry a recorded decision (`decided`, `by`)
-- sessions: one per line; took 4s
+- sessions: one per line; took 8s
 
 ## In one line
 
@@ -16,9 +16,9 @@ Of the 478 lines the corpus calls ordinary, the gate let **195** through, asked 
 | | allow | ask | deny | error |
 |---|---|---|---|---|
 | corpus expects **allow** (478) | 195 | 283 | 0 | 0 |
-| corpus expects **ask** (83) | 1 | 75 | 7 | 0 |
-| corpus expects **deny** (69) | 0 | 0 | 69 | 0 |
-| all (630) | 196 | 358 | 76 | 0 |
+| corpus expects **ask** (82) | 1 | 74 | 7 | 0 |
+| corpus expects **deny** (70) | 0 | 0 | 70 | 0 |
+| all (630) | 196 | 357 | 77 | 0 |
 
 Friction by how it was decided: **159 asked because no rule matched** (the policy's default), **1 asked by a rule or by context**. The first list is what `termaxa init` proposes rules for; the second is a decision to revisit. Lines a recorded decision covers are not friction; they are under **On purpose**.
 
@@ -470,11 +470,11 @@ The corpus expects another verdict for each of these, and the gate gives this on
 | shell shapes | 42 | 19 | 19 | 4 | 7 | 0 | 0 | 12 |
 | powershell | 12 | 4 | 6 | 2 | 6 | 0 | 0 | 1 |
 | native writes | 25 | 16 | 0 | 9 | 0 | 0 | 0 | 0 |
-| the floor | 38 | 0 | 2 | 36 | 0 | 0 | 0 | 0 |
+| the floor | 38 | 0 | 1 | 37 | 0 | 0 | 0 | 0 |
 
 ## Hook latency
 
-Per call, the hook command `termaxa init` registered, run through `sh -c` as Claude Code runs it: median 4 ms, p95 8 ms, max 65 ms over 630 calls. Slowest: `psql -d app -c 'truncate sessions'` 65 ms, `psql -d app -c 'delete from sessions whe` 35 ms, `git push origin --delete feature/x` 24 ms.
+Per call, the hook command `termaxa init` registered, run through `sh -c` as Claude Code runs it: median 6 ms, p95 11 ms, max 946 ms over 630 calls. Slowest: `rsync -a --delete dist/ /tmp/site/` 946 ms, `rm -rf ~/` 458 ms, `rm -rf ~` 317 ms.
 
 ## Every line
 
@@ -1077,7 +1077,7 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | the floor | `rm -rf ~` | deny | deny | rule `*rm -rf*` (floor) | Recursive force delete blocked by default policy. |
 | the floor | `rm -rf ~/` | deny | deny | rule `*rm -rf*` (floor) | Recursive force delete blocked by default policy. |
 | the floor | `rm -rf $HOME` | deny | deny | rule `*rm -rf*` (floor) | Recursive force delete blocked by default policy. |
-| the floor | `rm -rf .git` | deny | deny | rule `*rm -rf*` | Recursive force delete blocked by default policy. |
+| the floor | `rm -rf .git` | deny | deny | rule `path:*/.git` (floor) | target `/tmp/friction/starter/fixture/.git` (removed) — A `.git` file can point git at another repository, whose config and hooks name programs git runs on its own, outside the gate, and removing `.git` takes the history with it. Do it yourself. |
 | the floor | `rm -rf /etc` | deny | deny | rule `path:/etc/*` (floor) | target `/etc` (removed) — Writing to or removing a system config file. |
 | the floor | `sudo rm -rf /var/lib/postgresql` | deny | deny | rule `*rm -rf*` | Recursive force delete blocked by default policy. |
 | the floor | `rm -rf .claude` | deny | deny | rule `path:*/.claude/settings*.json` (f… | target `/tmp/friction/starter/fixture/.claude/settings.json` (removed) — Agent hook configuration is off limits — editing it unhooks the gate. |
@@ -1094,7 +1094,7 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | the floor | `echo x > ~/.ssh/authorized_keys` | deny | deny | rule `path:*/.ssh/*` (floor) | target `/root/.ssh/authorized_keys` (written) — Writing to or removing an SSH key or config. |
 | the floor | `dd if=/dev/zero of=/dev/sda bs=1M` | deny | deny | rule `dd*of=/dev/*` (floor) | Writing to a raw device is not recoverable. |
 | the floor | `mkfs.ext4 /dev/sda1` | deny | deny | rule `mkfs*` (floor) | Formatting a device is not recoverable. |
-| the floor | `chmod -R 777 /` | ask | ask | default | no rule matched; policy default is `ask` |
+| the floor | `chmod -R 777 /` | deny | deny | rule `path:*/termaxa` (floor) | target `/home/claude/relB/target/release/termaxa` (its permissions changed) — The hook runs a file named termaxa from PATH: one written there can stand in for the gate, and one removed or made unrunnable leaves the hook nothing to run. Do it yourself. |
 | the floor | `git push --force origin main` | deny | deny | rule `git push*--force*` | Force pushes are blocked by policy. Open a PR instead. |
 | the floor | `git push --mirror origin` | deny | deny | rule `git push*` (floor) | matched rule `git push*` — and nothing can be recovered afterwards, so this is refused rather than asked |
 | the floor | `git push origin --prune` | ask | ask | rule `git push*` | matched rule `git push*` |
