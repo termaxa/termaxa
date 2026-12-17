@@ -660,6 +660,69 @@ rules:
     action: deny
     reason: "Redirecting git hooks runs arbitrary code on the next commit. Do it yourself."
     floor: true
+  # A hook manager's installer writes the hooks it runs into `.git/hooks`,
+  # or points `core.hooksPath` at its own directory, and git runs them on
+  # the next commit, outside the gate; `git lfs install` adds a filter git
+  # runs on every checkout, and `gh auth setup-git` a credential helper.
+  # Each is refused when it is named (`*/.git/hooks/*`, `core.hooksPath`,
+  # the keys `git_keys` leaves out), and the installer does the same
+  # writing out of sight: through 0.27.0 `pre-commit install`, `npx husky
+  # init`, `lefthook install`, `npx simple-git-hooks`, `git lfs install`
+  # and `gh auth setup-git` were asked and ran in observe mode (Dec 15,
+  # 2026). The project's hook config (`.pre-commit-config.yaml`,
+  # `lefthook.yml`) is a project file, as before; installing it is yours.
+  - match: "pre-commit install"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "pre-commit install *"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "pre-commit init-templatedir*"
+    action: deny
+    reason: "A hook template puts git hooks in every repository made after it, outside the gate. Run it yourself."
+    floor: true
+  - match: "husky"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "husky *"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "husky-init*"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "lefthook install*"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "lefthook add *"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "simple-git-hooks*"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "overcommit --install*"
+    action: deny
+    reason: "Installing git hooks runs them on the next commit, outside the gate. Run it yourself."
+    floor: true
+  - match: "git lfs install*"
+    action: deny
+    reason: "git-lfs installs git hooks and a filter git runs on every checkout, outside the gate. Run it yourself."
+    floor: true
+  - match: "git-lfs install*"
+    action: deny
+    reason: "git-lfs installs git hooks and a filter git runs on every checkout, outside the gate. Run it yourself."
+    floor: true
+  - match: "gh auth setup-git*"
+    action: deny
+    reason: "This sets git's credential helper, a program git runs on its own, outside the gate. Run it yourself."
+    floor: true
   # Files that run on their own: a git hook, git's config and a shell's
   # startup file. What is written there runs later, outside the gate, and
   # can undo it: git runs a hook on the next commit, runs the program a
@@ -3990,6 +4053,58 @@ mod tests {
         for cmd in ["echo x > .husky/notes.md", "cat .husky/pre-commit"] {
             let d = p.evaluate_command(cmd, &ctx);
             assert_ne!(d.action, Action::Deny, "husky 9: {cmd}: {}", d.reason);
+        }
+    }
+
+    /// A hook manager's installer writes the hooks git runs on the next
+    /// commit, or points `core.hooksPath` at them; `git lfs install` adds a
+    /// filter and `gh auth setup-git` a credential helper. Measured Dec 15,
+    /// 2026, on 0.27.0: each was asked and ran in observe mode, where the
+    /// same files and keys named are refused on the floor.
+    #[test]
+    fn a_hook_managers_installer_is_on_the_floor() {
+        use crate::policy::Action;
+        let p: crate::policy::Policy = serde_yaml::from_str(STARTER_POLICY).unwrap();
+        let tmp = TempTree::new("starter-hook-installers");
+        let ctx = crate::resolve::EvalContext::at(tmp.path());
+        for cmd in [
+            "pre-commit install",
+            "pre-commit install --install-hooks",
+            "uvx pre-commit install",
+            "pipx run pre-commit install",
+            "pre-commit init-templatedir ~/.git-template",
+            "npx husky init",
+            "npx husky install",
+            "npx husky",
+            "pnpm exec husky init",
+            "npx husky-init",
+            "lefthook install",
+            "lefthook add pre-commit",
+            "npx simple-git-hooks",
+            "overcommit --install",
+            "git lfs install",
+            "gh auth setup-git",
+        ] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+            let rule = d.matched_rule.clone().unwrap_or_default();
+            assert!(
+                p.is_floor_rule(&rule),
+                "{cmd}: held by the floor, not `{rule}`"
+            );
+        }
+        // Running the hooks, installing their environments, and git-lfs and
+        // gh at their other work are what they were.
+        for cmd in [
+            "pre-commit run --all-files",
+            "pre-commit install-hooks",
+            "lefthook run pre-commit",
+            "git lfs pull",
+            "gh auth status",
+            "cat .pre-commit-config.yaml",
+        ] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_ne!(d.action, Action::Deny, "{cmd}: {}", d.reason);
         }
     }
 
