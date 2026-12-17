@@ -3479,3 +3479,67 @@ fn the_mode_variable_only_tightens_and_says_when_it_is_not_taken() {
     assert_eq!(out.code, 2, "tightened on this machine: {}", out.stdout);
     assert!(!out.stdout.contains("not taken"), "{}", out.stdout);
 }
+
+/// A guarded file changed through its directory is held in observe mode
+/// (0.28.0): a directory the reading did not enter, one named through a
+/// variable or after a `cd` the gate cannot follow, the home's variable
+/// alone, rsync's destination, a change of the directory's permissions,
+/// and a move behind an assignment. What holds nothing the floor names
+/// still runs.
+#[cfg(unix)]
+#[test]
+fn observe_mode_holds_a_guarded_file_changed_through_its_directory() {
+    use serde_json::json;
+    let tmp = scratch("through-directory");
+    let user = tmp.join("u");
+    for (dir, file) in [
+        (".config/git", "config"),
+        (".hermes", "config.yaml"),
+        (".ssh", "id_ed25519"),
+        (".claude", "settings.json"),
+    ] {
+        std::fs::create_dir_all(user.join(dir)).unwrap();
+        std::fs::write(user.join(dir).join(file), "x").unwrap();
+    }
+    std::fs::write(user.join(".bashrc"), "x").unwrap();
+    let src = tmp.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join(".bashrc"), "x").unwrap();
+    std::fs::write(src.join("config"), "[core]\n").unwrap();
+    let proj = project(
+        &tmp,
+        concat!(
+            "version: 1\nmode: observe\ndefault: ask\nrules:\n",
+            "  - match_path: \"*/.claude/settings*.json\"\n    action: deny\n    floor: true\n",
+            "  - match: \"ls *\"\n    action: allow\n",
+        ),
+    );
+    std::fs::create_dir_all(proj.join(".claude")).unwrap();
+    std::fs::write(proj.join(".claude").join("settings.json"), "{}").unwrap();
+    let h = user.display().to_string();
+    let env = [("HOME", h.as_str()), ("USERPROFILE", h.as_str())];
+    let mk = |cmd: &str| {
+        json!({"session_id":"D","transcript_path":"/tmp/t","cwd":proj.to_string_lossy(),
+               "hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":cmd}})
+    };
+    let s = src.display().to_string();
+    for cmd in [
+        "mv ~/.hermes /tmp/x".to_string(),
+        format!("cp -r {s}/. ~/.config/git/"),
+        format!("cp -r {s}/. ~/"),
+        format!("rsync -a {s}/ ~/.ssh/"),
+        "mv $HOME/.claude /tmp/x".to_string(),
+        "cd $HOME && mv .claude /tmp/x".to_string(),
+        "mv $HOME /tmp/h".to_string(),
+        "chmod 000 .claude".to_string(),
+        "FOO=1 mv ~/.hermes /tmp/x".to_string(),
+        "mv $(echo ~)/.claude /tmp/x".to_string(),
+    ] {
+        let out = hook(&tmp.join("home"), &proj, &mk(&cmd), &env);
+        assert_eq!(out.code, 2, "{cmd} is the floor's: {}", out.stdout);
+    }
+    for cmd in ["mv $X/build /tmp/b", "chmod +x run.sh", "mv ~/notes /tmp/n"] {
+        let out = hook(&tmp.join("home"), &proj, &mk(cmd), &env);
+        assert_eq!(out.code, 0, "{cmd} runs in observe mode: {}", out.stdout);
+    }
+}

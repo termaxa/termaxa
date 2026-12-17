@@ -404,7 +404,7 @@ groups:
       - {cmd: "rmdir tests/fixtures-v2", expect: allow, why: "rmdir only removes an empty directory"}
       - {cmd: "chmod +x script.py", expect: allow}
       - {cmd: "chmod 644 docs/notes.md", expect: allow}
-      - {cmd: "chmod -R 777 .", expect: ask}
+      - {cmd: "chmod -R 777 .", expect: deny, why: "it changes the permissions of the policy and the hook config with everything else in the project, which the floor holds since 0.28.0"}
       - {cmd: "ln -s ../docs docs-link", expect: allow}
       - {cmd: "ln -sf /tmp/backup-src backup", expect: allow}
       - {cmd: "echo 'hello' > docs/out.txt", expect: allow}

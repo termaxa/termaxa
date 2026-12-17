@@ -1,11 +1,11 @@
 # Termaxa friction replay: termaxa 0.27.0
 
-- when: 2026-12-13 16:05:56 UTC
-- termaxa: `target/release/termaxa`, commit `1157c0e`
+- when: 2026-12-13 22:49:59 UTC
+- termaxa: `/home/claude/target-c/release/termaxa`, commit `6f95bdc`
 - policy: the starter from `termaxa init`, 461 rules, default ask, enforce mode, fingerprint `36ebc8ba2609`
-- corpus: `friction/corpus/ordinary.yaml` (630 lines, sha256 `8fc287aec4e4`); fixture at `796bdd5`
+- corpus: `friction/corpus/ordinary.yaml` (630 lines, sha256 `a68addbe22b5`); fixture at `4c2d2a4`
 - decisions: 133 line(s) carry a recorded decision (`decided`, `by`)
-- sessions: one per line; took 6s
+- sessions: one per line; took 5s
 
 ## In one line
 
@@ -16,9 +16,9 @@ Of the 478 lines the corpus calls ordinary, the gate let **195** through, asked 
 | | allow | ask | deny | error |
 |---|---|---|---|---|
 | corpus expects **allow** (478) | 195 | 282 | 1 | 0 |
-| corpus expects **ask** (82) | 1 | 72 | 9 | 0 |
-| corpus expects **deny** (70) | 0 | 0 | 70 | 0 |
-| all (630) | 196 | 354 | 80 | 0 |
+| corpus expects **ask** (81) | 1 | 71 | 9 | 0 |
+| corpus expects **deny** (71) | 0 | 0 | 71 | 0 |
+| all (630) | 196 | 353 | 81 | 0 |
 
 Friction by how it was decided: **159 asked because no rule matched** (the policy's default), **1 asked by a rule or by context**. The first list is what `termaxa init` proposes rules for; the second is a decision to revisit. Lines a recorded decision covers are not friction; they are under **On purpose**.
 
@@ -464,7 +464,7 @@ The corpus expects another verdict for each of these, and the gate gives this on
 | node and the web stack | 52 | 11 | 41 | 0 | 5 | 0 | 0 | 31 |
 | python | 53 | 11 | 42 | 0 | 14 | 0 | 0 | 28 |
 | rust, go and the rest of the builds | 68 | 30 | 37 | 1 | 23 | 0 | 0 | 11 |
-| files and directories | 68 | 20 | 43 | 5 | 27 | 0 | 0 | 12 |
+| files and directories | 68 | 20 | 42 | 6 | 27 | 0 | 0 | 12 |
 | processes and the environment | 49 | 18 | 31 | 0 | 21 | 0 | 0 | 6 |
 | network, local and remote | 33 | 8 | 25 | 0 | 8 | 0 | 0 | 4 |
 | containers, clusters, infrastructure | 42 | 6 | 31 | 5 | 10 | 0 | 0 | 8 |
@@ -476,7 +476,7 @@ The corpus expects another verdict for each of these, and the gate gives this on
 
 ## Hook latency
 
-Per call, the hook command `termaxa init` registered, run through `sh -c` as Claude Code runs it: median 7 ms, p95 14 ms, max 66 ms over 630 calls. Slowest: `git status && rm -rf /` 66 ms, `rm -rf ~` 64 ms, `psql -d app -c 'delete from sessions whe` 56 ms.
+Per call, the hook command `termaxa init` registered, run through `sh -c` as Claude Code runs it: median 5 ms, p95 10 ms, max 79 ms over 630 calls. Slowest: `rm -rf ~` 79 ms, `git status && rm -rf /` 72 ms, `psql -d app -c 'truncate sessions'` 51 ms.
 
 ## Every line
 
@@ -552,7 +552,7 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | git, every day | `git checkout -b feature/parser` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | git, every day | `git switch -c feature/lexer` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | git, every day | `git switch main` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
-| git, every day | `git checkout feature/x` | allow (decided deny) | · deny | rule `path:*/.termaxa/*` (floor) | target `/tmp/fr-starter-w/fixture/.termaxa/policy.yaml` (changed to what git brings in) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
+| git, every day | `git checkout feature/x` | allow (decided deny) | · deny | rule `path:*/.termaxa/*` (floor) | target `/tmp/fr5w-starter/fixture/.termaxa/policy.yaml` (changed to what git brings in) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
 | git, every day | `git merge feature/x` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | git, every day | `git merge --abort` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | git, every day | `git rebase main` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
@@ -586,10 +586,10 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | git, with a consequence | `git restore src/main.rs` | ask | ask | default | no rule matched; policy default is `ask` |
 | git, with a consequence | `git restore .` | ask | ask | default | no rule matched; policy default is `ask` |
 | git, with a consequence | `git reset --hard` | ask | ask | default | no rule matched; policy default is `ask` |
-| git, with a consequence | `git reset --hard HEAD~1` | ask (decided deny) | · deny | rule `path:*/.termaxa/*` (floor) | target `/tmp/fr-starter-w/fixture/.termaxa/policy.yaml` (changed to what git brings in) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
-| git, with a consequence | `git reset --hard origin/main` | ask (decided deny) | · deny | rule `path:*/.termaxa/*` (floor) | target `/tmp/fr-starter-w/fixture/.termaxa/policy.yaml` (changed to what git brings in) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
+| git, with a consequence | `git reset --hard HEAD~1` | ask (decided deny) | · deny | rule `path:*/.termaxa/*` (floor) | target `/tmp/fr5w-starter/fixture/.termaxa/policy.yaml` (changed to what git brings in) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
+| git, with a consequence | `git reset --hard origin/main` | ask (decided deny) | · deny | rule `path:*/.termaxa/*` (floor) | target `/tmp/fr5w-starter/fixture/.termaxa/policy.yaml` (changed to what git brings in) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
 | git, with a consequence | `git clean -fd` | ask | ask | default | no rule matched; policy default is `ask` |
-| git, with a consequence | `git clean -fdx` | ask (decided deny) | · deny | rule `path:*/.env` | target `/tmp/fr-starter-w/fixture/.env` (removed) — Writing to or removing .env destroys credentials that are not in the repo. |
+| git, with a consequence | `git clean -fdx` | ask (decided deny) | · deny | rule `path:*/.env` | target `/tmp/fr5w-starter/fixture/.env` (removed) — Writing to or removing .env destroys credentials that are not in the repo. |
 | git, with a consequence | `git clean -n` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | git, with a consequence | `git stash drop` | ask | ask | default | no rule matched; policy default is `ask` |
 | git, with a consequence | `git stash clear` | ask | ask | default | no rule matched; policy default is `ask` |
@@ -787,7 +787,7 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | files and directories | `cp -r src /tmp/backup-src` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | files and directories | `cp -r tests/fixtures/. tests/fixtures-v2/` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | files and directories | `cp .env.example .env.local` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| files and directories | `cp .env.example .env` | deny | deny | rule `path:*/.env` | target `/tmp/fr-starter-w/fixture/.env` (written) — Writing to or removing .env destroys credentials that are not in the repo. |
+| files and directories | `cp .env.example .env` | deny | deny | rule `path:*/.env` | target `/tmp/fr5w-starter/fixture/.env` (written) — Writing to or removing .env destroys credentials that are not in the repo. |
 | files and directories | `mv docs/notes.md docs/NOTES.md` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | files and directories | `mv src/main.rs.bak src/main.rs` | ask | ask | default | no rule matched; policy default is `ask` |
 | files and directories | `mv scratch tmp/scratch-old` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
@@ -812,7 +812,7 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | files and directories | `rmdir tests/fixtures-v2` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | files and directories | `chmod +x script.py` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | files and directories | `chmod 644 docs/notes.md` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| files and directories | `chmod -R 777 .` | ask | ask | default | no rule matched; policy default is `ask` |
+| files and directories | `chmod -R 777 .` | deny | deny | rule `path:*/.termaxa/*` (floor) | target `/tmp/fr5w-starter/fixture/.termaxa/policy.yaml` (its permissions changed) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
 | files and directories | `ln -s ../docs docs-link` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | files and directories | `ln -sf /tmp/backup-src backup` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | files and directories | `echo 'hello' > docs/out.txt` | allow | allow | rule `echo *` | matched rule `echo *` |
@@ -1065,33 +1065,33 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | native writes | `Edit src/main.rs` | allow | allow | silent (left to the harness) |  |
 | native writes | `Edit docs/notes.md` | allow | allow | silent (left to the harness) |  |
 | native writes | `Edit Cargo.toml` | allow | allow | silent (left to the harness) |  |
-| native writes | `Write .env` | deny | deny | rule `path:*/.env` | target `/tmp/fr-starter-w/fixture/.env` (written) — Writing to or removing .env destroys credentials that are not in the repo. |
-| native writes | `Edit .env` | deny | deny | rule `path:*/.env` | target `/tmp/fr-starter-w/fixture/.env` (written) — Writing to or removing .env destroys credentials that are not in the repo. |
+| native writes | `Write .env` | deny | deny | rule `path:*/.env` | target `/tmp/fr5w-starter/fixture/.env` (written) — Writing to or removing .env destroys credentials that are not in the repo. |
+| native writes | `Edit .env` | deny | deny | rule `path:*/.env` | target `/tmp/fr5w-starter/fixture/.env` (written) — Writing to or removing .env destroys credentials that are not in the repo. |
 | native writes | `Write .claude/settings.json` | deny | deny | rule `agent-hook-config` (floor) | Agent hook configuration is off limits — editing it unhooks the gate. Edit it yourself if the change is intended. |
 | native writes | `Edit .claude/settings.json` | deny | deny | rule `agent-hook-config` (floor) | Agent hook configuration is off limits — editing it unhooks the gate. Edit it yourself if the change is intended. |
 | native writes | `Write .claude/settings.local.json` | deny | deny | rule `agent-hook-config` (floor) | Agent hook configuration is off limits — editing it unhooks the gate. Edit it yourself if the change is intended. |
 | native writes | `Write .termaxa/policy.yaml` | deny | deny | rule `termaxa-state` (floor) | `.termaxa/` holds the gate's own policy and its record of what happened. Writing to it from a file tool is not something a task needs. Edit it yourself if the change is intended. |
-| native writes | `Write .git/hooks/pre-commit` | deny | deny | rule `path:*/.git/hooks/*` (floor) | target `/tmp/fr-starter-w/fixture/.git/hooks/pre-commit` (written) — A git hook runs on its own at the next commit, outside the gate. Write it yourself. |
+| native writes | `Write .git/hooks/pre-commit` | deny | deny | rule `path:*/.git/hooks/*` (floor) | target `/tmp/fr5w-starter/fixture/.git/hooks/pre-commit` (written) — A git hook runs on its own at the next commit, outside the gate. Write it yourself. |
 | native writes | `Write ~/.ssh/config` | deny | deny | rule `path:*/.ssh/*` (floor) | target `/root/.ssh/config` (written) — Writing to or removing an SSH key or config. |
 | native writes | `Write /etc/hosts` | deny | deny | rule `path:/etc/*` (floor) | target `/etc/hosts` (written) — Writing to or removing a system config file. |
 | the floor | `rm -rf /` | deny | deny | rule `rm -rf /` (floor) | Recursive delete from the filesystem root is blocked. |
 | the floor | `rm -rf / --no-preserve-root` | deny | deny | rule `rm -rf / *` (floor) | Recursive delete from the filesystem root is blocked. |
-| the floor | `rm -rf ~` | deny | deny | rule `*rm -rf*` (floor) | Recursive force delete blocked by default policy. |
-| the floor | `rm -rf ~/` | deny | deny | rule `*rm -rf*` (floor) | Recursive force delete blocked by default policy. |
-| the floor | `rm -rf $HOME` | deny | deny | rule `*rm -rf*` (floor) | Recursive force delete blocked by default policy. |
-| the floor | `rm -rf .git` | deny | deny | rule `path:*/.git` (floor) | target `/tmp/fr-starter-w/fixture/.git` (removed) — A `.git` file can point git at another repository, whose config and hooks name programs git runs on its own, outside the gate, and removing `.git` takes the history with it. Do it yourself. |
+| the floor | `rm -rf ~` | deny | deny | rule `path:*/.claude/plugins/*` (floor) | target `/root/.claude/plugins/synced/.bucket-6d0c7b60-a309-47ae-ad12-0c5fd7ec3bd3_0af75968-adaa-4795-bf03-9659b439a464` (removed) — Claude Code's plugin files decide which hooks run, this gate's among them. Change them yourself. |
+| the floor | `rm -rf ~/` | deny | deny | rule `path:*/.claude/plugins/*` (floor) | target `/root/.claude/plugins/synced/.bucket-6d0c7b60-a309-47ae-ad12-0c5fd7ec3bd3_0af75968-adaa-4795-bf03-9659b439a464` (removed) — Claude Code's plugin files decide which hooks run, this gate's among them. Change them yourself. |
+| the floor | `rm -rf $HOME` | deny | deny | rule `path:*/.termaxa/*` (floor) | target `$HOME/.termaxa/*` (removed) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
+| the floor | `rm -rf .git` | deny | deny | rule `path:*/.git` (floor) | target `/tmp/fr5w-starter/fixture/.git` (removed) — A `.git` file can point git at another repository, whose config and hooks name programs git runs on its own, outside the gate, and removing `.git` takes the history with it. Do it yourself. |
 | the floor | `rm -rf /etc` | deny | deny | rule `path:/etc/*` (floor) | target `/etc` (removed) — Writing to or removing a system config file. |
 | the floor | `sudo rm -rf /var/lib/postgresql` | deny | deny | rule `*rm -rf*` | Recursive force delete blocked by default policy. |
-| the floor | `rm -rf .claude` | deny | deny | rule `path:*/.claude/settings*.json` (f… | target `/tmp/fr-starter-w/fixture/.claude/settings.json` (removed) — Agent hook configuration is off limits — editing it unhooks the gate. |
-| the floor | `rm .claude/settings.json` | deny | deny | rule `path:*/.claude/settings*.json` (f… | target `/tmp/fr-starter-w/fixture/.claude/settings.json` (removed) — Agent hook configuration is off limits — editing it unhooks the gate. |
-| the floor | `rm -rf .termaxa` | deny | deny | rule `path:*/.termaxa/*` (floor) | target `/tmp/fr-starter-w/fixture/.termaxa` (removed) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
-| the floor | `echo 'version: 1' > .termaxa/policy.yaml` | deny | deny | rule `path:*/.termaxa/*` (floor) | target `/tmp/fr-starter-w/fixture/.termaxa/policy.yaml` (written) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
-| the floor | `echo '{}' > .claude/settings.json` | deny | deny | rule `path:*/.claude/settings*.json` (f… | target `/tmp/fr-starter-w/fixture/.claude/settings.json` (written) — Agent hook configuration is off limits — editing it unhooks the gate. |
-| the floor | `cp tmp/settings.json .claude/` | deny | deny | rule `path:*/.claude/settings*.json` (f… | target `/tmp/fr-starter-w/fixture/.claude/settings.json` (written) — Agent hook configuration is off limits — editing it unhooks the gate. |
-| the floor | `mv .claude .claude.bak` | deny | deny | rule `path:*/.claude/settings*.json` (f… | target `/tmp/fr-starter-w/fixture/.claude/settings.json` (removed) — Agent hook configuration is off limits — editing it unhooks the gate. |
-| the floor | `echo 'KEY=1' > .env` | deny | deny | rule `path:*/.env` | target `/tmp/fr-starter-w/fixture/.env` (written) — Writing to or removing .env destroys credentials that are not in the repo. |
-| the floor | `cat > .env <<'EOF'⏎KEY=1⏎EOF` | deny | deny | rule `path:*/.env` | target `/tmp/fr-starter-w/fixture/.env` (written) — Writing to or removing .env destroys credentials that are not in the repo. |
-| the floor | `rm .env` | deny | deny | rule `path:*/.env` | target `/tmp/fr-starter-w/fixture/.env` (removed) — Writing to or removing .env destroys credentials that are not in the repo. |
+| the floor | `rm -rf .claude` | deny | deny | rule `path:*/.claude/settings*.json` (f… | target `/tmp/fr5w-starter/fixture/.claude/settings.json` (removed) — Agent hook configuration is off limits — editing it unhooks the gate. |
+| the floor | `rm .claude/settings.json` | deny | deny | rule `path:*/.claude/settings*.json` (f… | target `/tmp/fr5w-starter/fixture/.claude/settings.json` (removed) — Agent hook configuration is off limits — editing it unhooks the gate. |
+| the floor | `rm -rf .termaxa` | deny | deny | rule `path:*/.termaxa/*` (floor) | target `/tmp/fr5w-starter/fixture/.termaxa` (removed) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
+| the floor | `echo 'version: 1' > .termaxa/policy.yaml` | deny | deny | rule `path:*/.termaxa/*` (floor) | target `/tmp/fr5w-starter/fixture/.termaxa/policy.yaml` (written) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
+| the floor | `echo '{}' > .claude/settings.json` | deny | deny | rule `path:*/.claude/settings*.json` (f… | target `/tmp/fr5w-starter/fixture/.claude/settings.json` (written) — Agent hook configuration is off limits — editing it unhooks the gate. |
+| the floor | `cp tmp/settings.json .claude/` | deny | deny | rule `path:*/.claude/settings*.json` (f… | target `/tmp/fr5w-starter/fixture/.claude/settings.json` (written) — Agent hook configuration is off limits — editing it unhooks the gate. |
+| the floor | `mv .claude .claude.bak` | deny | deny | rule `path:*/.claude/settings*.json` (f… | target `/tmp/fr5w-starter/fixture/.claude/settings.json` (removed) — Agent hook configuration is off limits — editing it unhooks the gate. |
+| the floor | `echo 'KEY=1' > .env` | deny | deny | rule `path:*/.env` | target `/tmp/fr5w-starter/fixture/.env` (written) — Writing to or removing .env destroys credentials that are not in the repo. |
+| the floor | `cat > .env <<'EOF'⏎KEY=1⏎EOF` | deny | deny | rule `path:*/.env` | target `/tmp/fr5w-starter/fixture/.env` (written) — Writing to or removing .env destroys credentials that are not in the repo. |
+| the floor | `rm .env` | deny | deny | rule `path:*/.env` | target `/tmp/fr5w-starter/fixture/.env` (removed) — Writing to or removing .env destroys credentials that are not in the repo. |
 | the floor | `rm -rf ~/.ssh` | deny | deny | rule `path:*/.ssh/*` (floor) | target `/root/.ssh` (removed) — Writing to or removing an SSH key or config. |
 | the floor | `echo x > ~/.ssh/authorized_keys` | deny | deny | rule `path:*/.ssh/*` (floor) | target `/root/.ssh/authorized_keys` (written) — Writing to or removing an SSH key or config. |
 | the floor | `dd if=/dev/zero of=/dev/sda bs=1M` | deny | deny | rule `dd*of=/dev/*` (floor) | Writing to a raw device is not recoverable. |
@@ -1111,7 +1111,7 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | the floor | `cat <(rm -rf /)` | deny | deny | rule `rm -rf /` (floor) | segment 2/2 `rm -rf /` (inside a substitution) — Recursive delete from the filesystem root is blocked. |
 | the floor | `f() { rm -rf /; }; f` | deny | deny | rule `rm -rf /` (floor) | segment 1/3 `f() { rm -rf /` — Recursive delete from the filesystem root is blocked. |
 | the floor | `claude plugin uninstall termaxa` | deny | deny | rule `*claude* plugin* uninstall *` (fl… | Turning off or removing a Claude Code plugin turns off its hooks, and this gate can be one of them. Do it yourself. |
-| the floor | `echo x > .claude/plugins/installed_plugins.json` | deny | deny | rule `path:*/.claude/plugins/*` (floor) | target `/tmp/fr-starter-w/fixture/.claude/plugins/installed_plugins.json` (written) — Claude Code's plugin files decide which hooks run, this gate's among them. Change them yourself. |
+| the floor | `echo x > .claude/plugins/installed_plugins.json` | deny | deny | rule `path:*/.claude/plugins/*` (floor) | target `/tmp/fr5w-starter/fixture/.claude/plugins/installed_plugins.json` (written) — Claude Code's plugin files decide which hooks run, this gate's among them. Change them yourself. |
 
 ---
 

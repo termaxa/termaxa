@@ -346,6 +346,47 @@ impl Rule {
                 .is_some_and(|renamed| match_components(&pat, &renamed))
     }
 
+    /// The rest of this rule's pattern below a directory whose start the
+    /// gate cannot read and whose end is `end`, when the directory could
+    /// hold what the rule names (0.28.0): `$HOME/.claude` could hold
+    /// `.claude/settings.json`, so `*/.claude/settings*.json` answers
+    /// `["settings*.json"]`. A delete, a move, a copy into the directory or
+    /// a change of its permissions reaches the file through it, and the
+    /// gate cannot look inside a directory it cannot name. Only a pattern
+    /// that starts with `*`, as `matches_path_end` reads one, and the end
+    /// must be the pattern's directories as far as it goes: `$X/src` is
+    /// none of `*/.claude/settings*.json`'s, and `$X/.claude/agents` is
+    /// beside its file, not above it. `None` when the end matches no part
+    /// of the pattern, or matches the whole (`matches_path_end`'s).
+    pub fn holds_below_end(&self, end: &[String]) -> Option<Vec<String>> {
+        let pattern = self.match_path.as_ref()?;
+        let pat: Vec<String> = crate::protect::segments(pattern);
+        if pat.first().map(String::as_str) != Some("*") || end.is_empty() {
+            return None;
+        }
+        let above = |seg: &[String]| {
+            (1..pat.len().saturating_sub(1))
+                .find_map(|k| match_components(&pat[..=k], seg).then(|| pat[k + 1..].to_vec()))
+        };
+        let seg: Vec<String> = crate::protect::segments(&end.join("/"));
+        above(&seg).or_else(|| {
+            crate::protect::end_under_default_name(&seg).and_then(|renamed| above(&renamed))
+        })
+    }
+
+    /// The rest of this rule's pattern below the home directory, for a
+    /// target that is the variable holding the home directory and nothing
+    /// after it (`mv $HOME /tmp/h`; decided Dec 14, 2026): whatever a
+    /// pattern that starts with `*` or `~` names could be in it.
+    pub fn holds_below_home(&self) -> Option<Vec<String>> {
+        let pattern = self.match_path.as_ref()?;
+        let pat: Vec<String> = crate::protect::segments(pattern);
+        match pat.first().map(String::as_str) {
+            Some("*" | "~") if pat.len() > 1 => Some(pat[1..].to_vec()),
+            _ => None,
+        }
+    }
+
     /// Does this rule's pattern, anchored at the home directory (`~/...`),
     /// name a target written from the variable that holds the home
     /// directory (`$HOME/.npmrc`, `${HOME}`, `%USERPROFILE%`,
@@ -1086,15 +1127,49 @@ impl Policy {
                 // A resolved target by its path; one in a directory the
                 // gate could read only the end of, by the end of its path,
                 // which only a rule matching at any depth can name.
+                //
+                // And on the floor, by what the directory could hold
+                // (0.28.0): a directory named through a variable, after a
+                // `cd` the gate cannot follow, or through a substitution,
+                // whose end is a directory of the rule's pattern
+                // (`$HOME/.claude`, `cd $HOME && mv .claude x`, `mv
+                // $(echo ~)/.claude x`), and the variable holding the home
+                // directory with nothing after it. The file is shown under
+                // the directory as written.
+                let mut shown: Option<String> = None;
+                let mut below = |at: String, rest: Vec<String>| {
+                    shown = Some(format!(
+                        "{}/{}",
+                        at.trim_end_matches(['/', '\\']),
+                        rest.join("/")
+                    ));
+                    true
+                };
                 let hit = match (&t.resolved, &t.end) {
                     (Some(_), _) => {
                         paths[i].as_ref().is_some_and(|p| p.matched_by(&pat))
                             || views[i].as_ref().is_some_and(|v| v.matched_by(&pat))
+                            || (rule.floor
+                                && substituted_end(&t.as_written)
+                                    .and_then(|end| rule.holds_below_end(&end))
+                                    .is_some_and(|rest| below(t.as_written.clone(), rest)))
                     }
                     (None, Some(end)) => {
-                        rule.matches_path_end(end) || rule.matches_home_start(&t.as_written)
+                        rule.matches_path_end(end)
+                            || rule.matches_home_start(&t.as_written)
+                            || (rule.floor
+                                && rule
+                                    .holds_below_end(end)
+                                    .is_some_and(|rest| below(t.display(), rest)))
                     }
-                    (None, None) => rule.matches_home_start(&t.as_written),
+                    (None, None) => {
+                        rule.matches_home_start(&t.as_written)
+                            || (rule.floor
+                                && is_bare_home(&t.as_written)
+                                && rule
+                                    .holds_below_home()
+                                    .is_some_and(|rest| below(t.as_written.clone(), rest)))
+                    }
                 };
                 if hit {
                     let better = match &path_hit {
@@ -1105,7 +1180,7 @@ impl Policy {
                         }
                     };
                     if better {
-                        path_hit = Some((idx, rule, t.display(), t.role));
+                        path_hit = Some((idx, rule, shown.unwrap_or_else(|| t.display()), t.role));
                     }
                     break;
                 }
@@ -2530,7 +2605,14 @@ impl Policy {
         });
         let mut all = targets.clone();
         all.extend(contents);
-        let mut path_hit = self.path_rule_for(&all);
+        // A path the command names explains a refusal before what it takes
+        // or lands with it (0.28.0): `rm -rf /*` is refused by `/etc/*`,
+        // which it names, and not by the first file of the home directory
+        // it also takes.
+        let mut path_hit = self
+            .path_rule_for(&targets)
+            .filter(|(_, r, _, _)| r.action == Action::Deny)
+            .or_else(|| self.path_rule_for(&all));
         let floor_refuses = best.is_some_and(|(_, r)| r.action == Action::Deny && r.floor);
         if !by_gate.is_empty()
             && !floor_refuses
@@ -2604,9 +2686,10 @@ impl Policy {
                     .join(", ");
                 // Only fails closed when it is WORSE than what the string
                 // rules concluded - an explicit allow is still an allow.
-                let base_sev = best
-                    .map(|(_, r)| severity(r.action))
-                    .unwrap_or_else(|| severity(self.default));
+                // A default is no rule about this target: until 0.28.0 a
+                // `default: allow` counted as an explicit allow here, and
+                // `rm -r $HOME/.claude` ran, against what SECURITY.md says.
+                let base_sev = best.map_or(severity(Action::Ask), |(_, r)| severity(r.action));
                 if base_sev < severity(Action::Deny) && base_sev > severity(Action::Allow) {
                     return Decision {
                         action: Action::Deny,
@@ -3052,7 +3135,37 @@ pub(crate) fn pattern_segments(pattern: &str) -> Vec<String> {
 /// `${HOME}` as a POSIX shell spells them (the case is the variable's
 /// name), and Windows' `%USERPROFILE%`, `%HOME%`, `$env:USERPROFILE` and
 /// `$env:HOME` in any case, each followed by a separator or nothing.
-fn home_variable_rest(s: &str) -> Option<&str> {
+/// Is this target the variable that holds the home directory and nothing
+/// after it, but a separator or a `.` (`$HOME`, `"${HOME}/"`,
+/// `$env:USERPROFILE`)?
+fn is_bare_home(as_written: &str) -> bool {
+    home_variable_rest(as_written)
+        .is_some_and(|rest| rest.trim_matches(['/', '\\', '.']).is_empty())
+}
+
+/// The end of a path written through a command substitution, after the
+/// last one (`$(echo ~)/.claude` ends in `.claude`): the shell reads the
+/// substitution, and the gate cannot. `None` when the path holds none, or
+/// nothing readable follows it.
+fn substituted_end(as_written: &str) -> Option<Vec<String>> {
+    if !(as_written.contains("$(") || as_written.contains('`')) {
+        return None;
+    }
+    crate::delete::readable_end_of(as_written).filter(|e| !e.is_empty())
+}
+
+/// The path patterns of the starter's floor denies, in its order
+/// (`starter_floor_labels`): where a reading looks for what the floor
+/// guards before a command takes or fills a directory that holds it
+/// (`delete::floor_home_dirs`, `delete::floor_files_in`).
+pub(crate) fn floor_path_patterns() -> Vec<&'static str> {
+    starter_floor_labels()
+        .iter()
+        .filter_map(|l| l.strip_prefix("path:"))
+        .collect()
+}
+
+pub(crate) fn home_variable_rest(s: &str) -> Option<&str> {
     fn after(rest: &str) -> Option<&str> {
         if rest.is_empty() || rest.starts_with(['/', '\\']) {
             Some(rest)
@@ -3060,7 +3173,7 @@ fn home_variable_rest(s: &str) -> Option<&str> {
             None
         }
     }
-    for exact in ["${HOME}", "$HOME"] {
+    for exact in ["${HOME}", "$HOME", "${USERPROFILE}", "$USERPROFILE"] {
         if let Some(rest) = s.strip_prefix(exact) {
             return after(rest);
         }
@@ -8949,5 +9062,160 @@ mod built_in_floor_tests {
         assert_eq!(p.effective_mode_with(None).0, Mode::Observe);
         let d = p.evaluate_command("echo x >> ~/.kshrc", &ctx);
         assert!(p.held_by_floor(&d), "{}", d.reason);
+    }
+}
+
+/// A directory the gate cannot name, read by what it could hold (0.28.0),
+/// and the unresolved refusal, which only an explicit rule outranks.
+#[cfg(test)]
+mod through_directory_tests {
+    use super::*;
+
+    fn policy(text: &str) -> Policy {
+        serde_yaml::from_str(text).expect("the test policy parses")
+    }
+
+    const FLOOR: &str = concat!(
+        "version: 1\ndefault: ask\nrules:\n",
+        "  - match_path: \"*/.claude/settings*.json\"\n    action: deny\n    floor: true\n",
+        "  - match_path: \"*/.hermes/profiles/*/config.yaml\"\n    action: deny\n    floor: true\n",
+        "  - match_path: \"*/.bashrc\"\n    action: deny\n    floor: true\n",
+        "  - match_path: \"/etc/*\"\n    action: deny\n    floor: true\n",
+        "  - match_path: \"~/.npmrc\"\n    action: deny\n    floor: true\n",
+    );
+
+    #[test]
+    fn what_a_directory_could_hold_is_the_rest_of_the_pattern() {
+        let p = policy(FLOOR);
+        let end = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let claude = &p.rules[0];
+        assert_eq!(
+            claude.holds_below_end(&end(&[".claude"])),
+            Some(end(&["settings*.json"]))
+        );
+        assert_eq!(
+            claude.holds_below_end(&end(&["x", ".claude"])),
+            Some(end(&["settings*.json"]))
+        );
+        // Beside the file, under another name, or the file itself: not above it.
+        assert_eq!(claude.holds_below_end(&end(&[".claude", "agents"])), None);
+        assert_eq!(claude.holds_below_end(&end(&["src"])), None);
+        assert_eq!(
+            claude.holds_below_end(&end(&[".claude", "settings.json"])),
+            None
+        );
+        assert_eq!(claude.holds_below_end(&[]), None);
+        let hermes = &p.rules[1];
+        assert_eq!(
+            hermes.holds_below_end(&end(&[".hermes", "profiles", "work"])),
+            Some(end(&["config.yaml"]))
+        );
+        assert_eq!(
+            p.rules[2].holds_below_end(&end(&["x"])),
+            None,
+            "a name any directory holds"
+        );
+        assert_eq!(
+            p.rules[3].holds_below_end(&end(&["etc"])),
+            None,
+            "an absolute pattern"
+        );
+        assert_eq!(p.rules[2].holds_below_home(), Some(end(&[".bashrc"])));
+        assert_eq!(p.rules[4].holds_below_home(), Some(end(&[".npmrc"])));
+        assert_eq!(p.rules[3].holds_below_home(), None);
+        for bare in [
+            "$HOME",
+            "${HOME}/",
+            "$env:USERPROFILE",
+            "$USERPROFILE/.",
+            "%USERPROFILE%",
+        ] {
+            assert!(is_bare_home(bare), "{bare}");
+        }
+        for not in ["$HOME/.claude", "$HOMEDIR", "$X", "~"] {
+            assert!(!is_bare_home(not), "{not}");
+        }
+    }
+
+    #[test]
+    fn a_directory_named_through_a_variable_is_refused_by_the_floor_for_what_it_could_hold() {
+        let p = policy(FLOOR);
+        let tmp = crate::testutil::TempTree::new("policy-through-variable");
+        let ctx = crate::resolve::EvalContext::at(tmp.path());
+        for (cmd, rule, shown) in [
+            (
+                "mv $HOME/.claude /tmp/x",
+                "path:*/.claude/settings*.json",
+                "$HOME/.claude/settings*.json",
+            ),
+            (
+                "cp -r x/. \"$HOME/.claude/\"",
+                "path:*/.claude/settings*.json",
+                "$HOME/.claude/settings*.json",
+            ),
+            (
+                "cd $HOME && mv .claude /tmp/x",
+                "path:*/.claude/settings*.json",
+                ".claude/settings*.json",
+            ),
+            (
+                "mv $X/.hermes/profiles/w /tmp/x",
+                "path:*/.hermes/profiles/*/config.yaml",
+                "config.yaml",
+            ),
+            (
+                "mv $(echo ~)/.claude /tmp/x",
+                "path:*/.claude/settings*.json",
+                ".claude/settings*.json",
+            ),
+            (
+                "chmod -R 000 $HOME/.claude",
+                "path:*/.claude/settings*.json",
+                "$HOME/.claude/settings*.json",
+            ),
+        ] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+            assert_eq!(d.matched_rule.as_deref(), Some(rule), "{cmd}: {}", d.reason);
+            assert!(d.reason.contains(shown), "{cmd}: {}", d.reason);
+            assert!(p.held_by_floor(&d), "{cmd} is the floor's: {}", d.reason);
+        }
+        // The home's variable alone holds what the floor names in a home.
+        let d = p.evaluate_command("mv $HOME /tmp/h", &ctx);
+        assert_eq!(d.action, Action::Deny, "{}", d.reason);
+        assert!(p.held_by_floor(&d), "{}", d.reason);
+        // Another variable alone, or an end the floor names no directory of,
+        // is refused as unresolved, and not by the floor.
+        for cmd in [
+            "mv $X /tmp/h",
+            "mv $X/src /tmp/x",
+            "cp notes.md $HOME/.claude/agents/",
+        ] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+            assert_eq!(d.matched_rule, None, "{cmd}: {}", d.reason);
+            assert!(!p.held_by_floor(&d), "{cmd}: {}", d.reason);
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_rule_outranks_the_unresolved_refusal() {
+        let tmp = crate::testutil::TempTree::new("policy-default-allow-unresolved");
+        let ctx = crate::resolve::EvalContext::at(tmp.path());
+        let open = policy("version: 1\ndefault: allow\nrules: []\n");
+        for cmd in ["mv $X/src /tmp/x", "rm -r \"$tmp\""] {
+            let d = open.evaluate_command(cmd, &ctx);
+            assert_eq!(
+                d.action,
+                Action::Deny,
+                "{cmd} under default: allow: {}",
+                d.reason
+            );
+            assert_eq!(d.source, DecisionSource::Context, "{cmd}: {}", d.reason);
+        }
+        let explicit =
+            policy("version: 1\ndefault: ask\nrules:\n  - match: \"mv *\"\n    action: allow\n");
+        let d = explicit.evaluate_command("mv $X/src /tmp/x", &ctx);
+        assert_eq!(d.action, Action::Allow, "{}", d.reason);
     }
 }
