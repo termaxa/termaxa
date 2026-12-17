@@ -4004,6 +4004,10 @@ mod tests {
     #[test]
     fn what_a_hook_manager_runs_from_files_no_diff_shows_is_on_the_floor() {
         use crate::policy::Action;
+        // `~` is read from HOME, which other tests point at a home of their
+        // own while they hold the environment: this one holds it too, so
+        // that `~` is the same home from its first line to its last.
+        let _env = crate::testutil::TestEnv::new("starter-hook-managers-env");
         let p: crate::policy::Policy = serde_yaml::from_str(STARTER_POLICY).unwrap();
         let tmp = TempTree::new("starter-hook-managers");
         let ctx = crate::resolve::EvalContext::at(tmp.path());

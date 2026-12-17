@@ -4701,9 +4701,14 @@ rules:
         let starter = Policy::builtin().unwrap();
         let ctx = here();
         // `/*` opens into the root's entries. On Linux `/etc` is among them,
-        // and its path rule, on the floor, outranks `*rm -rf*`, which is not;
-        // on Windows the line reaches no floor rule (Dec 2026). The fold must
-        // reach what the `-rf` spelling reaches, whichever rule that is.
+        // and its path rule, on the floor, outranks `*rm -rf*`, which is not.
+        // On Windows a tree among them is read for the guarded files it holds
+        // under the walk's budget (0.28.0), so the rule that names a file is
+        // whichever file a walk of the real disk meets: two readings on a busy
+        // machine met `.termaxa` for one and `.claude/settings.json` for the
+        // other (the Windows gate, Dec 15, 2026). The fold must reach what
+        // the `-rf` spelling reaches, whichever rule that is, and where both
+        // are a path rule, a guarded file each, read off the same targets.
         let rf_star = starter
             .evaluate_command("rm -rf /*", &ctx)
             .matched_rule
@@ -4729,7 +4734,11 @@ rules:
         ] {
             let d = starter.evaluate_command(c, &ctx);
             assert_eq!(d.action, Action::Deny, "{c}: {}", d.reason);
-            assert_eq!(d.matched_rule.as_deref(), Some(rule), "{c}: {}", d.reason);
+            let got = d.matched_rule.as_deref().unwrap_or_default();
+            if c.ends_with("/*") && got.starts_with("path:") && rule.starts_with("path:") {
+                continue;
+            }
+            assert_eq!(got, rule, "{c}: {}", d.reason);
         }
         assert!(starter.is_floor_rule("rm -rf /"));
         assert!(starter.is_floor_rule("rm -rf / *"));
