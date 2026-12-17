@@ -171,7 +171,7 @@ fn says_force_f(command: &str) -> bool {
     const NOT_FORCE: [&str; 8] = ["tail", "test", "[", "[[", "cut", "grep", "ls", "ps"];
     crate::shell::split_segments_deep(command)
         .into_iter()
-        .filter(|s| !s.body_line)
+        .filter(|s| !s.body_line && !s.elsewhere)
         .any(|seg| {
             let raw = crate::pg::shell_tokens(seg.command());
             let toks = crate::delete::without_any_wrappers(&raw).unwrap_or(raw);
@@ -187,7 +187,7 @@ pub fn option_effects(command: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for seg in crate::shell::split_segments_deep(command)
         .into_iter()
-        .filter(|s| !s.body_line)
+        .filter(|s| !s.body_line && !s.elsewhere)
     {
         let raw = crate::pg::shell_tokens(seg.command());
         let toks = crate::delete::without_any_wrappers(&raw).unwrap_or(raw);

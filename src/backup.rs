@@ -43,7 +43,7 @@ pub fn plan(command: &str, cwd: &Path) -> Option<String> {
     crate::shell::split_segments_deep(command)
         .iter()
         // A heredoc body line the shell never runs names nothing to insure.
-        .filter(|s| !s.body_line)
+        .filter(|s| !s.body_line && !s.elsewhere)
         .find_map(|s| plan_segment(s, cwd))
 }
 
@@ -184,7 +184,7 @@ fn tf_state_target(tokens: &[String], dir: Option<&Path>) -> Option<PathBuf> {
 pub fn take(termaxa_dir: &Path, command: &str, cwd: &Path) -> Result<Option<BackupRecord>> {
     for segment in crate::shell::split_segments_deep(command)
         .into_iter()
-        .filter(|s| !s.body_line)
+        .filter(|s| !s.body_line && !s.elsewhere)
     {
         if let Some(rec) = take_segment(termaxa_dir, &segment, cwd)? {
             return Ok(Some(rec)); // insure the first insurable segment
@@ -209,7 +209,7 @@ pub fn take(termaxa_dir: &Path, command: &str, cwd: &Path) -> Result<Option<Back
 pub fn deleted_copies(command: &str, cwd: &Path) -> Option<Vec<PathBuf>> {
     for segment in crate::shell::split_segments_deep(command)
         .into_iter()
-        .filter(|s| !s.body_line)
+        .filter(|s| !s.body_line && !s.elsewhere)
     {
         // The readings `take_segment` makes, in its order.
         let text: &str = &segment;
@@ -786,8 +786,16 @@ fn backup_pg(
 /// `git … --output`, `sed -i`/`w`, `psql -o`), insured the way a redirect's
 /// target is: copied before the command runs.
 fn option_overwrite_paths(tokens: &[String], cwd: Option<&Path>) -> Option<Vec<PathBuf>> {
-    let (head, at) = crate::delete::resolve_head(tokens)?;
-    let paths: Vec<PathBuf> = crate::resolve::option_write_targets(&head, &tokens[at + 1..])
+    // A runner's own output file (`time -o`, `strace -o`) is written before
+    // the command it runs starts, with or without one.
+    let mut written = crate::delete::runner_writes(tokens);
+    if let Some((head, at)) = crate::delete::resolve_head(tokens) {
+        written.extend(crate::resolve::option_write_targets(
+            &head,
+            &tokens[at + 1..],
+        ));
+    }
+    let paths: Vec<PathBuf> = written
         .iter()
         .filter_map(|p| resolve_in(p, cwd))
         .filter(|p| p.is_file())

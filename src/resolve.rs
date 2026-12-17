@@ -412,7 +412,9 @@ fn targets_of(segs: Vec<crate::shell::Segment>, ctx: &EvalContext) -> Vec<Resolv
     // target it always did.
     let mut out: Vec<(String, TargetRole, usize, bool, bool)> = Vec::new();
     let mut contexts: Vec<(EvalContext, EvalContext)> = Vec::new();
-    for seg in segs {
+    // A command `ssh` or a container runs names nothing on this machine
+    // (`Segment::elsewhere`).
+    for seg in segs.into_iter().filter(|s| !s.elsewhere) {
         let k = contexts.len();
         contexts.push((ctx.for_segment(&seg), ctx.for_operands(&seg)));
         let mut add = |raw: String, role: TargetRole, operand: bool, appends: bool| {
@@ -440,6 +442,12 @@ fn targets_of(segs: Vec<crate::shell::Segment>, ctx: &EvalContext) -> Vec<Resolv
         // Per-command grammars, over the segment's own words: a redirect's
         // target is a Destination above, not an operand here (#61).
         let tokens = crate::delete::tokenize_public(seg.command());
+        // A runner's own output file (`time -o .claude/settings.json ls`,
+        // `strace -o …`) is written before the command it runs starts, and
+        // whether there is one (Dec 2026; read by nothing before).
+        for p in crate::delete::runner_writes(&tokens) {
+            add(p, TargetRole::Destination, true, false);
+        }
         let Some((head, at)) = crate::delete::resolve_head(&tokens) else {
             continue;
         };
@@ -821,7 +829,10 @@ fn gate_lookup_spans(segment: &str) -> Vec<(usize, usize)> {
 fn tree_contents(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
     let mut out: Vec<ResolvedTarget> = Vec::new();
     let mut budget = delete::WalkBudget::new();
-    for seg in crate::shell::split_segments_deep(segment) {
+    for seg in crate::shell::split_segments_deep(segment)
+        .into_iter()
+        .filter(|s| !s.elsewhere)
+    {
         let ctx = ctx.for_operands(&seg);
         for t in delete::segment_targets(&seg) {
             removed_with(&t.text, &ctx, &mut budget, &mut out);
@@ -2306,7 +2317,7 @@ impl Replacement {
 pub fn replacements(command: &str, ctx: &EvalContext) -> Vec<Replacement> {
     crate::shell::split_segments_deep(command)
         .iter()
-        .filter(|s| !s.body_line)
+        .filter(|s| !s.body_line && !s.elsewhere)
         .flat_map(|seg| segment_replacements(seg, &ctx.for_operands(seg)))
         .collect()
 }

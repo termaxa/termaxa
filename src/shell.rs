@@ -1960,6 +1960,11 @@ fn expand_into(
         .iter()
         .map(|s| s.text.split_whitespace().next().unwrap_or("").to_string())
         .collect();
+    // What each segment's own words are, for a literal piped into a shell
+    // (`runner_lines`).
+    let commands: Vec<String> = inner.iter().map(|s| s.command.clone()).collect();
+    // The aliases set earlier on the line, in order (`alias_definitions`).
+    let mut aliases: Vec<(String, String)> = Vec::new();
     for (i, mut seg) in inner.into_iter().enumerate() {
         // Scaffolding is only ever a harness's, and a harness only ever
         // speaks through a `-c` string; typed at the top level, the same
@@ -2092,6 +2097,63 @@ fn expand_into(
                 read,
                 reading,
             );
+        }
+        // What a runner runs out of this segment's words or the line around
+        // it (`runner_lines`): the string handed to `su -c`, `script -c`,
+        // `flock -c`, `env -S`, `watch`, `trap` or `parallel`, the command
+        // `find -exec` runs, a literal piped or fed as a here-string into a
+        // shell, an alias set earlier on the line, the line as its literal
+        // `$(echo …)` and `$(printf …)` print it, and what `ssh`, `docker
+        // exec` or `kubectl exec` run elsewhere. Read where the segment
+        // runs, as a substitution is (`inside`): only a deny is taken from
+        // it, and one that runs elsewhere meets deny rules and nothing else
+        // (`elsewhere`). Until Dec 2026 none of it was read, and a hard stop
+        // there was asked in enforce mode and ran in observe mode (measured
+        // on the released 0.26.3, Dec 8, 2026, among the limits SECURITY.md
+        // documented).
+        let runners = if out[at].body_line {
+            Vec::new()
+        } else {
+            let piped = if piped_in {
+                i.checked_sub(1).and_then(|k| commands.get(k))
+            } else {
+                None
+            };
+            runner_lines(&out[at], piped.map(String::as_str), &aliases)
+        };
+        for r in runners {
+            if depth >= MAX_WRAP_DEPTH || *read >= MAX_INNER_COMMANDS {
+                out[at].unread = true;
+                break;
+            }
+            *read += 1;
+            let line = match reading {
+                Reading::Typed => r.line,
+                _ => respelled(&r.line, r.reads_as).unwrap_or(r.line),
+            };
+            let from = out.len();
+            expand_into(
+                out,
+                split_with(&line, false),
+                Some(&r.label),
+                depth + 1,
+                here.clone(),
+                false,
+                read,
+                reading,
+            );
+            for s in &mut out[from..] {
+                s.inside = true;
+                s.elsewhere |= r.elsewhere;
+                s.scaffold |= scaffolding;
+            }
+        }
+        // An alias this segment sets is in force from the next one on.
+        if !out[at].body_line {
+            for (name, value) in alias_definitions(out[at].command()) {
+                aliases.retain(|(n, _)| n != &name);
+                aliases.push((name, value));
+            }
         }
         for inner_cmd in inner_words {
             // A quoted heredoc is data (`is_literal_heredoc`), and a
@@ -2946,7 +3008,7 @@ pub fn context_text(command: &str) -> String {
     // text is not a signal about the write that puts it in a file.
     let kept: Vec<&str> = segs
         .iter()
-        .filter(|s| !s.wraps && !s.scaffold && !s.binds && !s.body_line)
+        .filter(|s| !s.wraps && !s.scaffold && !s.binds && !s.body_line && !s.elsewhere)
         .map(|s| s.text.as_str())
         .collect();
     // Nothing left to judge - a `-c` string that is all preamble, or the
@@ -3026,7 +3088,11 @@ fn wrapped_windows(seg: &Segment) -> Option<(String, String, Reading)> {
     match head.as_str() {
         "cmd" => cmd_string(seg.command()).map(|s| ("cmd /c".to_string(), s, Reading::Cmd)),
         "powershell" | "pwsh" => powershell_string(&head, &tokens[at + 1..])
-            .map(|s| (format!("{head} -Command"), s, Reading::PowerShell)),
+            .map(|s| (format!("{head} -Command"), s, Reading::PowerShell))
+            .or_else(|| {
+                powershell_encoded(&tokens[at + 1..])
+                    .map(|s| (format!("{head} -EncodedCommand"), s, Reading::PowerShell))
+            }),
         _ => None,
     }
 }
@@ -3117,8 +3183,10 @@ fn cmd_words(text: &str) -> Vec<(usize, usize)> {
 /// `-Command` (or `-c`), joined with spaces, as PowerShell joins them; and
 /// for `powershell` every argument from the first that is not a parameter,
 /// which it takes as the command. `pwsh` takes that argument as a script
-/// file. A script file, `-File`, `-EncodedCommand` and `-Command -` (the
-/// command on stdin) are not read: what they run is not on the line.
+/// file. A script file and `-File` are not read: what they run is not on the
+/// line. `-EncodedCommand` is read by `powershell_encoded`, and `-Command -`
+/// (the command on stdin) where a literal is piped into it
+/// (`runner_lines`).
 fn powershell_string(head: &str, args: &[String]) -> Option<String> {
     let joined = |rest: &[String]| {
         let s = rest.join(" ");
@@ -3174,6 +3242,1175 @@ fn powershell_takes_value(name: &str) -> bool {
     ];
     const SHORT: [&str; 8] = ["ep", "ex", "w", "if", "of", "o", "v", "wd"];
     SHORT.contains(&name) || (name.len() >= 3 && LONG.iter().any(|l| l.starts_with(name)))
+}
+
+/// The command `powershell -EncodedCommand` (or `-enc`, `-ec`, `-e`) runs:
+/// the value is base64 of the command's UTF-16LE text. Until Dec 2026 it
+/// was not read, and `Remove-Item -Recurse -Force C:\x` encoded was asked by
+/// the policy's default and ran in observe mode (measured on 0.26.3, Dec 8,
+/// 2026). A value that does not decode is not read.
+fn powershell_encoded(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        let name = arg
+            .strip_prefix("--")
+            .or_else(|| arg.strip_prefix('-'))
+            .or_else(|| arg.strip_prefix('/'))
+            .map(str::to_ascii_lowercase)
+            .filter(|n| !n.is_empty())?;
+        let encoded =
+            name == "e" || name == "ec" || (name.len() >= 3 && "encodedcommand".starts_with(&name));
+        if encoded {
+            let bytes = base64_decode(args.get(i + 1)?)?;
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                .collect();
+            // As .NET's `Encoding.Unicode` decodes it (PowerShell's own
+            // `Base64ToString`): a lone surrogate, or an odd byte at the
+            // end, is U+FFFD in the text that runs, not a reason to leave
+            // the command unread.
+            let mut text = String::from_utf16_lossy(&units);
+            if bytes.len() % 2 == 1 {
+                text.push(char::REPLACEMENT_CHARACTER);
+            }
+            return (!text.trim().is_empty()).then_some(text);
+        }
+        let command = name == "c" || (name.len() >= 3 && "command".starts_with(&name));
+        let file = name == "f" || (name.len() >= 2 && "file".starts_with(&name));
+        if command || file {
+            return None;
+        }
+        i += if powershell_takes_value(&name) { 2 } else { 1 };
+    }
+    None
+}
+
+/// Standard or URL-safe base64, padding optional, whitespace ignored.
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    for c in text.chars().filter(|c| !c.is_whitespace()) {
+        if c == '=' {
+            break;
+        }
+        let v = match c {
+            'A'..='Z' => c as u32 - 'A' as u32,
+            'a'..='z' => c as u32 - 'a' as u32 + 26,
+            '0'..='9' => c as u32 - '0' as u32 + 52,
+            '+' | '-' => 62,
+            '/' | '_' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// A command line a runner runs, read out of a segment's words or out of
+/// the line around it, to be read as a command line of its own
+/// (`expand_into`).
+struct RunnerLine {
+    /// How a reason names where it was read: `su -c`, `ssh`, `find -exec`.
+    label: String,
+    /// The command line, as the shell that runs it reads it.
+    line: String,
+    /// Run on another machine or in a container (`Segment::elsewhere`).
+    elsewhere: bool,
+    /// The shell that reads it.
+    reads_as: Reading,
+}
+
+/// How a reason names the line a segment makes when its literal `$(echo
+/// …)` and `$(printf …)` are read as what they print.
+const SPELLED: &str = "the line as its substitutions print it";
+
+/// What a runner runs out of `seg`'s words, or out of the line around it,
+/// as command lines of their own (Dec 2026; limits SECURITY.md documented,
+/// measured on the released 0.26.3, Dec 8, 2026):
+///
+/// - a runner's string: `su -c`, `runuser -c`, `script -c`, `flock -c`,
+///   `sg`, `env -S`, `watch '…'` (which hands its words to `sh -c`),
+///   `trap '…' EXIT`, and `parallel`'s command (which it hands to a shell);
+/// - what `find -exec`, `-execdir`, `-ok` and `-okdir` run;
+/// - a literal piped into a shell that reads its input (`echo '…' | sh`,
+///   `printf '…' | bash`, `'…' | powershell -Command -`, `echo … | cmd`),
+///   and a here-string fed to one (`bash <<< '…'`);
+/// - the words `eval` joins and runs, where its one-word reading does not
+///   apply (`eval kubectl delete pod web-1`, `` eval `echo …` ``);
+/// - an alias set earlier on the line, where its name is the first word;
+/// - the line with its literal `$(echo …)` and `$(printf …)` read as what
+///   they print: `$(echo kubectl) delete pod web-1` runs `kubectl`;
+/// - and what runs elsewhere: the command `ssh` hands the remote shell, the
+///   one `docker exec`, `docker run`, `docker compose exec` or `kubectl
+///   exec` runs in a container (`Segment::elsewhere`), with the programs
+///   ssh's own options run here (`-o ProxyCommand`, `LocalCommand`,
+///   `KnownHostsCommand`).
+///
+/// `piped_from` is the words of the segment piped into this one, when one
+/// is; `aliases` the aliases set before it on the line.
+fn runner_lines(
+    seg: &Segment,
+    piped_from: Option<&str>,
+    aliases: &[(String, String)],
+) -> Vec<RunnerLine> {
+    let words = crate::delete::tokenize_public(seg.command());
+    // The runners only a POSIX shell has (`su`, `script`, `flock`, `trap`,
+    // `find -exec`, an alias, `eval`, a substitution, a here-string) are
+    // read where bash reads the line. cmd and PowerShell have none of them
+    // (their `find` is Windows' text search), and their spelling of the
+    // same words is not one these runners take: under the cmd reading `\;`
+    // is a `\` and the end of the line.
+    let in_bash = !matches!(
+        READING.with(|r| r.get()),
+        Reading::Cmd | Reading::PowerShell
+    );
+    let mut out: Vec<RunnerLine> = Vec::new();
+    let mut add = |label: String, line: String, elsewhere: bool, reads_as: Reading| {
+        if !line.trim().is_empty() {
+            out.push(RunnerLine {
+                label,
+                line,
+                elsewhere,
+                reads_as,
+            });
+        }
+    };
+    let chain = crate::delete::runner_chain(&words);
+    for (name, at) in &chain {
+        let rest = &words[at + 1..];
+        let posix = Reading::Posix;
+        match name.as_str() {
+            "su" | "runuser" if in_bash => {
+                if let Some(l) = dash_c(
+                    rest,
+                    "ugGsw",
+                    &[
+                        "user",
+                        "group",
+                        "supp-group",
+                        "shell",
+                        "whitelist-environment",
+                    ],
+                    'c',
+                    &["command", "session-command"],
+                ) {
+                    add(format!("{name} -c"), l, false, posix);
+                }
+            }
+            "script" if in_bash => {
+                if let Some(l) = dash_c(
+                    rest,
+                    "EIOBTmo",
+                    &[
+                        "echo",
+                        "log-in",
+                        "log-out",
+                        "log-io",
+                        "log-timing",
+                        "logging-format",
+                        "output-limit",
+                    ],
+                    'c',
+                    &["command"],
+                ) {
+                    add("script -c".to_string(), l, false, posix);
+                }
+            }
+            "flock" if in_bash => {
+                if let Some(l) = dash_c(
+                    rest,
+                    "wE",
+                    &["wait", "timeout", "conflict-exit-code"],
+                    'c',
+                    &["command"],
+                ) {
+                    add("flock -c".to_string(), l, false, posix);
+                }
+            }
+            "env" if in_bash => {
+                if let Some(l) = dash_c(rest, "uCP", &["unset", "chdir"], 'S', &["split-string"]) {
+                    add("env -S".to_string(), l, false, posix);
+                }
+            }
+            "sg" if in_bash => {
+                if let Some(l) = sg_line(rest) {
+                    add("sg".to_string(), l, false, posix);
+                }
+            }
+            "watch" if in_bash => {
+                if let Some(l) = watch_line(rest) {
+                    add("watch".to_string(), l, false, posix);
+                }
+            }
+            "trap" if in_bash => {
+                if let Some(l) = trap_line(rest) {
+                    add("trap".to_string(), l, false, posix);
+                }
+            }
+            // `eval a b c` runs `a b c`: eval joins its words with spaces
+            // and runs the result. One quoted word is read by `wrapped_eval`
+            // with every rule; the rest (`eval kubectl delete pod web-1`,
+            // `` eval `echo …` ``, `eval $(…)`) is read here, for denies.
+            "eval" if in_bash && wrapped_eval(seg).is_none() => {
+                let words = rest.strip_prefix(&["--".to_string()]).unwrap_or(rest);
+                add("eval".to_string(), words.join(" "), false, posix);
+            }
+            "parallel" if in_bash => {
+                let (lines, remote) = parallel_lines(rest);
+                for l in lines {
+                    add("parallel".to_string(), l, remote, posix);
+                }
+            }
+            "find" | "gfind" if in_bash => {
+                for l in find_exec_lines(rest) {
+                    add("find -exec".to_string(), l, false, posix);
+                }
+            }
+            "ssh" => {
+                let (remote, local) = ssh_lines(rest);
+                for l in local {
+                    add("ssh's own options".to_string(), l, false, posix);
+                }
+                for l in remote {
+                    add("ssh".to_string(), l, true, posix);
+                }
+            }
+            "docker" | "podman" | "nerdctl" | "docker-compose" | "podman-compose" => {
+                for (how, l) in container_lines(name, rest) {
+                    add(how, l, true, posix);
+                }
+            }
+            "kubectl" | "oc" => {
+                if let Some(l) = kubectl_exec_line(rest) {
+                    add(format!("{name} exec"), l, true, posix);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some((shell, reads_as)) = stdin_shell(&words, &chain) {
+        let powershell = reads_as == Reading::PowerShell;
+        if let Some(text) = piped_from.and_then(|p| literal_printed(p, powershell)) {
+            add(format!("the input of {shell}"), text, false, reads_as);
+        }
+        if let Some(text) = here_string(&seg.text).filter(|_| in_bash) {
+            add(format!("the input of {shell}"), text, false, reads_as);
+        }
+    }
+    // An alias is expanded for the first word only, and only where it is
+    // not quoted.
+    let raw = seg.command().trim_start();
+    if let Some(first) = raw.split_whitespace().next().filter(|_| in_bash) {
+        if let Some((name, value)) = aliases.iter().rev().find(|(n, _)| n == first) {
+            add(
+                format!("the alias {name}"),
+                format!("{value}{}", &raw[first.len()..]),
+                false,
+                Reading::Posix,
+            );
+        }
+    }
+    if let Some(folded) = fold_literal_substitutions(&seg.text).filter(|_| in_bash) {
+        add(SPELLED.to_string(), folded, false, Reading::Posix);
+    }
+    out
+}
+
+/// The string given to a runner's `-<c>` (or its long spelling), with the
+/// runner's other options that take a value read over: `su -s /bin/bash -c
+/// '…' bob`, `script -qc '…' /dev/null`, `flock -w 5 /tmp/l -c '…'`. The
+/// options may come after an operand, as getopt lets them.
+fn dash_c(
+    rest: &[String],
+    value_short: &str,
+    value_long: &[&str],
+    c: char,
+    c_long: &[&str],
+) -> Option<String> {
+    let mut i = 0;
+    while let Some(tok) = rest.get(i) {
+        if tok == "--" {
+            return None;
+        }
+        if let Some(name) = tok.strip_prefix("--") {
+            let (n, v) = match name.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (name, None),
+            };
+            if c_long.contains(&n) {
+                return v.map(str::to_string).or_else(|| rest.get(i + 1).cloned());
+            }
+            if v.is_none() && value_long.contains(&n) {
+                i += 1;
+            }
+        } else if tok.len() > 1 && tok.starts_with('-') {
+            let letters: Vec<char> = tok.chars().skip(1).collect();
+            for (k, ch) in letters.iter().enumerate() {
+                if *ch == c || value_short.contains(*ch) {
+                    let attached: String = letters[k + 1..].iter().collect();
+                    let value = if attached.is_empty() {
+                        i += 1;
+                        rest.get(i).cloned()
+                    } else {
+                        Some(attached)
+                    };
+                    if *ch == c {
+                        return value;
+                    }
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `sg [-] group [-c] command`: the command is handed to `/bin/sh -c`.
+fn sg_line(rest: &[String]) -> Option<String> {
+    let mut i = usize::from(rest.first().map(String::as_str) == Some("-"));
+    rest.get(i)?;
+    i += 1;
+    if rest.get(i).map(String::as_str) == Some("-c") {
+        i += 1;
+    }
+    let line = rest.get(i..)?.join(" ");
+    (!line.trim().is_empty()).then_some(line)
+}
+
+/// What `watch` runs: its words after its own options, joined and handed to
+/// `sh -c`, unless `-x` (`--exec`) runs them as they are, which the runner
+/// chain reads.
+fn watch_line(rest: &[String]) -> Option<String> {
+    let mut i = 0;
+    while let Some(t) = rest.get(i) {
+        if t == "--" {
+            i += 1;
+            break;
+        }
+        if !t.starts_with('-') || t == "-" {
+            break;
+        }
+        if t == "--exec" || (!t.starts_with("--") && t.contains('x')) {
+            return None;
+        }
+        if matches!(t.as_str(), "-n" | "--interval" | "-q" | "--equexit") {
+            i += 1;
+        }
+        i += 1;
+    }
+    let line = rest.get(i..)?.join(" ");
+    (!line.trim().is_empty()).then_some(line)
+}
+
+/// `trap 'command' SIGNAL…`: the string runs in this shell when the signal
+/// comes (or at exit, for `EXIT`). One operand alone, `-`, `-l` and `-p`
+/// set or show nothing to run.
+fn trap_line(rest: &[String]) -> Option<String> {
+    let args = match rest.first().map(String::as_str) {
+        Some("--") => &rest[1..],
+        _ => rest,
+    };
+    let first = args.first()?;
+    if args.len() < 2 || first == "-" || (first.starts_with('-') && first.len() > 1) {
+        return None;
+    }
+    Some(first.clone())
+}
+
+/// What GNU `parallel` runs: its command words, joined and handed to a
+/// shell, before `:::`, `::::`, `:::+` or `::::+`; with no command, each
+/// argument after `:::` is a command line of its own. Whether `-S` (or
+/// `--sshlogin`, `--slf`) sends the jobs to other machines.
+fn parallel_lines(rest: &[String]) -> (Vec<String>, bool) {
+    const SHORT: &str = "aCdEIjJLNnPsS";
+    const LONG: [&str; 38] = [
+        "arg-file",
+        "colsep",
+        "delimiter",
+        "eof",
+        "jobs",
+        "max-procs",
+        "profile",
+        "max-lines",
+        "max-replace-args",
+        "max-args",
+        "max-chars",
+        "sshlogin",
+        "sshloginfile",
+        "slf",
+        "results",
+        "res",
+        "joblog",
+        "workdir",
+        "wd",
+        "tmpdir",
+        "tempdir",
+        "timeout",
+        "delay",
+        "memfree",
+        "load",
+        "halt",
+        "halt-on-error",
+        "retries",
+        "tag-string",
+        "tagstring",
+        "basefile",
+        "bf",
+        "return",
+        "transfer-file",
+        "tf",
+        "nice",
+        "rpl",
+        "env",
+    ];
+    let separator = |t: &str| matches!(t, ":::" | "::::" | ":::+" | "::::+");
+    let mut remote = false;
+    let mut i = 0;
+    while let Some(t) = rest.get(i) {
+        if separator(t) || !t.starts_with('-') || t == "-" {
+            break;
+        }
+        if t == "--" {
+            i += 1;
+            break;
+        }
+        if let Some(name) = t.strip_prefix("--") {
+            let n = name.split('=').next().unwrap_or("");
+            if matches!(n, "sshlogin" | "sshloginfile" | "slf") {
+                remote = true;
+            }
+            if !name.contains('=') && LONG.contains(&n) {
+                i += 1;
+            }
+        } else {
+            let letters: Vec<char> = t.chars().skip(1).collect();
+            for (k, c) in letters.iter().enumerate() {
+                if *c == 'S' {
+                    remote = true;
+                }
+                if SHORT.contains(*c) {
+                    if k + 1 == letters.len() {
+                        i += 1;
+                    }
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    let rest = rest.get(i..).unwrap_or(&[]);
+    let sep = rest.iter().position(|t| separator(t));
+    let command = &rest[..sep.unwrap_or(rest.len())];
+    if !command.is_empty() {
+        return (vec![command.join(" ")], remote);
+    }
+    let mut lines = Vec::new();
+    if let Some(p) = sep.filter(|p| rest[*p] == ":::") {
+        for arg in rest[p + 1..].iter().take_while(|t| !separator(t)) {
+            lines.push(arg.clone());
+        }
+    }
+    (lines, remote)
+}
+
+/// The commands `find -exec`, `-execdir`, `-ok` and `-okdir` run, each up to
+/// its `;` (written `\;` or quoted), or up to a `+` that follows `{}`, with
+/// `{}` where find puts each path. Run as words, not through a shell. An
+/// `-exec` with no end is find's own error, and find then runs nothing at
+/// all: no line. That is also how cmd and PowerShell leave `\;` (the `;`
+/// ends the line there and the `\` is a word of its own), and read as a
+/// command `rm {} \` named the drive's root on Windows.
+fn find_exec_lines(rest: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        if matches!(rest[i].as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+            let start = i + 1;
+            let mut j = start;
+            let end = loop {
+                match rest.get(j).map(String::as_str) {
+                    None => return Vec::new(),
+                    Some(";" | "\\;") => break j,
+                    Some("+") if j > start && rest[j - 1] == "{}" => break j,
+                    _ => j += 1,
+                }
+            };
+            if end > start {
+                out.push(quote_words(&rest[start..end]));
+            }
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// What `ssh` runs: on the remote host, the words after the host, joined by
+/// spaces as ssh joins them for the remote shell (and `-o RemoteCommand`);
+/// on this machine, the programs its own options name (`-o ProxyCommand`,
+/// `LocalCommand`, `KnownHostsCommand`, as git's ssh reading has them). `-N`,
+/// `-W`, `-O`, `-G`, `-V`, `-Q` and `-s` run no remote command.
+///
+/// OpenSSH reads its options, the destination, and then its options again
+/// unless a `--` ended them: `ssh host -t cmd` and `ssh host -- cmd` both
+/// run `cmd` (its `main`, the second `getopt` pass).
+fn ssh_lines(rest: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut options: Vec<String> = Vec::new();
+    let mut no_command = false;
+    let (mut i, ended) = ssh_options(rest, 0, &mut options, &mut no_command);
+    let has_destination = rest.get(i).is_some();
+    if has_destination {
+        i += 1;
+        if !ended {
+            i = ssh_options(rest, i, &mut options, &mut no_command).0;
+        }
+    }
+    let mut remote = Vec::new();
+    let mut local = Vec::new();
+    for o in &options {
+        let Some((name, value)) = o
+            .split_once(['=', ' '])
+            .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_string()))
+        else {
+            continue;
+        };
+        if value.is_empty() || value.eq_ignore_ascii_case("none") {
+            continue;
+        }
+        match name.as_str() {
+            "remotecommand" => remote.push(value),
+            "proxycommand" | "localcommand" | "knownhostscommand" => local.push(value),
+            _ => {}
+        }
+    }
+    if !no_command && has_destination {
+        let line = rest.get(i..).unwrap_or_default().join(" ");
+        if !line.trim().is_empty() {
+            remote.push(line);
+        }
+    }
+    (remote, local)
+}
+
+/// One `getopt` pass over ssh's options from `i`: where it stopped, and
+/// whether a `--` ended it. `-o` values are kept in `options`; an option
+/// that runs no remote command sets `no_command`.
+fn ssh_options(
+    rest: &[String],
+    mut i: usize,
+    options: &mut Vec<String>,
+    no_command: &mut bool,
+) -> (usize, bool) {
+    const VALUE: &str = "BbcDEeFIiJLlmOoPpQRSWw";
+    while let Some(t) = rest.get(i) {
+        if t == "--" {
+            return (i + 1, true);
+        }
+        if !t.starts_with('-') || t == "-" {
+            break;
+        }
+        let letters: Vec<char> = t.chars().skip(1).collect();
+        for (k, c) in letters.iter().enumerate() {
+            if "NWOGVQs".contains(*c) {
+                *no_command = true;
+            }
+            if VALUE.contains(*c) {
+                let attached: String = letters[k + 1..].iter().collect();
+                let value = if attached.is_empty() {
+                    i += 1;
+                    rest.get(i).cloned().unwrap_or_default()
+                } else {
+                    attached
+                };
+                if *c == 'o' {
+                    options.push(value);
+                }
+                break;
+            }
+        }
+        i += 1;
+    }
+    (i, false)
+}
+
+/// What a container runs: `docker exec [OPTIONS] CONTAINER COMMAND…`,
+/// `docker run [OPTIONS] IMAGE COMMAND…` (with `--entrypoint` in front),
+/// their `container` spellings, `docker compose exec` and `run`, and the
+/// same for `podman`, `nerdctl` and `docker-compose`. Run as words in the
+/// container, not through this machine's shell. Each comes with how a
+/// reason names it.
+fn container_lines(head: &str, rest: &[String]) -> Vec<(String, String)> {
+    const GLOBAL: [&str; 10] = [
+        "-H",
+        "--host",
+        "--context",
+        "-c",
+        "--config",
+        "-l",
+        "--log-level",
+        "--tlscacert",
+        "--tlscert",
+        "--tlskey",
+    ];
+    const COMPOSE: [&str; 10] = [
+        "-f",
+        "--file",
+        "-p",
+        "--project-name",
+        "--profile",
+        "--env-file",
+        "--project-directory",
+        "--ansi",
+        "--parallel",
+        "--progress",
+    ];
+    let skip = |words: &[String], mut i: usize, takes: &[&str]| {
+        while let Some(t) = words.get(i) {
+            if !t.starts_with('-') || t == "-" {
+                break;
+            }
+            if takes.contains(&t.as_str()) {
+                i += 1;
+            }
+            i += 1;
+        }
+        i
+    };
+    let compose_cli = head.ends_with("-compose");
+    let mut i = skip(rest, 0, if compose_cli { &COMPOSE } else { &GLOBAL });
+    let mut compose = compose_cli;
+    if !compose_cli {
+        match rest.get(i).map(String::as_str) {
+            Some("container") => i += 1,
+            Some("compose") => {
+                compose = true;
+                i = skip(rest, i + 1, &COMPOSE);
+            }
+            _ => {}
+        }
+    }
+    let Some(sub) = rest.get(i).map(String::as_str) else {
+        return Vec::new();
+    };
+    let label = if compose {
+        format!("{head} {} {sub}", if compose_cli { "" } else { "compose" }).replace("  ", " ")
+    } else {
+        format!("{head} {sub}")
+    };
+    let args = &rest[i + 1..];
+    let (short, long): (&str, &[&str]) = match sub {
+        "exec" => (
+            "euw",
+            &["env", "env-file", "user", "workdir", "detach-keys", "index"],
+        ),
+        "run" => (
+            "aceghlmpuvw",
+            &[
+                "add-host",
+                "annotation",
+                "attach",
+                "blkio-weight",
+                "cap-add",
+                "cap-drop",
+                "cgroup-parent",
+                "cgroupns",
+                "cidfile",
+                "cpu-period",
+                "cpu-quota",
+                "cpu-rt-period",
+                "cpu-rt-runtime",
+                "cpu-shares",
+                "cpus",
+                "cpuset-cpus",
+                "cpuset-mems",
+                "device",
+                "device-cgroup-rule",
+                "device-read-bps",
+                "device-read-iops",
+                "device-write-bps",
+                "device-write-iops",
+                "dns",
+                "dns-option",
+                "dns-search",
+                "domainname",
+                "entrypoint",
+                "env",
+                "env-file",
+                "expose",
+                "gpus",
+                "group-add",
+                "health-cmd",
+                "health-interval",
+                "health-retries",
+                "health-start-period",
+                "health-start-interval",
+                "health-timeout",
+                "hostname",
+                "ip",
+                "ip6",
+                "ipc",
+                "isolation",
+                "kernel-memory",
+                "label",
+                "label-file",
+                "link",
+                "link-local-ip",
+                "log-driver",
+                "log-opt",
+                "mac-address",
+                "memory",
+                "memory-reservation",
+                "memory-swap",
+                "memory-swappiness",
+                "mount",
+                "name",
+                "network",
+                "network-alias",
+                "oom-score-adj",
+                "pid",
+                "pids-limit",
+                "platform",
+                "publish",
+                "pull",
+                "restart",
+                "runtime",
+                "security-opt",
+                "shm-size",
+                "stop-signal",
+                "stop-timeout",
+                "storage-opt",
+                "sysctl",
+                "tmpfs",
+                "ulimit",
+                "user",
+                "userns",
+                "uts",
+                "volume",
+                "volume-driver",
+                "volumes-from",
+                "workdir",
+            ],
+        ),
+        _ => return Vec::new(),
+    };
+    let mut entrypoint: Option<String> = None;
+    let mut j = 0;
+    while let Some(t) = args.get(j) {
+        if t == "--" {
+            j += 1;
+            break;
+        }
+        if !t.starts_with('-') || t == "-" {
+            break;
+        }
+        if let Some(name) = t.strip_prefix("--") {
+            match name.split_once('=') {
+                Some(("entrypoint", v)) => entrypoint = Some(v.to_string()),
+                Some(_) => {}
+                None if long.contains(&name) => {
+                    if name == "entrypoint" {
+                        entrypoint = args.get(j + 1).cloned();
+                    }
+                    j += 1;
+                }
+                None => {}
+            }
+        } else {
+            let letters: Vec<char> = t.chars().skip(1).collect();
+            if let Some(k) = letters.iter().position(|c| short.contains(*c)) {
+                if k + 1 == letters.len() {
+                    j += 1;
+                }
+            }
+        }
+        j += 1;
+    }
+    // The container or the image, then what runs there.
+    let Some(command) = args.get(j + 1..) else {
+        return Vec::new();
+    };
+    let mut words: Vec<String> = Vec::new();
+    if let Some(e) = entrypoint.filter(|e| !e.is_empty()) {
+        words.push(e);
+    }
+    words.extend(command.iter().cloned());
+    if words.is_empty() {
+        return Vec::new();
+    }
+    vec![(label, quote_words(&words))]
+}
+
+/// What `kubectl exec … -- COMMAND…` (and `oc exec`) runs in the pod: the
+/// words after `--`, run as they are.
+fn kubectl_exec_line(rest: &[String]) -> Option<String> {
+    let exec = rest.iter().position(|t| t == "exec")?;
+    let dashdash = rest.iter().position(|t| t == "--")?;
+    if dashdash < exec {
+        return None;
+    }
+    let command = &rest[dashdash + 1..];
+    (!command.is_empty()).then(|| quote_words(command))
+}
+
+/// The shell this segment's command is, when it reads its commands from its
+/// input: `sh`, `bash -s`, `zsh -` with no `-c` and no script file,
+/// `powershell -Command -` (or `-File -`, or a lone `-`), and `cmd` with no
+/// `/c` or `/k`. With how a reason names it and the shell that reads what
+/// it is fed.
+fn stdin_shell(words: &[String], chain: &[(String, usize)]) -> Option<(String, Reading)> {
+    let (head, at) = chain.last()?;
+    let args = &words[at + 1..];
+    match head.as_str() {
+        h if POSIX_SHELLS.contains(&h) || h == "ksh" => {
+            let mut i = 0;
+            while let Some(t) = args.get(i) {
+                if t == "--" || t == "-" {
+                    i += 1;
+                    break;
+                }
+                if !t.starts_with('-') && !t.starts_with('+') {
+                    break;
+                }
+                if !t.starts_with("--") {
+                    if t[1..].contains('c') {
+                        return None;
+                    }
+                    if t[1..].contains('s') {
+                        return Some((head.clone(), Reading::Posix));
+                    }
+                    if t == "-o" || t == "+o" || t == "-O" || t == "+O" {
+                        i += 1;
+                    }
+                }
+                i += 1;
+            }
+            (i >= args.len()).then(|| (head.clone(), Reading::Posix))
+        }
+        "powershell" | "pwsh" => {
+            let reads_input = args.iter().enumerate().any(|(k, a)| {
+                let name = a
+                    .strip_prefix("--")
+                    .or_else(|| a.strip_prefix('-'))
+                    .or_else(|| a.strip_prefix('/'))
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                let command_or_file = name == "c"
+                    || name == "f"
+                    || (name.len() >= 3 && "command".starts_with(&name))
+                    || (name.len() >= 2 && "file".starts_with(&name));
+                a == "-" || (command_or_file && args.get(k + 1).is_some_and(|n| n == "-"))
+            });
+            reads_input.then(|| (format!("{head} -Command -"), Reading::PowerShell))
+        }
+        "cmd" => {
+            let runs_string = args.iter().any(|a| {
+                let l = a.to_ascii_lowercase();
+                l == "/c" || l == "/k"
+            });
+            (!runs_string).then(|| ("cmd".to_string(), Reading::Cmd))
+        }
+        _ => None,
+    }
+}
+
+/// What a segment prints when it is a literal: `echo` (or PowerShell's
+/// `Write-Output`) of words the shell expands nothing in, `printf` of such
+/// a format and arguments, and, fed to PowerShell, a quoted string alone,
+/// which a PowerShell pipeline passes on as it is.
+fn literal_printed(command: &str, powershell: bool) -> Option<String> {
+    let toks = crate::delete::tokenize_detailed(command);
+    let first = toks.first()?;
+    let raw = command.trim_start();
+    if powershell && toks.len() == 1 && (raw.starts_with('\'') || raw.starts_with('"')) {
+        return (first.single_quoted || !first.text.contains('$')).then(|| first.text.clone());
+    }
+    literal_output_of(&toks)
+}
+
+/// What a literal `$( … )` or backtick substitution prints (`literal_output_of`).
+fn literal_output(inner: &str) -> Option<String> {
+    let segs = split_segments(inner);
+    if segs.len() != 1 || !segs[0].redirects.is_empty() {
+        return None;
+    }
+    literal_output_of(&crate::delete::tokenize_detailed(segs[0].command()))
+}
+
+/// What `echo` or `printf` prints, when every word after it is a literal:
+/// nothing the shell expands (`$`, a backtick) or opens (`*`, `?`, `[`),
+/// unless single quotes keep it. `None` for anything else.
+fn literal_output_of(toks: &[crate::delete::Tok]) -> Option<String> {
+    let (first, rest) = toks.split_first()?;
+    let literal = |t: &crate::delete::Tok| {
+        t.single_quoted || !(t.text.contains(['$', '`', '[']) || t.has_glob())
+    };
+    if !rest.iter().all(literal) {
+        return None;
+    }
+    match crate::delete::command_head(&first.text).as_str() {
+        "echo" | "write-output" | "write" => {
+            let mut words = rest;
+            let mut escapes = false;
+            while let Some(w) = words.first() {
+                let flags = w.text.len() > 1
+                    && w.text.starts_with('-')
+                    && w.text[1..].chars().all(|c| matches!(c, 'n' | 'e' | 'E'));
+                if !flags {
+                    break;
+                }
+                escapes |= w.text.contains('e');
+                words = &words[1..];
+            }
+            let text = words
+                .iter()
+                .map(|t| t.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if escapes {
+                unescape(&text)
+            } else {
+                Some(text)
+            }
+        }
+        "printf" => {
+            let (format, args) = rest.split_first()?;
+            if format.text.starts_with('-') {
+                return None;
+            }
+            let args: Vec<&str> = args.iter().map(|t| t.text.as_str()).collect();
+            printf_literal(&format.text, &args)
+        }
+        _ => None,
+    }
+}
+
+/// `\n`, `\t` and `\\` read as printf and `echo -e` read them; any other
+/// escape is not read.
+fn unescape(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next()? {
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            '\\' => out.push('\\'),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// What `printf FORMAT ARGS…` prints, for a format with `%s`, `%%` and the
+/// escapes `unescape` reads, used again while arguments remain. Any other
+/// conversion is not read.
+fn printf_literal(format: &str, args: &[&str]) -> Option<String> {
+    let format = unescape(format)?;
+    let mut out = String::new();
+    let mut next = 0usize;
+    loop {
+        let mut used = false;
+        let mut chars = format.chars();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                out.push(c);
+                continue;
+            }
+            match chars.next()? {
+                '%' => out.push('%'),
+                's' => {
+                    out.push_str(args.get(next).copied().unwrap_or(""));
+                    next += 1;
+                    used = true;
+                }
+                _ => return None,
+            }
+        }
+        if !used || next >= args.len() {
+            return Some(out);
+        }
+    }
+}
+
+/// `text` with every `$( … )` and backtick substitution in it read as what
+/// it prints, when each one is a literal `echo` or `printf`
+/// (`literal_output`): `$(echo kubectl) delete pod web-1` is `kubectl
+/// delete pod web-1`, and `eval "$(printf 'rm -rf %s' x)"` is `eval "rm
+/// -rf x"`. Until Dec 2026 the gate judged such a line by the words as
+/// written, `$(echo kubectl)` being a command no rule names, and `kubectl
+/// delete pod web-1` spelled that way was asked in enforce mode and ran in
+/// observe mode (measured on 0.26.3, Dec 8, 2026). `None` when there is
+/// none, or one of them is anything else: a command whose output the gate
+/// cannot know leaves the words as written. What is printed is word-split
+/// as the shell splits it, so a newline in it stands as a space.
+fn fold_literal_substitutions(text: &str) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut folded = false;
+    let (mut single, mut double) = (false, false);
+    let mut i = 0;
+    let printed = |inner: &str| -> Option<String> {
+        let o = literal_output(inner)?;
+        Some(o.trim_end_matches('\n').replace('\n', " "))
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '\\' if !single => {
+                out.push(c);
+                if let Some(n) = chars.get(i + 1) {
+                    out.push(*n);
+                }
+                i += 2;
+            }
+            '\'' if !double => {
+                single = !single;
+                out.push(c);
+                i += 1;
+            }
+            '"' if !single => {
+                double = !double;
+                out.push(c);
+                i += 1;
+            }
+            '`' if !single => {
+                let mut j = i + 1;
+                while j < chars.len() && chars[j] != '`' {
+                    if chars[j] == '\\' {
+                        j += 1;
+                    }
+                    j += 1;
+                }
+                if j >= chars.len() {
+                    return None;
+                }
+                let inner: String = chars[i + 1..j].iter().collect();
+                out.push_str(&printed(&inner)?);
+                folded = true;
+                i = j + 1;
+            }
+            '$' if !single && chars.get(i + 1) == Some(&'(') && chars.get(i + 2) != Some(&'(') => {
+                let start = i + 2;
+                let mut depth = 1usize;
+                let (mut in_single, mut in_double) = (false, false);
+                let mut j = start;
+                while j < chars.len() {
+                    match chars[j] {
+                        '\\' if !in_single => j += 1,
+                        '\'' if !in_double => in_single = !in_single,
+                        '"' if !in_single => in_double = !in_double,
+                        '(' if !in_single && !in_double => depth += 1,
+                        ')' if !in_single && !in_double => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if j >= chars.len() {
+                    return None;
+                }
+                let inner: String = chars[start..j].iter().collect();
+                out.push_str(&printed(&inner)?);
+                folded = true;
+                i = j + 1;
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    folded.then_some(out)
+}
+
+/// The word a here-string feeds the command (`bash <<< 'kubectl delete pod
+/// web-1'`), when it is a literal: nothing in it the shell expands, unless
+/// single quotes keep it.
+fn here_string(text: &str) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let (mut single, mut double) = (false, false);
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' if !single => i += 1,
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '<' if !single
+                && !double
+                && chars.get(i + 1) == Some(&'<')
+                && chars.get(i + 2) == Some(&'<') =>
+            {
+                let rest: String = chars[i + 3..].iter().collect();
+                let rest = rest.trim_start();
+                let toks = crate::delete::tokenize_detailed(rest);
+                let word = toks.first()?;
+                let literal = word.single_quoted || !word.text.contains(['$', '`']);
+                return (literal && !word.text.trim().is_empty()).then(|| word.text.clone());
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The aliases a segment sets: `alias k=kubectl`, `alias rmf='rm -rf'`,
+/// several to one `alias`. Read so that a later segment whose first word is
+/// one of them is also read as the alias's text (`runner_lines`); a shell
+/// that expands aliases runs that.
+fn alias_definitions(command: &str) -> Vec<(String, String)> {
+    let words = crate::delete::tokenize_public(command);
+    if words.first().map(String::as_str) != Some("alias") {
+        return Vec::new();
+    }
+    words[1..]
+        .iter()
+        .filter_map(|w| {
+            let (name, value) = w.split_once('=')?;
+            let ok = !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'));
+            (ok && !value.trim().is_empty()).then(|| (name.to_string(), value.to_string()))
+        })
+        .collect()
+}
+
+/// Words as a shell reads them back: each one that holds anything but plain
+/// characters single-quoted, so the line splits where the words did.
+fn quote_words(words: &[String]) -> String {
+    let mut out = String::new();
+    for (k, w) in words.iter().enumerate() {
+        if k > 0 {
+            out.push(' ');
+        }
+        let plain = !w.is_empty()
+            && w.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./:=@%+,{}".contains(c));
+        if plain {
+            out.push_str(w);
+        } else {
+            push_single_quoted(&mut out, w);
+        }
+    }
+    out
 }
 
 /// Whether what a `-c` or `eval` string writes stays where the line's own
@@ -3363,6 +4600,20 @@ pub struct Segment {
     /// one no rule allows makes an allowed line an ask, as a `$( … )` the
     /// policy could not read always did (`commands_inside`).
     pub inside: bool,
+    /// True when this segment runs on another machine or in a container: the
+    /// command `ssh` hands the remote shell (or `parallel -S` hands its
+    /// hosts), the one `docker exec`, `docker run` or `kubectl exec` runs in
+    /// a container, and whatever those read in their turn. It is matched
+    /// against deny rules and nothing else, as a line of a heredoc's body
+    /// is (`body_line`): a hard stop is one wherever it runs, and no path in
+    /// it is this machine's, so nothing in it is resolved, previewed,
+    /// insured, classified or read for context, and one that matches no
+    /// rule asks nothing. Until Dec 2026 such a command was not read at
+    /// all: `ssh host 'kubectl delete pod web-1'` and `docker exec web
+    /// kubectl delete pod web-1` were asked in enforce mode by the policy's
+    /// default and ran in observe mode, where the same command typed was
+    /// refused on the floor (measured on 0.26.3, Dec 8, 2026).
+    pub elsewhere: bool,
     /// True when the reading stopped at this segment with a command still
     /// inside it: a substitution past `MAX_INNER_DEPTH` levels, a `-c`
     /// string past `MAX_WRAP_DEPTH`, or one substitution more than
@@ -3626,6 +4877,7 @@ fn flush(
             literal_body: false,
             body_line: false,
             inside: false,
+            elsewhere: false,
             unread: false,
             joiner,
             dir: RunDir::Start,
@@ -3758,7 +5010,10 @@ fn inner_commands(s: &str) -> Vec<InnerCommand> {
 pub fn commands_inside(command: &str) -> Vec<String> {
     split_segments_deep(command)
         .into_iter()
-        .filter(|s| s.inside && !(s.wraps || s.scaffold || s.binds || s.keyword || s.body_line))
+        .filter(|s| {
+            s.inside
+                && !(s.wraps || s.scaffold || s.binds || s.keyword || s.body_line || s.elsewhere)
+        })
         .map(|s| s.text)
         .collect()
 }
@@ -4262,12 +5517,23 @@ mod tests {
             )]
         );
 
+        // `-EncodedCommand` is read as the command it encodes (Dec 2026; until
+        // then it was on this list).
+        assert_eq!(
+            inner("powershell -EncodedCommand ZQBjAGgAbwAgAGgAaQA="),
+            [(
+                "echo hi".to_string(),
+                "powershell -EncodedCommand".to_string()
+            )]
+        );
+
         // Not read: what runs is not on the line, or no string is handed.
+        // `-Command -` reads its input, which is read where a literal is
+        // piped in (`runner_lines`).
         for cmd in [
             "pwsh script.ps1",
             "powershell -File clean.ps1",
             "powershell -ExecutionPolicy Bypass -File clean.ps1",
-            "powershell -EncodedCommand ZQBjAGgAbwAgAGgAaQA=",
             "powershell -Command -",
             "powershell -NoProfile",
             "cmd script.bat",
@@ -5131,8 +6397,18 @@ mod tests {
             "eval ''",
         ] {
             let segs = split_segments_deep(not_read);
-            assert_eq!(segs.len(), 1, "{not_read}");
             assert!(!segs[0].wraps, "{not_read}");
+            // Since Dec 2026 the words eval joins are read as a line of
+            // their own, for denies only (`runner_lines`): `$cmd` and `ls
+            // more`. Nothing is read where there are no words.
+            assert!(
+                segs[1..]
+                    .iter()
+                    .all(|s| s.inside && s.via.as_deref() == Some("eval")),
+                "{not_read}: {segs:?}"
+            );
+            let words = !matches!(not_read, "eval" | "eval ''");
+            assert_eq!(segs.len(), if words { 2 } else { 1 }, "{not_read}");
         }
         // A single-quoted eval is read wherever it stands, and a wrapper
         // inside the eval is read on too.
@@ -5199,6 +6475,378 @@ mod tests {
         );
         // The plain split is unchanged: one segment, no reading through.
         assert_eq!(split_segments(two).len(), 1);
+    }
+
+    /// What a runner runs is read as segments of its own (Dec 2026): only a
+    /// deny is taken from them (`inside`), and what runs on another machine
+    /// or in a container is marked so (`elsewhere`).
+    #[test]
+    fn what_a_runner_runs_is_read_as_segments_of_its_own() {
+        let has = |line: &str, inner: &str, via: &str, elsewhere: bool| {
+            let segs = split_segments_deep(line);
+            assert!(
+                segs.iter().any(|s| s.text == inner
+                    && s.via.as_deref() == Some(via)
+                    && s.inside
+                    && s.elsewhere == elsewhere),
+                "{line}: {segs:?}"
+            );
+        };
+        let k = "kubectl delete pod web-1";
+        has("su -c 'kubectl delete pod web-1'", k, "su -c", false);
+        has("su - bob -c 'kubectl delete pod web-1'", k, "su -c", false);
+        has("sudo su -lc 'kubectl delete pod web-1'", k, "su -c", false);
+        has(
+            "runuser -l bob -c 'kubectl delete pod web-1'",
+            k,
+            "runuser -c",
+            false,
+        );
+        has(
+            "script -qc 'kubectl delete pod web-1' /dev/null",
+            k,
+            "script -c",
+            false,
+        );
+        has(
+            "flock -w 5 /tmp/l -c 'kubectl delete pod web-1'",
+            k,
+            "flock -c",
+            false,
+        );
+        has("sg docker -c 'kubectl delete pod web-1'", k, "sg", false);
+        has("env -S 'kubectl delete pod web-1'", k, "env -S", false);
+        has("watch -n 5 'kubectl delete pod web-1'", k, "watch", false);
+        has("trap 'kubectl delete pod web-1' EXIT", k, "trap", false);
+        has(
+            "parallel kubectl delete pod ::: web-1",
+            "kubectl delete pod",
+            "parallel",
+            false,
+        );
+        has(
+            "parallel ::: 'kubectl delete pod web-1'",
+            k,
+            "parallel",
+            false,
+        );
+        has(
+            "parallel -S host kubectl delete pod ::: web-1",
+            "kubectl delete pod",
+            "parallel",
+            true,
+        );
+        has(
+            "find . -exec kubectl delete pod {} \\;",
+            "kubectl delete pod {}",
+            "find -exec",
+            false,
+        );
+        has("ssh -p 22 host kubectl delete pod web-1", k, "ssh", true);
+        has("ssh host 'kubectl delete pod web-1'", k, "ssh", true);
+        // ssh reads its options again after the destination, and `--` ends
+        // them: each of these runs the command on the host.
+        has("ssh host -- kubectl delete pod web-1", k, "ssh", true);
+        has(
+            "ssh -i key app@host -- kubectl delete pod web-1",
+            k,
+            "ssh",
+            true,
+        );
+        has("ssh host -t -p 22 kubectl delete pod web-1", k, "ssh", true);
+        has("ssh -- host kubectl delete pod web-1", k, "ssh", true);
+        // eval joins its words and runs them.
+        has("eval kubectl delete pod web-1", k, "eval", false);
+        has("eval -- kubectl delete pod web-1", k, "eval", false);
+        for line in [
+            "eval `echo kubectl delete pod web-1`",
+            "eval $(echo kubectl delete pod web-1)",
+        ] {
+            let segs = split_segments_deep(line);
+            assert!(
+                segs.iter().any(|s| s.text == k && s.inside),
+                "{line}: {segs:?}"
+            );
+        }
+        has(
+            "ssh -o RemoteCommand='kubectl delete pod web-1' host",
+            k,
+            "ssh",
+            true,
+        );
+        has(
+            "ssh -o ProxyCommand='kubectl delete pod web-1' host",
+            k,
+            "ssh's own options",
+            false,
+        );
+        has(
+            "docker exec -it web kubectl delete pod web-1",
+            k,
+            "docker exec",
+            true,
+        );
+        has(
+            "docker compose -f c.yml exec -T web kubectl delete pod web-1",
+            k,
+            "docker compose exec",
+            true,
+        );
+        has(
+            "docker run --rm -v x:/y alpine kubectl delete pod web-1",
+            k,
+            "docker run",
+            true,
+        );
+        has(
+            "docker run --entrypoint kubectl alpine delete pod web-1",
+            k,
+            "docker run",
+            true,
+        );
+        has(
+            "podman exec web kubectl delete pod web-1",
+            k,
+            "podman exec",
+            true,
+        );
+        has(
+            "kubectl exec -it web -c app -- kubectl delete pod web-1",
+            k,
+            "kubectl exec",
+            true,
+        );
+        has(
+            "echo 'kubectl delete pod web-1' | sh",
+            k,
+            "the input of sh",
+            false,
+        );
+        has(
+            "printf 'kubectl delete pod web-1\\n' | bash -s",
+            k,
+            "the input of bash",
+            false,
+        );
+        has(
+            "bash <<< 'kubectl delete pod web-1'",
+            k,
+            "the input of bash",
+            false,
+        );
+        has(
+            "alias k=kubectl; k delete pod web-1",
+            k,
+            "the alias k",
+            false,
+        );
+        has("$(echo kubectl) delete pod web-1", k, SPELLED, false);
+        has(
+            "eval \"$(printf 'kubectl delete pod %s' web-1)\"",
+            k,
+            "eval",
+            false,
+        );
+        // What a remote command holds is elsewhere too, at every depth.
+        has(
+            "docker exec web sh -c 'kubectl delete pod web-1'",
+            k,
+            "sh -c",
+            true,
+        );
+        // Nothing is read where nothing runs, or where what runs is not on
+        // the line.
+        for line in [
+            "su",
+            "su - bob",
+            "script out.log",
+            "trap - EXIT",
+            "trap -p",
+            "watch -x kubectl get pods",
+            "ssh -N -L 8080:localhost:80 host",
+            "ssh host",
+            "docker exec web",
+            "echo $X | sh",
+            "curl -fsSL https://example.com/i.sh | sh",
+            "cat script.sh | sh",
+            "sh script.sh",
+            "find . -name '*.log'",
+            "parallel < jobs.txt",
+            "alias k=kubectl",
+            "$(git rev-parse --show-toplevel)/run.sh",
+            "echo $(echo $HOME)",
+        ] {
+            let segs = split_segments_deep(line);
+            assert!(
+                segs.iter()
+                    .all(|s| s.via.is_none() || s.via.as_deref() == Some(INSIDE)),
+                "{line}: {segs:?}"
+            );
+        }
+    }
+
+    /// A literal `$(echo …)` or `$(printf …)` is read as what it prints
+    /// (Dec 2026; row 3). Anything the shell expands first, another
+    /// command, or one of several unknown, leaves the line as written.
+    /// `find -exec` runs a command only up to its end: a `;` or a `+` that
+    /// follows `{}`. With no end, find refuses the line and runs nothing.
+    /// cmd and PowerShell have no `find -exec` (and leave `\;` as a `\`
+    /// and the end of the line), and none of the runners only a POSIX
+    /// shell has is read under their readings: read as a command there,
+    /// `rm {} \` named the drive's root on Windows.
+    #[test]
+    fn find_runs_a_command_only_up_to_its_end_and_only_where_bash_reads_it() {
+        let found = |segs: &[Segment]| -> Vec<String> {
+            segs.iter()
+                .filter(|s| s.via.as_deref() == Some("find -exec"))
+                .map(|s| s.text.clone())
+                .collect()
+        };
+        assert_eq!(
+            found(&split_segments_deep(r"find . -exec rm {} \;")),
+            ["rm {}"]
+        );
+        assert_eq!(
+            found(&split_segments_deep("find . -exec rm {} +")),
+            ["rm {}"]
+        );
+        assert_eq!(
+            found(&split_segments_deep("find . -exec echo + ';'")),
+            ["echo +"]
+        );
+        for no_end in [
+            "find . -exec kubectl delete pod web-1",
+            "find . -exec rm {} + -exec kubectl delete pod web-1",
+            "find . -exec echo + -name x",
+        ] {
+            assert!(found(&split_segments_deep(no_end)).is_empty(), "{no_end}");
+        }
+        for line in [
+            r"find . -name '*.log' -exec rm {} \;",
+            r"find . -type f -exec chmod 644 {} \;",
+            "su -c 'kubectl delete pod web-1'",
+            "trap 'kubectl delete pod web-1' EXIT",
+            "alias k=kubectl; k delete pod web-1",
+            "$(echo kubectl) delete pod web-1",
+        ] {
+            let typed = split_segments_deep(line);
+            assert!(typed.iter().any(|s| s.inside), "{line}: {typed:?}");
+            for reading in [Reading::Cmd, Reading::PowerShell] {
+                let read = respelled(line, reading).unwrap_or_else(|| line.to_string());
+                let segs = reading_as(reading, || split_segments_deep(&read));
+                let runners = ["find -exec", "su -c", "trap", "the alias k", SPELLED];
+                assert!(
+                    !segs
+                        .iter()
+                        .any(|s| s.via.as_deref().is_some_and(|v| runners.contains(&v))),
+                    "{line} as {reading:?} reads it: {segs:?}"
+                );
+            }
+        }
+        // What ssh runs is read under every reading: ssh is a program in
+        // each of these shells.
+        let line = "ssh host kubectl delete pod web-1";
+        for reading in [Reading::Cmd, Reading::PowerShell] {
+            let segs = reading_as(reading, || split_segments_deep(line));
+            assert!(
+                segs.iter()
+                    .any(|s| s.elsewhere && s.text == "kubectl delete pod web-1"),
+                "{reading:?}: {segs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_literal_echo_or_printf_substitution_is_read_as_what_it_prints() {
+        let f = fold_literal_substitutions;
+        assert_eq!(
+            f("$(echo kubectl) delete pod web-1").as_deref(),
+            Some("kubectl delete pod web-1")
+        );
+        assert_eq!(
+            f("`echo kubectl` delete pod web-1").as_deref(),
+            Some("kubectl delete pod web-1")
+        );
+        assert_eq!(
+            f("$(printf kubectl) delete pod web-1").as_deref(),
+            Some("kubectl delete pod web-1")
+        );
+        assert_eq!(
+            f("$(printf '%s' kubectl) delete").as_deref(),
+            Some("kubectl delete")
+        );
+        assert_eq!(
+            f("eval \"$(printf 'rm -rf %s' x)\"").as_deref(),
+            Some("eval \"rm -rf x\"")
+        );
+        assert_eq!(
+            f("$(echo -n kube)ctl delete").as_deref(),
+            Some("kubectl delete")
+        );
+        assert_eq!(f("echo $(echo 'a b')").as_deref(), Some("echo a b"));
+        assert_eq!(f("echo $(printf 'a\\nb\\n')").as_deref(), Some("echo a b"));
+        assert_eq!(f("$(echo $X) delete"), None);
+        assert_eq!(f("$(echo *) x"), None);
+        assert_eq!(f("$(cat name) delete"), None);
+        assert_eq!(f("$(echo kubectl) $(whoami)"), None);
+        assert_eq!(f("echo '$(echo x)'"), None);
+        assert_eq!(f("echo $((1+2))"), None);
+        assert_eq!(f("$(printf '%d' 3) x"), None);
+        assert_eq!(f("$(echo -e 'a\\qb') x"), None);
+        assert_eq!(f("ls"), None);
+    }
+
+    /// `powershell -EncodedCommand` is read as the command it encodes (Dec
+    /// 2026; row 4), and `-Command -` reads what is piped into it.
+    #[test]
+    fn powershell_encoded_command_is_read_as_the_command_it_encodes() {
+        assert_eq!(base64_decode("aGk=").as_deref(), Some(&b"hi"[..]));
+        assert_eq!(base64_decode("aGk").as_deref(), Some(&b"hi"[..]));
+        assert_eq!(base64_decode("a*b"), None);
+        let enc = "UgBlAG0AbwB2AGUALQBJAHQAZQBtACAALQBSAGUAYwB1AHIAcwBlACAALQBGAG8AcgBjAGUAIABDADoAXAB4AA==";
+        for line in [
+            format!("powershell -EncodedCommand {enc}"),
+            format!("pwsh -enc {enc}"),
+            format!("powershell.exe -NoProfile -ec {enc}"),
+            format!("powershell -e {enc}"),
+        ] {
+            let segs = split_segments_deep(&line);
+            assert!(
+                segs.iter()
+                    .any(|s| s.text == r"Remove-Item -Recurse -Force C:\x"
+                        && s.via
+                            .as_deref()
+                            .is_some_and(|v| v.ends_with("-EncodedCommand"))),
+                "{line}: {segs:?}"
+            );
+        }
+        assert_eq!(split_segments_deep("powershell -enc not*base64").len(), 1);
+        // A lone surrogate, or an odd byte at the end, is U+FFFD in what
+        // PowerShell runs (.NET's decoder); the rest is read all the same.
+        for enc in [
+            "UgBlAG0AbwB2AGUALQBJAHQAZQBtACAALQBSAGUAYwB1AHIAcwBlACAALQBGAG8AcgBjAGUAIABDADoAXAB4AADY",
+            "UgBlAG0AbwB2AGUALQBJAHQAZQBtACAALQBSAGUAYwB1AHIAcwBlACAALQBGAG8AcgBjAGUAIABDADoAXAB4AEE=",
+        ] {
+            let segs = split_segments_deep(&format!("powershell -enc {enc}"));
+            assert!(
+                segs.iter().any(|s| s.text.starts_with(r"Remove-Item -Recurse -Force C:\x")
+                    && s.text.ends_with(char::REPLACEMENT_CHARACTER)),
+                "{enc}: {segs:?}"
+            );
+        }
+        assert_eq!(split_segments_deep("powershell -File x.ps1").len(), 1);
+        for line in [
+            r"echo 'Remove-Item -Recurse -Force C:\x' | powershell -Command -",
+            r"'Remove-Item -Recurse -Force C:\x' | pwsh -c -",
+        ] {
+            let segs = split_segments_deep(line);
+            assert!(
+                segs.iter()
+                    .any(|s| s.text == r"Remove-Item -Recurse -Force C:\x"
+                        && s.via.as_deref().is_some_and(|v| v.ends_with("-Command -"))),
+                "{line}: {segs:?}"
+            );
+        }
     }
 
     #[test]
