@@ -1036,6 +1036,88 @@ fn append_write_entry(
     });
 }
 
+/// A call to an MCP tool, as Claude Code sends it to a hook (captured Dec 18,
+/// 2026, Claude Code 2.1.352): `tool_name` is `mcp__<server>__<tool>`,
+/// `tool_input` the arguments as the server's schema names them, and
+/// `mcp_server` says which server.
+#[derive(Debug)]
+struct McpCall {
+    tool: String,
+    input: String,
+    cwd: String,
+    session: Option<String>,
+    post: bool,
+}
+
+fn parse_mcp_call(raw: &str) -> Option<McpCall> {
+    let v: serde_json::Value =
+        serde_json::from_str(raw.trim_start_matches('\u{feff}').trim()).ok()?;
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+    let tool = s("tool_name").filter(|t| t.starts_with("mcp__"))?;
+    let post = match s("hook_event_name")?.as_str() {
+        "PreToolUse" => false,
+        "PostToolUse" => true,
+        _ => return None,
+    };
+    Some(McpCall {
+        tool,
+        input: v
+            .get("tool_input")
+            .map(|i| i.to_string())
+            .unwrap_or_default(),
+        cwd: s("cwd").unwrap_or_default(),
+        session: s("session_id"),
+        post,
+    })
+}
+
+/// The record of an MCP tool's call: its tool and the start of its input,
+/// with no verdict, since none was given.
+fn record_mcp_call(call: &McpCall) {
+    const MOST: usize = 400;
+    let start_dir = start_dir_of(&call.cwd);
+    let Ok(paths) = locate_call(Dialect::ClaudeCode, &start_dir) else {
+        return;
+    };
+    let Ok(log) = AuditLog::new(&paths.state_dir) else {
+        return;
+    };
+    let mut command = format!("{} {}", call.tool, call.input);
+    if command.chars().count() > MOST {
+        command = command.chars().take(MOST).collect::<String>() + "…";
+    }
+    let (ts_ms, ts) = now();
+    let _ = log.append(&AuditEntry {
+        call_id: None,
+        mode: None,
+        enforced: None,
+        floor: None,
+        coverage: None,
+        ts_ms,
+        ts,
+        source: "hook".into(),
+        actor: Some(Dialect::ClaudeCode.actor().to_string()),
+        decided_by: None,
+        command,
+        decision: "seen".into(),
+        matched_rule: None,
+        reason: "an MCP tool's call, recorded: the gate judges one only where its tool is named \
+                 like a write and names a path"
+            .into(),
+        signals: vec![],
+        escalated: false,
+        session: call.session.clone(),
+        backup: None,
+        preview: None,
+        intent: None,
+        approved: None,
+        exit_code: None,
+        cwd: call.cwd.clone(),
+        prev: None,
+        hash: None,
+    });
+}
+
 /// Refuse a write to the gate's own configuration - the rule that predates
 /// the policy path and does not depend on it.
 fn protected_write(w: &FileWrite, path: &str, protected: crate::protect::Protected) -> Outcome {
@@ -2245,6 +2327,30 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
             exit_code: 0,
             audit_seq: None,
         });
+    }
+
+    // An MCP tool's call (0.29.0): each is recorded, and one whose tool is
+    // named like a write and names a path is judged as a native write is,
+    // the floor first. Nothing else of a call is judged yet: a `command` in
+    // its input is the server's, not a shell line the gate was asked about,
+    // and the harness's own flow decides it.
+    if let Some(call) = parse_mcp_call(&buf) {
+        let silent = Outcome {
+            rendered: None,
+            exit_code: 0,
+            audit_seq: None,
+        };
+        if call.post {
+            return Ok(silent);
+        }
+        if let Some(w) = parse_file_write(&buf) {
+            let out = gate_file_write(&w);
+            if out.rendered.is_some() || out.exit_code != 0 {
+                return Ok(out);
+            }
+        }
+        record_mcp_call(&call);
+        return Ok(silent);
     }
 
     // A patch before the shell reader (Sep 19, 2026, captured): Codex sends

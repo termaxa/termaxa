@@ -2952,6 +2952,11 @@ fn install_claude_hook(dir: &Path) -> Result<bool> {
     if ensure_hook(arr, WRITE_MATCHER) {
         println!("✓ installed PreToolUse write-tool hook in .claude/settings.json");
     }
+    // A third, on MCP tools (0.29.0): each call is recorded, and one whose
+    // tool is named like a write and names a path is judged by that path.
+    if ensure_hook(arr, MCP_MATCHER) {
+        println!("✓ installed PreToolUse MCP-tool hook in .claude/settings.json");
+    }
     let closed = fail_closed(arr);
     if closed > 0 {
         println!("✓ the PreToolUse hooks fail closed: a termaxa that cannot start, fails or");
@@ -3117,6 +3122,10 @@ fn ensure_shell_hook(arr: &mut Vec<Value>) -> ShellHook {
 /// fingerprint still notices a change that got through.
 const WRITE_MATCHER: &str = "Write|Edit|MultiEdit|NotebookEdit";
 
+/// Claude Code's matcher for every MCP server's tools: a regular
+/// expression on `mcp__<server>__<tool>`.
+const MCP_MATCHER: &str = "mcp__.*";
+
 /// Add the Termaxa hook for `matcher` if it is not already there. Returns
 /// whether it inserted.
 ///
@@ -3156,7 +3165,11 @@ fn print_hook_snippet_text() -> String {
             "hooks": [{ "type": "command", "command": "termaxa hook" }]
         })
     };
-    let mut pre = vec![entry(BASH_MATCHER), entry(WRITE_MATCHER)];
+    let mut pre = vec![
+        entry(BASH_MATCHER),
+        entry(WRITE_MATCHER),
+        entry(MCP_MATCHER),
+    ];
     fail_closed(&mut pre);
     let snippet = json!({
         "hooks": {
@@ -5339,7 +5352,10 @@ mod tests {
         install_claude_hook(&proj).unwrap();
 
         let settings = proj.join(".claude").join("settings.json");
-        assert_eq!(pre_matchers(&settings), vec![BASH_MATCHER, WRITE_MATCHER]);
+        assert_eq!(
+            pre_matchers(&settings),
+            vec![BASH_MATCHER, WRITE_MATCHER, MCP_MATCHER]
+        );
 
         // The write matcher is registered at PostToolUse as well (#95): a
         // write a path rule named gets a receipt with the hash afterwards.
@@ -5370,7 +5386,7 @@ mod tests {
         install_claude_hook(&proj).unwrap();
         assert_eq!(
             pre_matchers(&proj.join(".claude").join("settings.json")),
-            vec![BASH_MATCHER, WRITE_MATCHER]
+            vec![BASH_MATCHER, WRITE_MATCHER, MCP_MATCHER]
         );
     }
 
@@ -5383,7 +5399,7 @@ mod tests {
 
         assert_eq!(
             pre_matchers(&proj.join(".claude").join("settings.json")),
-            vec![BASH_MATCHER, WRITE_MATCHER]
+            vec![BASH_MATCHER, WRITE_MATCHER, MCP_MATCHER]
         );
     }
 
@@ -5415,20 +5431,29 @@ mod tests {
             "a widened hook asks for a restart"
         );
         let v: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
-        for event in ["PreToolUse", "PostToolUse"] {
+        for (event, expected) in [
+            (
+                "PreToolUse",
+                &[BASH_MATCHER, WRITE_MATCHER, MCP_MATCHER][..],
+            ),
+            ("PostToolUse", &[BASH_MATCHER, WRITE_MATCHER][..]),
+        ] {
             let matchers: Vec<&str> = v["hooks"][event]
                 .as_array()
                 .unwrap()
                 .iter()
                 .map(|e| e["matcher"].as_str().unwrap())
                 .collect();
-            assert_eq!(matchers, [BASH_MATCHER, WRITE_MATCHER], "{event}");
+            assert_eq!(matchers, expected, "{event}");
         }
         assert!(
             !install_claude_hook(&proj).unwrap(),
             "nothing left to change"
         );
-        assert_eq!(pre_matchers(&settings), vec![BASH_MATCHER, WRITE_MATCHER]);
+        assert_eq!(
+            pre_matchers(&settings),
+            vec![BASH_MATCHER, WRITE_MATCHER, MCP_MATCHER]
+        );
     }
 
     /// A `Bash` entry the person shares with a hook of their own is left as
@@ -5453,7 +5478,7 @@ mod tests {
         )
         .unwrap();
         let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(pre.len(), 3, "{pre:?}");
+        assert_eq!(pre.len(), 4, "{pre:?}");
         assert_eq!(pre[0]["matcher"], "Bash");
         // Termaxa's handler in the shared entry fails closed; theirs is as
         // they wrote it.
@@ -5492,7 +5517,7 @@ mod tests {
         let settings = proj.join(".claude").join("settings.json");
         let v: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
         let pre = handlers(&v, "PreToolUse");
-        assert_eq!(pre.len(), 2, "{pre:?}");
+        assert_eq!(pre.len(), 3, "{pre:?}");
         for h in pre {
             assert_eq!(h["onFailure"], "block", "{h}");
         }
@@ -5533,7 +5558,10 @@ mod tests {
         );
         assert!(crate::doctor::hooks_fail_closed(&settings));
         let v: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
-        assert_eq!(pre_matchers(&settings), vec![BASH_MATCHER, WRITE_MATCHER]);
+        assert_eq!(
+            pre_matchers(&settings),
+            vec![BASH_MATCHER, WRITE_MATCHER, MCP_MATCHER]
+        );
         assert!(handlers(&v, "PostToolUse")
             .iter()
             .all(|h| h.get("onFailure").is_none()));
@@ -5617,13 +5645,20 @@ mod tests {
         let closed = json!([
             { "type": "command", "command": "termaxa hook --plugin", "onFailure": "block" }
         ]);
-        for (event, expected) in [("PreToolUse", &closed), ("PostToolUse", &handler)] {
+        for (event, expected, matched) in [
+            (
+                "PreToolUse",
+                &closed,
+                &[BASH_MATCHER, WRITE_MATCHER, MCP_MATCHER][..],
+            ),
+            ("PostToolUse", &handler, &[BASH_MATCHER, WRITE_MATCHER][..]),
+        ] {
             let groups = events[event].as_array().expect("matcher groups");
             let matchers: Vec<&str> = groups
                 .iter()
                 .map(|g| g["matcher"].as_str().expect("a matcher"))
                 .collect();
-            assert_eq!(matchers, [BASH_MATCHER, WRITE_MATCHER], "{event}");
+            assert_eq!(matchers, matched, "{event}");
             for g in groups {
                 assert_eq!(&g["hooks"], expected, "{event}");
             }
