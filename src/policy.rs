@@ -1696,6 +1696,16 @@ impl Policy {
                 )));
             }
             Some(Repository::Outside(dir, files)) => {
+                if let Some(f) = files.iter().find(|f| crate::gitread::config_unreadable(f)) {
+                    return Some(refuse(format!(
+                        "`{}` uses the repository at `{}`, whose config `{}` is not a file the \
+                         gate can read (a named pipe or a device): what it makes git run is not \
+                         known. Run it yourself.",
+                        clip(&collapse(segment), 120),
+                        dir.display(),
+                        f.display()
+                    )));
+                }
                 for f in &files {
                     for (k, v) in crate::gitread::config_file_keys(f) {
                         if crate::gitread::config_runs(&k, v.as_deref())
@@ -11062,6 +11072,62 @@ mod expansion_tests {
 /// the floor guards when bash ran it (zsh, for a pipeline's last command),
 /// and was asked or allowed in enforce mode and run in observe mode on
 /// 0.28.0 (measured Dec 17, 2026).
+/// A named pipe the line names as a patch or a repository's config is not
+/// read (0.29.0): opening one that nothing writes to waits for ever, and on
+/// 0.28.0 `git apply x.patch` and `git --git-dir=x.git status` held the
+/// hook past Codex's 15 seconds (measured Dec 17, 2026). Each answers now:
+/// the patch is what git brings in that the gate cannot read, and the
+/// repository's config is not known.
+#[cfg(all(test, unix))]
+mod pipe_tests {
+    use super::*;
+
+    #[test]
+    fn a_named_pipe_is_not_read_as_a_patch_or_a_config() {
+        let env = crate::testutil::TestEnv::new("policy-pipes");
+        let proj = env.root().join("proj");
+        let bare = env.root().join("x.git");
+        std::fs::create_dir_all(proj.join(".termaxa")).unwrap();
+        std::fs::create_dir_all(bare.join("objects")).unwrap();
+        std::fs::create_dir_all(bare.join("refs")).unwrap();
+        std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let run = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new(args[0])
+                .args(&args[1..])
+                .current_dir(dir)
+                .output()
+                .expect("runs");
+            assert!(out.status.success(), "{args:?}");
+        };
+        run(&proj, &["git", "init", "-q"]);
+        run(&proj, &["mkfifo", "x.patch"]);
+        run(&bare, &["mkfifo", "config"]);
+        let file = proj.join(".termaxa").join("policy.yaml");
+        std::fs::write(&file, crate::init::STARTER_POLICY).unwrap();
+        let line_bare = format!("git --git-dir={} status", bare.display());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (f, at) = (file.clone(), proj.clone());
+        std::thread::spawn(move || {
+            let p = Policy::load(&f).expect("the starter loads");
+            let ctx = crate::resolve::EvalContext::at(&at);
+            let a = p.evaluate_command("git apply x.patch", &ctx);
+            let b = p.evaluate_command(&line_bare, &ctx);
+            let _ = tx.send((a, b));
+        });
+        let (a, b) = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the gate answers without reading the pipes");
+        assert_eq!(a.action, Action::Deny, "{}", a.reason);
+        assert!(a.reason.contains("x.patch"), "{}", a.reason);
+        assert_eq!(b.action, Action::Deny, "{}", b.reason);
+        assert!(
+            b.reason.contains("not a file the gate can read"),
+            "{}",
+            b.reason
+        );
+    }
+}
+
 /// A git alias is judged as what git runs for it (0.29.0). Each line was
 /// asked in enforce mode and run in observe mode on 0.28.0, and, run by
 /// bash in a scratch project, removed or changed the hook config, where
