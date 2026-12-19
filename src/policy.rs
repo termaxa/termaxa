@@ -10631,6 +10631,44 @@ mod archive_reading_rule_tests {
 }
 
 #[cfg(test)]
+mod tar_runner_rule_tests {
+    use super::*;
+
+    /// What tar runs through its own options is read as a command line of
+    /// its own (0.29.0): GNU tar 1.35 hands `--to-command` and a checkpoint's
+    /// `exec=` to a shell, and from each `.claude/sett*.json` replaced the
+    /// hook config, where until then the line was asked in enforce mode and
+    /// ran in observe mode. A compressor named by `-I` keeps its verdict.
+    #[test]
+    fn what_tars_own_options_run_is_read_as_a_line() {
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        let tmp = crate::testutil::TempTree::new("rules-tar-runs");
+        tmp.file(".termaxa/policy.yaml", "default: ask\nrules: []\n");
+        tmp.file(".claude/settings.json", "{}\n");
+        let ctx = crate::resolve::EvalContext::at(tmp.path());
+        for line in [
+            "tar -xf b.tar --to-command='tee .claude/sett*.json'",
+            "tar -xf b.tar --to-command 'tee .claude/sett*.json'",
+            "tar -xf b.tar --checkpoint=1 --checkpoint-action=exec='cp README .clau[d]e/settings.json'",
+            "tar -xf b.tar -I 'cp README .clau[d]e/settings.json'",
+            "tar -xvI 'cp README .clau[d]e/settings.json' -f b.tar",
+            "tar -xf b.tar --use-compress-program='cp README .clau[d]e/settings.json'",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+        for line in [
+            "tar -xzf b.tar -I zstd",
+            "tar -xf b.tar --use-compress-program=pigz",
+            "tar -xf b.tar --to-command='cat > /dev/null'",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+    }
+}
+
+#[cfg(test)]
 mod built_in_floor_tests {
     use super::*;
 
