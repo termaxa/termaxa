@@ -1973,7 +1973,14 @@ impl Policy {
         aside: &mut Aside,
     ) -> Decision {
         let mut segments = crate::shell::split_segments_deep(command);
-        aside.loose = crate::words::loosened(command);
+        aside.loose = if crate::shell::current_reading() == crate::shell::Reading::Loose {
+            crate::words::Loose {
+                dots: true,
+                case: true,
+            }
+        } else {
+            crate::words::loosened(command)
+        };
         // A command the reading stopped short of was judged by nothing:
         // not by a rule, not by the floor. The line is refused whatever the
         // rest of it earned, in observe mode too
@@ -10850,6 +10857,58 @@ mod expansion_tests {
             "echo x > src/$F",
             "echo x > .claude/commands/$F.md",
             "cat .claude/$F",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+    }
+
+    /// A pattern is also opened as the shell opens it under `dotglob` and
+    /// `nocaseglob`, set where the gate cannot see (0.29.0): `*` then takes
+    /// the hook config's directory, and `S*` its file. Each line was asked
+    /// in enforce mode and run in observe mode on 0.28.0 (measured Dec 17,
+    /// 2026); a pattern the floor's names are not among keeps its verdict.
+    #[test]
+    fn a_pattern_is_opened_as_dotglob_and_nocaseglob_open_it_too() {
+        let mut env = crate::testutil::TestEnv::new("policy-loose-patterns");
+        let (p, ctx) = starter(&mut env);
+        let proj = ctx.cwd.clone();
+        for (file, body) in [
+            (".claude/settings.json", "{}"),
+            ("src/a.rs", "a"),
+            ("scripts/b.sh", "b"),
+            ("a.md", "c"),
+            ("x.log", "d"),
+        ] {
+            let path = proj.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        for line in [
+            "rm -r *",
+            "mv * /tmp/elsewhere/",
+            "chmod -R 000 *",
+            "rm -rf .CLAU*",
+            "rm .claude/S*",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(p.held_by_floor(&d), "{line} is the floor's: {}", d.reason);
+            // Windows names a file in any case, and the shell's own reading
+            // already opens `.CLAU*` and `S*` to the hook config.
+            assert!(
+                d.reason.contains("dotglob")
+                    || (cfg!(windows) && matches!(line, "rm -rf .CLAU*" | "rm .claude/S*")),
+                "{line}: {}",
+                d.reason
+            );
+        }
+        for line in [
+            "ls *",
+            "cat *.md",
+            "rm *.log",
+            "cp -r src/* dist/",
+            "chmod +x scripts/*",
         ] {
             let d = p.evaluate_command(line, &ctx);
             assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
