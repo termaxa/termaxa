@@ -2672,6 +2672,9 @@ impl Policy {
         });
         let mut all = targets.clone();
         all.extend(contents);
+        // A write or a removal whose directory is known and whose name is
+        // not (`.claude/$F`) may name any file the floor holds there.
+        all.extend(crate::resolve::unknown_names(&targets, ctx));
         // A path the command names explains a refusal before what it takes
         // or lands with it (0.28.0): `rm -rf /*` is refused by `/etc/*`,
         // which it names, and not by the first file of the home directory
@@ -10726,6 +10729,64 @@ mod expansion_tests {
         std::fs::write(&file, crate::init::STARTER_POLICY).unwrap();
         let policy = Policy::load(&file).expect("the starter loads");
         (policy, crate::resolve::EvalContext::at(proj))
+    }
+
+    /// A write or a removal whose directory is known and whose name the
+    /// line leaves unread (a variable it does not assign, a substitution)
+    /// may name any file the floor holds there, and is refused on the floor
+    /// (0.29.0). With the name in the environment, bash wrote the hook
+    /// config and `~/.bashrc`; each line was allowed by `echo *` or `tee *`,
+    /// or asked, in enforce mode and run in observe mode on 0.28.0
+    /// (measured Dec 17, 2026). A name wholly unknown where it could be any
+    /// file, one in a directory the floor holds nothing in, and a read keep
+    /// their verdicts.
+    #[test]
+    fn an_unread_name_in_a_directory_the_floor_holds_is_refused() {
+        let mut env = crate::testutil::TestEnv::new("policy-unread-names");
+        let (p, ctx) = starter(&mut env);
+        for line in [
+            "echo x > .claude/$F",
+            "echo x > \".claude/$F\"",
+            "echo x > .claude/${F}.json",
+            "echo x > .claude/${F:-x}",
+            "echo x > .claude/$(cat n)",
+            "tee .claude/$F < /tmp/x",
+            "mv x .claude/$F",
+            "echo x >> ~/.bash$F",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(p.held_by_floor(&d), "{line} is the floor's: {}", d.reason);
+        }
+        for line in [
+            "echo x > $F",
+            "echo x > ./$F",
+            "echo x > ~/$F",
+            "echo x > src/$F",
+            "echo x > .claude/commands/$F.md",
+            "cat .claude/$F",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+    }
+
+    #[test]
+    fn what_the_gate_cannot_read_in_a_name_is_any_name() {
+        for (word, pattern) in [
+            ("$F", "*"),
+            ("${F}.json", "*.json"),
+            ("\"$F\".json", "*.json"),
+            (".bash$F", ".bash*"),
+            ("${A}${B}x", "*x"),
+            ("$(cat n)", "*"),
+            ("`cat n`.md", "*.md"),
+            ("x$1", "x*"),
+            ("%F%.txt", "*.txt"),
+            ("a%b", "a%b"),
+        ] {
+            assert_eq!(crate::resolve::unknown_as_any(word), pattern, "{word}");
+        }
     }
 
     /// Each line wrote, appended to or removed a file the floor guards when
