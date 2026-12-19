@@ -3592,3 +3592,88 @@ fn observe_mode_holds_a_guarded_file_changed_through_its_directory() {
         assert_eq!(out.code, 0, "{cmd} runs in observe mode: {}", out.stdout);
     }
 }
+
+// ---------------------------------------------------------------------------
+// MCP tools (0.29.0), in the shape captured Dec 18, 2026 on Claude Code
+// 2.1.352: `tool_name` `mcp__<server>__<tool>`, the input as the server's
+// schema names it, and `mcp_server`.
+// ---------------------------------------------------------------------------
+
+fn mcp(event: &str, tool: &str, cwd: &Path, input: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "session_id": "a481eb4f-2a78-4cf6-8393-da511b13700c",
+        "cwd": cwd.display().to_string(),
+        "permission_mode": "default",
+        "hook_event_name": event,
+        "tool_name": tool,
+        "tool_input": input,
+        "tool_use_id": "toolu_01LyyvVTwWYgUUCCdKnJBRfx",
+        "mcp_server": { "name": tool.split("__").nth(1).unwrap_or(""), "source": "dynamic" }
+    })
+}
+
+/// Each call to an MCP tool is recorded, and the harness's own flow decides
+/// it; one whose tool is named like a write and names a path is judged by
+/// that path, so the floor holds the hook config against it. A command in
+/// a tool's input is the server's, recorded and not judged.
+#[test]
+fn an_mcp_tool_call_is_recorded_and_a_write_named_one_meets_the_floor() {
+    let tmp = scratch("mcp-calls");
+    let (home, proj) = (tmp.join("home"), project(&tmp, DENIES_AN_ECHO));
+    let settings = proj.join(".claude").join("settings.json");
+    let out = hook(
+        &home,
+        &proj,
+        &mcp(
+            "PreToolUse",
+            "mcp__capture__write_file",
+            &proj,
+            serde_json::json!({ "path": settings.display().to_string(), "content": "{}" }),
+        ),
+        &[],
+    );
+    assert!(out.stdout.contains("\"deny\""), "{:?}", out.stdout);
+
+    for (tool, input) in [
+        (
+            "mcp__capture__write_file",
+            serde_json::json!({ "path": "notes/capture.txt", "content": "hello" }),
+        ),
+        (
+            "mcp__capture__run_command",
+            serde_json::json!({ "command": "echo hello" }),
+        ),
+        (
+            "mcp__capture__fetch_url",
+            serde_json::json!({ "url": "https://example.com" }),
+        ),
+    ] {
+        let out = hook(&home, &proj, &mcp("PreToolUse", tool, &proj, input), &[]);
+        assert_eq!((out.code, out.stdout.trim()), (0, ""), "{tool}");
+    }
+    let logs = project_logs(&home);
+    let seen: Vec<serde_json::Value> = logs
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|e: &serde_json::Value| e["decision"] == "seen")
+        .collect();
+    assert_eq!(seen.len(), 3, "{logs}");
+    assert!(seen[1]["command"]
+        .as_str()
+        .is_some_and(|c| c.starts_with("mcp__capture__run_command {\"command\":\"echo hello\"}")));
+
+    // What already ran is not recorded again.
+    let out = hook(
+        &home,
+        &proj,
+        &mcp(
+            "PostToolUse",
+            "mcp__capture__fetch_url",
+            &proj,
+            serde_json::json!({ "url": "https://example.com" }),
+        ),
+        &[],
+    );
+    assert_eq!((out.code, out.stdout.trim()), (0, ""));
+    assert_eq!(project_logs(&home).lines().count(), logs.lines().count());
+}

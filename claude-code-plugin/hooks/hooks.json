@@ -5,7 +5,8 @@
     ],
     "PreToolUse": [
       { "matcher": "Bash|PowerShell", "hooks": [{ "type": "command", "command": "termaxa hook --plugin", "onFailure": "block" }] },
-      { "matcher": "Write|Edit|MultiEdit|NotebookEdit", "hooks": [{ "type": "command", "command": "termaxa hook --plugin", "onFailure": "block" }] }
+      { "matcher": "Write|Edit|MultiEdit|NotebookEdit", "hooks": [{ "type": "command", "command": "termaxa hook --plugin", "onFailure": "block" }] },
+      { "matcher": "mcp__.*", "hooks": [{ "type": "command", "command": "termaxa hook --plugin", "onFailure": "block" }] }
     ],
     "PostToolUse": [
       { "matcher": "Bash|PowerShell", "hooks": [{ "type": "command", "command": "termaxa hook --plugin" }] },
