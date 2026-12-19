@@ -342,7 +342,15 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
                                 && segments.get(h.owner).is_some_and(|o| {
                                     literal_data(o) || interpreter_data(o) || message_data(o)
                                 });
+                            let prose = data_lines
+                                && segments.get(h.owner).is_some_and(|o| {
+                                    interpreter_data(o) || message_data(o) || source_file(o)
+                                });
+                            let first = segments.len();
                             read_lines(&mut segments, &chars[from..to], data_lines);
+                            for seg in &mut segments[first..] {
+                                seg.prose = prose;
+                            }
                         }
                     }
                     seg_start = end;
@@ -454,7 +462,53 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
     if bodies_as_data && segments.iter().any(|s| s.literal_body) && !segments.iter().all(quiet) {
         return split_with(s, false);
     }
+    // A line that runs a shell, or a program by its path, could run what
+    // a body wrote: every body line on it is asked every deny rule.
+    if segments.iter().any(|s| s.prose) && segments.iter().any(runs_a_shell) {
+        for seg in &mut segments {
+            seg.prose = false;
+        }
+    }
     segments
+}
+
+/// Whether a segment runs a shell, or a program named by its path, which
+/// could be a file a body on the line wrote: `bash x`, `sh < x`, `source
+/// x`, `. x`, `eval`, `exec`, `./x`, `xargs sh`.
+fn runs_a_shell(seg: &Segment) -> bool {
+    if seg.body_line {
+        return false;
+    }
+    let words = crate::delete::tokenize_public(seg.command());
+    let Some((head, _)) = crate::delete::resolve_head(&words) else {
+        return false;
+    };
+    let shells = [
+        "bash",
+        "sh",
+        "zsh",
+        "dash",
+        "ksh",
+        "mksh",
+        "fish",
+        "ash",
+        "busybox",
+        "source",
+        ".",
+        "eval",
+        "exec",
+        "xargs",
+        "parallel",
+        "env",
+        "pwsh",
+        "powershell",
+        "cmd",
+    ];
+    shells.contains(&head.as_str())
+        || words
+            .iter()
+            .take(1)
+            .any(|w| w.contains('/') || w.contains('\\'))
 }
 
 /// A heredoc named on the line being walked, whose body has not been
@@ -604,6 +658,32 @@ fn read_lines(segments: &mut Vec<Segment>, lines: &[char], data_lines: bool) {
         }
         segments.append(&mut read);
     }
+}
+
+/// Whether a literal heredoc this segment writes is a file in a language
+/// that is not a shell's, by its name (`src/main.rs`, `page.tsx`, `notes.md`):
+/// `cat` or `tee` writing such files and no other (`literal_data`). A
+/// startup file, a `.env`, YAML (a CI job's `run:` lines are a shell's) and
+/// a name with no extension (`Makefile`, `Dockerfile`, a script) are not.
+fn source_file(seg: &Segment) -> bool {
+    const NOT_SHELL: &[&str] = &[
+        "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "pyi", "go", "java", "kt", "kts",
+        "scala", "c", "h", "cc", "cpp", "hpp", "cs", "swift", "m", "mm", "rb", "php", "lua",
+        "dart", "ex", "exs", "erl", "hs", "ml", "clj", "sql", "md", "markdown", "rst", "txt",
+        "json", "jsonc", "toml", "xml", "html", "htm", "css", "scss", "sass", "less", "svg", "vue",
+        "svelte", "astro", "graphql", "proto", "tex", "csv", "tsv",
+    ];
+    literal_data(seg)
+        && written_files(seg).is_some_and(|files| {
+            !files.is_empty()
+                && files.iter().all(|f| {
+                    let f = f.replace(['"', '\'', '\\'], "");
+                    std::path::Path::new(&f)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| NOT_SHELL.contains(&e.to_ascii_lowercase().as_str()))
+                })
+        })
 }
 
 /// Whether a literal heredoc fed to this segment is an interpreter's
@@ -5329,6 +5409,17 @@ pub struct Segment {
     /// in a `python3 -` body was refused as an unresolved path
     /// (`${new URL(…)}`).
     pub body_line: bool,
+    /// True for a `body_line` that is the text of something no shell runs
+    /// on the line: a program handed to an interpreter, a commit message,
+    /// or a file in a language that is not a shell's (`.rs`, `.ts`, `.py`,
+    /// `.md`, by its name), where nothing on the line runs the file with a
+    /// shell. A deny rule anchored at a command's start (`at *`) is not
+    /// asked of it: such a line is prose or code, and a command is only a
+    /// command where a shell reads it. A rule that finds its text anywhere
+    /// (`*.claude*settings*`, `*rm -rf*`) is asked as before (0.29.0;
+    /// until then a Rust comment's line `at 1 nothing is added.` was
+    /// refused on the floor as `at`).
+    pub prose: bool,
     /// True when this segment was read out of another segment's words: the
     /// first command of a command substitution (`$( … )`, backticks) or of
     /// a process substitution (`<( … )`, `>( … )`), and whatever a wrapper
@@ -5638,6 +5729,7 @@ fn flush(
             keyword: t.starts_with('#'),
             literal_body: false,
             body_line: false,
+            prose: false,
             inside: false,
             elsewhere: false,
             unread: false,
