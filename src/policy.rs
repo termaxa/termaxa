@@ -3055,6 +3055,52 @@ pub fn readings(command: &str) -> Vec<String> {
     out
 }
 
+/// Programs that hand SQL to a database.
+const SQL_CLIENTS: &[&str] = &[
+    "psql",
+    "mysql",
+    "mariadb",
+    "sqlite3",
+    "sqlcmd",
+    "duckdb",
+    "clickhouse-client",
+    "pgcli",
+    "mycli",
+    "litecli",
+    "usql",
+    "sqlplus",
+    "cockroach",
+    "isql",
+    "bq",
+    "snowsql",
+    "trino",
+];
+
+/// `command` with its SQL comments taken out (`/* … */` as one space, `--`
+/// to the end of its line), and a MySQL `/*!…*/` kept as what it holds.
+/// `None` when it has none.
+fn sql_uncommented(command: &str) -> Option<String> {
+    if !command.contains("/*") && !command.contains("--") {
+        return None;
+    }
+    // Only where a database client reads it: elsewhere `--` opens an
+    // option (`mise trust --show`), and taking it off would read a command
+    // its own exception lets through as the one the deny under it names.
+    let client = command.split_whitespace().any(|w| {
+        let name = w
+            .trim_matches(['"', '\'', '('])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("");
+        let name = name.strip_suffix(".exe").unwrap_or(name);
+        SQL_CLIENTS.contains(&name.to_ascii_lowercase().as_str())
+    });
+    if !client {
+        return None;
+    }
+    Some(crate::intent::sql_without_comments(command))
+}
+
 /// The readings `Policy::evaluate` matches against DENY rules and nothing
 /// else: the command past a privilege wrapper (`sudo`, `doas`), and a program
 /// named by its path read by its name, each also with git's global options
@@ -3063,6 +3109,16 @@ pub fn readings(command: &str) -> Vec<String> {
 /// every rule, and are left out by the caller.
 fn deny_only_readings(command: &str) -> Vec<String> {
     let mut out = deny_only_spellings(command);
+    // SQL read past its comments, as the database reads it:
+    // `psql -c "DROP/**/TABLE users"` is a `DROP TABLE` (0.29.0; until then
+    // it asked by the default and ran in observe mode where `DROP TABLE` is
+    // refused). MySQL runs what a `/*!…*/` holds, so that stays.
+    if let Some(sql) = sql_uncommented(command) {
+        let l = normalize(&sql);
+        if !out.contains(&l) {
+            out.push(l);
+        }
+    }
     // A key set for one command is, to a deny, the `git config` that sets
     // it (`gitread::config_views`): `git -c core.hooksPath=/tmp/h commit`
     // meets the floor's `*git config*hooksPath*` (#202).
