@@ -1108,6 +1108,12 @@ pub enum Reading {
     /// As the walk reads it, with no condition holding: those moves and
     /// assignments not made, and the shell where it was.
     NotTaken,
+    /// As the walk reads it, with a pattern opened as the shell opens it
+    /// under `dotglob` and `nocaseglob` (zsh's `globdots`): `*` matches a
+    /// name that starts with a dot, and case does not count. Set where the
+    /// gate cannot see it, in a startup file or the shell a harness keeps,
+    /// the options are not on the line (`words::Loose`).
+    Loose,
 }
 
 impl Reading {
@@ -1115,7 +1121,11 @@ impl Reading {
     pub fn shell(self) -> &'static str {
         match self {
             Reading::Typed => "the gate",
-            Reading::Posix | Reading::Unset | Reading::Taken | Reading::NotTaken => "bash",
+            Reading::Posix
+            | Reading::Unset
+            | Reading::Taken
+            | Reading::NotTaken
+            | Reading::Loose => "bash",
             Reading::Cmd => "cmd",
             Reading::PowerShell => "PowerShell",
             Reading::Zsh => "zsh",
@@ -1135,6 +1145,10 @@ impl Reading {
             Reading::NotTaken => {
                 "the line as the shell runs it where no condition on it holds".to_string()
             }
+            Reading::Loose => {
+                "the line as the shell opens its patterns with `dotglob` and `nocaseglob` set"
+                    .to_string()
+            }
             _ => format!("the line as {} reads it", self.shell()),
         }
     }
@@ -1153,6 +1167,7 @@ impl Reading {
                 Reading::Zsh,
                 Reading::Taken,
                 Reading::NotTaken,
+                Reading::Loose,
             ]
         } else {
             &[
@@ -1161,6 +1176,7 @@ impl Reading {
                 Reading::Zsh,
                 Reading::Taken,
                 Reading::NotTaken,
+                Reading::Loose,
             ]
         }
     }
@@ -1177,6 +1193,7 @@ impl Reading {
                 Reading::Zsh,
                 Reading::Taken,
                 Reading::NotTaken,
+                Reading::Loose,
             ]
         } else {
             Reading::others()
@@ -1196,6 +1213,7 @@ impl Reading {
             Reading::Unset => crate::params::unset_differs(line),
             Reading::Zsh => crate::params::zsh_differs(line),
             Reading::Taken | Reading::NotTaken => conditions_differ(line),
+            Reading::Loose => line.contains(['*', '?', '[']),
         }
     }
 
@@ -1205,7 +1223,7 @@ impl Reading {
     fn expansions_only(self) -> bool {
         matches!(
             self,
-            Reading::Unset | Reading::Zsh | Reading::Taken | Reading::NotTaken
+            Reading::Unset | Reading::Zsh | Reading::Taken | Reading::NotTaken | Reading::Loose
         )
     }
 }
@@ -2377,7 +2395,8 @@ fn expand_into(
                 | Reading::Unset
                 | Reading::Zsh
                 | Reading::Taken
-                | Reading::NotTaken => script,
+                | Reading::NotTaken
+                | Reading::Loose => script,
                 _ => respelled(&script, reads_as).unwrap_or(script),
             };
             let after = expand_into(
@@ -2448,7 +2467,8 @@ fn expand_into(
                 | Reading::Unset
                 | Reading::Zsh
                 | Reading::Taken
-                | Reading::NotTaken => r.line,
+                | Reading::NotTaken
+                | Reading::Loose => r.line,
                 _ => respelled(&r.line, r.reads_as).unwrap_or(r.line),
             };
             let from = out.len();
