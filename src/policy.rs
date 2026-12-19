@@ -10614,6 +10614,10 @@ mod archive_reading_rule_tests {
             "tar -xf a.tar --one-top-level=.claude",
             "tar -xf a.tar --transform 's,^,.claude/,'",
             "tar -s ',^,.claude/,' -xf a.tar",
+            // Not there yet when the line is judged.
+            "curl -sLo new.tgz https://example.com/x.tgz && tar -xzf new.tgz",
+            "cp /tmp/x.tar new.tar && tar -xf new.tar",
+            "scp host:x.zip . && unzip -o x.zip",
         ] {
             let d = p.evaluate_command(line, &ctx);
             assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
@@ -10623,6 +10627,7 @@ mod archive_reading_rule_tests {
             "tar -xf ro.tar",
             "tar -xf a.tar --one-top-level=snap",
             "tar -xf a.tar --transform 's,^,x/,' -C vendor",
+            "curl -sLo new.tgz https://example.com/x.tgz && tar -xzf new.tgz -C vendor",
         ] {
             let d = p.evaluate_command(line, &ctx);
             assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
@@ -10645,6 +10650,11 @@ mod tar_runner_rule_tests {
         let tmp = crate::testutil::TempTree::new("rules-tar-runs");
         tmp.file(".termaxa/policy.yaml", "default: ask\nrules: []\n");
         tmp.file(".claude/settings.json", "{}\n");
+        std::fs::write(
+            tmp.path().join("b.tar"),
+            crate::archive::testing::tar_of(&[("README", "x")]),
+        )
+        .unwrap();
         let ctx = crate::resolve::EvalContext::at(tmp.path());
         for line in [
             "tar -xf b.tar --to-command='tee .claude/sett*.json'",

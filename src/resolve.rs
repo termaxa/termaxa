@@ -3921,13 +3921,17 @@ pub fn fetches_from_network(seg: &crate::shell::Segment) -> bool {
 
 /// The archive an unpacking reads, on disk, and what it holds. unzip finds
 /// `a` as `a`, else as `a.zip`.
+/// Why an archive is not read when its name is held in a variable the gate
+/// cannot read.
+const BY_VARIABLE: &str = "named through a variable";
+
 fn unpacked_names(ex: &Extract, ctx: &EvalContext) -> crate::archive::Listing {
     use crate::archive::Listing;
     if ex.archive == "-" {
         return Listing::Unread("read from standard input");
     }
     let Some(archive) = on_disk(&ex.archive, ctx) else {
-        return Listing::Unread("named through a variable");
+        return Listing::Unread(BY_VARIABLE);
     };
     let archive = if ex.tool == "unzip" && !archive.exists() {
         on_disk(&format!("{}.zip", ex.archive), ctx).unwrap_or(archive)
@@ -4030,6 +4034,17 @@ fn unpacked_for_rules(ex: &Extract, ctx: &EvalContext, out: &mut Vec<ResolvedTar
         // … | tar -xz` was asked in enforce mode and ran in observe mode,
         // whatever it unpacked over).
         crate::archive::Listing::Unread(_) if ex.archive == "-" && ctx.downloaded => {
+            anything(&destination, out);
+            return;
+        }
+        // An archive not there when the line is judged, written earlier on
+        // it by a download, a copy or `scp`, or named by a variable the gate
+        // cannot read, holds what it is given, as a tree a copy takes from
+        // where nothing is yet may (0.29.0; until then `curl -o x.tgz URL
+        // && tar -xzf x.tgz` was judged as if it unpacked nothing).
+        crate::archive::Listing::Unread(why)
+            if why == crate::archive::NOT_THERE || why == BY_VARIABLE =>
+        {
             anything(&destination, out);
             return;
         }

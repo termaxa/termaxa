@@ -60,12 +60,16 @@ pub struct Dir {
     pub closes: bool,
 }
 
+/// Why an archive is not read when it is not there: made earlier on the
+/// line, by a download or a copy, it may hold anything.
+pub const NOT_THERE: &str = "not there to read";
+
 /// What `path` holds. `zip_first` for `unzip` and `Expand-Archive`, which
 /// read only zips and find one by its end (a self-extracting zip starts with
 /// a program); `tar` is told the format by the first bytes.
 pub fn list(path: &Path, zip_first: bool) -> Listing {
     let Ok(meta) = std::fs::metadata(path) else {
-        return Listing::Unread("not there to read");
+        return Listing::Unread(NOT_THERE);
     };
     if !meta.is_file() {
         return Listing::Unread("not a file the gate can open");
