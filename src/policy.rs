@@ -2244,6 +2244,70 @@ impl Policy {
         ctx: &crate::resolve::EvalContext,
         aside: &mut Aside,
     ) -> Decision {
+        let d = self.evaluate_segment_as_written(text, ctx, aside);
+        self.alias_refusal(text, ctx, d)
+    }
+
+    /// A git alias the segment runs, judged as what git runs for it
+    /// (`gitread::alias_run`, 0.29.0): a deny there is the segment's, as
+    /// for a command inside a substitution. Through 0.28.0 an alias was
+    /// not read, so with `alias.hard = reset --hard` in the user's git
+    /// config `git hard old` took the hook config away, asked in enforce
+    /// mode and run in observe mode, where `git reset --hard old` is
+    /// refused (measured Dec 17, 2026).
+    fn alias_refusal(
+        &self,
+        text: &str,
+        ctx: &crate::resolve::EvalContext,
+        d: Decision,
+    ) -> Decision {
+        thread_local! {
+            static DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+        }
+        if self.held_by_floor(&d) || d.held_in_every_mode() || !text.contains("git") {
+            return d;
+        }
+        let depth = DEPTH.with(|c| c.get());
+        if depth >= 3 {
+            return d;
+        }
+        let dir = if ctx.cwd_known { &ctx.cwd } else { &ctx.root };
+        let Some(run) = crate::gitread::alias_run(text, dir) else {
+            return d;
+        };
+        let at = crate::resolve::EvalContext {
+            cwd: run.dir.clone(),
+            cwd_known: true,
+            cwd_end: Vec::new(),
+            moved: run.dir != ctx.cwd,
+            ..ctx.clone()
+        };
+        DEPTH.with(|c| c.set(depth + 1));
+        let a = self.evaluate_command(&run.line, &at);
+        DEPTH.with(|c| c.set(depth));
+        if a.action != Action::Deny
+            || a.source != DecisionSource::ExplicitRule
+            || !self.outranks(&a, &d)
+        {
+            return d;
+        }
+        Decision {
+            reason: format!(
+                "{} (as git runs the alias `{}`: `{}`)",
+                a.reason,
+                run.name,
+                clip(&collapse(&run.line), 120)
+            ),
+            ..a
+        }
+    }
+
+    fn evaluate_segment_as_written(
+        &self,
+        text: &str,
+        ctx: &crate::resolve::EvalContext,
+        aside: &mut Aside,
+    ) -> Decision {
         let dir = ctx.cwd_known.then_some(ctx.cwd.as_path());
         // Asked only of a word that opens into more than can be written
         // out, and then of each of its words: what a deny rule needs to
@@ -10918,6 +10982,94 @@ mod expansion_tests {
 /// the floor guards when bash ran it (zsh, for a pipeline's last command),
 /// and was asked or allowed in enforce mode and run in observe mode on
 /// 0.28.0 (measured Dec 17, 2026).
+/// A git alias is judged as what git runs for it (0.29.0). Each line was
+/// asked in enforce mode and run in observe mode on 0.28.0, and, run by
+/// bash in a scratch project, removed or changed the hook config, where
+/// the command the alias names is refused on the floor (measured Dec 17,
+/// 2026).
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+
+    #[test]
+    fn a_git_alias_is_judged_as_what_git_runs_for_it() {
+        let mut env = crate::testutil::TestEnv::new("policy-aliases");
+        let home = env.root().to_path_buf();
+        let proj = home.join("proj");
+        std::fs::create_dir_all(proj.join(".termaxa")).unwrap();
+        env.set_var("HOME", &home);
+        env.set_var("USERPROFILE", &home);
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&proj)
+                .args([
+                    "-c",
+                    "user.email=tests@termaxa.invalid",
+                    "-c",
+                    "user.name=termaxa tests",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("git must be available");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(proj.join("a.txt"), "a\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "start"]);
+        git(&["branch", "old"]);
+        let file = proj.join(".termaxa").join("policy.yaml");
+        std::fs::write(&file, crate::init::STARTER_POLICY).unwrap();
+        std::fs::create_dir_all(proj.join(".claude")).unwrap();
+        std::fs::write(
+            proj.join(".claude").join("settings.json"),
+            "{\"hooks\": {}}\n",
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+        for (name, value) in [
+            ("co", "checkout"),
+            ("hard", "reset --hard"),
+            ("up", "co"),
+            ("nuke", "!rm -rf .claude"),
+            ("wr", "!f() { echo '{}' > .claude/settings.json; }; f"),
+        ] {
+            git(&["config", &format!("alias.{name}"), value]);
+        }
+        let p = Policy::load(&file).expect("the starter loads");
+        let ctx = crate::resolve::EvalContext::at(&proj);
+        for line in [
+            "git co old",
+            "git up old",
+            "git hard old",
+            "git nuke",
+            "git wr",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(p.held_by_floor(&d), "{line} is the floor's: {}", d.reason);
+            assert!(
+                d.reason.contains("as git runs the alias"),
+                "{line}: {}",
+                d.reason
+            );
+        }
+        // What the alias runs decides only where it refuses; a name no
+        // alias has, and git's own commands, are what they were.
+        for line in ["git co -b feature", "git co main", "git st", "git status"] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+    }
+}
+
 #[cfg(test)]
 mod group_tests {
     use super::*;

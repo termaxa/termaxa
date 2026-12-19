@@ -453,6 +453,253 @@ pub fn pointed(segment: &str, earlier: &[(String, String)]) -> Option<Pointed> {
     })
 }
 
+/// Git's own commands, which an alias of the same name never hides: a
+/// subcommand among them is not looked up as an alias (`alias_run`).
+const GIT_COMMANDS: &[&str] = &[
+    "add",
+    "am",
+    "annotate",
+    "apply",
+    "archive",
+    "bisect",
+    "blame",
+    "branch",
+    "bugreport",
+    "bundle",
+    "cat-file",
+    "check-attr",
+    "check-ignore",
+    "check-mailmap",
+    "check-ref-format",
+    "checkout",
+    "checkout-index",
+    "cherry",
+    "cherry-pick",
+    "citool",
+    "clean",
+    "clone",
+    "commit",
+    "commit-graph",
+    "commit-tree",
+    "config",
+    "count-objects",
+    "credential",
+    "describe",
+    "diff",
+    "diff-files",
+    "diff-index",
+    "diff-tree",
+    "difftool",
+    "fast-export",
+    "fast-import",
+    "fetch",
+    "fetch-pack",
+    "filter-branch",
+    "for-each-ref",
+    "format-patch",
+    "fsck",
+    "gc",
+    "grep",
+    "gui",
+    "hash-object",
+    "help",
+    "index-pack",
+    "init",
+    "instaweb",
+    "interpret-trailers",
+    "lfs",
+    "log",
+    "ls-files",
+    "ls-remote",
+    "ls-tree",
+    "mailinfo",
+    "mailsplit",
+    "maintenance",
+    "merge",
+    "merge-base",
+    "merge-file",
+    "merge-tree",
+    "mergetool",
+    "mktag",
+    "mktree",
+    "mv",
+    "name-rev",
+    "notes",
+    "pack-objects",
+    "prune",
+    "pull",
+    "push",
+    "range-diff",
+    "read-tree",
+    "rebase",
+    "reflog",
+    "remote",
+    "repack",
+    "replace",
+    "request-pull",
+    "rerere",
+    "reset",
+    "restore",
+    "rev-list",
+    "rev-parse",
+    "revert",
+    "rm",
+    "send-email",
+    "shortlog",
+    "show",
+    "show-branch",
+    "show-ref",
+    "sparse-checkout",
+    "stash",
+    "status",
+    "submodule",
+    "switch",
+    "symbolic-ref",
+    "tag",
+    "update-index",
+    "update-ref",
+    "var",
+    "verify-commit",
+    "verify-pack",
+    "verify-tag",
+    "version",
+    "whatchanged",
+    "worktree",
+    "write-tree",
+];
+
+/// What a git alias runs, read the way git runs it (`alias_run`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AliasRun {
+    /// The alias the line names.
+    pub name: String,
+    /// The command line git runs for it: git again with the alias's words
+    /// in place of its name, or the shell command an alias that starts
+    /// with `!` names, each followed by the line's own arguments.
+    pub line: String,
+    /// Where that line runs: where the command runs, or, for a shell
+    /// command, the top of the working tree, where git runs it.
+    pub dir: PathBuf,
+}
+
+/// The alias a git segment's subcommand names, from git's config where the
+/// command runs (`dir`, its `-C` followed), and what git runs for it,
+/// through an alias of an alias. `None` for a segment that runs no git, one
+/// pointed at another repository (`pointed`), a subcommand git has as a
+/// command of its own (a builtin, or a `git-<name>` program, which git runs
+/// before an alias), and a name no alias has. Asking git reads its config
+/// and runs nothing it names.
+pub fn alias_run(segment: &str, dir: &Path) -> Option<AliasRun> {
+    // Each reading of a line asks again; git is asked once a process.
+    type Asked = Vec<((PathBuf, String), Option<AliasRun>)>;
+    thread_local! {
+        static ASKED: std::cell::RefCell<Asked> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let key = (dir.to_path_buf(), segment.to_string());
+    if let Some(found) = ASKED.with(|a| {
+        a.borrow()
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.clone())
+    }) {
+        return found;
+    }
+    let found = alias_run_asked(segment, dir);
+    ASKED.with(|a| a.borrow_mut().push((key, found.clone())));
+    found
+}
+
+fn alias_run_asked(segment: &str, dir: &Path) -> Option<AliasRun> {
+    let l = line(&tokenize_public(segment));
+    let words = l.git.clone()?;
+    if pointed(segment, &[]).is_some() {
+        return None;
+    }
+    let g = globals(&words, &l.env);
+    let sub = g.sub?;
+    let name = words.get(sub)?.clone();
+    if GIT_COMMANDS.contains(&name.as_str()) || name.starts_with('-') {
+        return None;
+    }
+    let mut dir = dir.to_path_buf();
+    for d in &g.c_dirs {
+        dir = dir_from(d, Some(&dir))?;
+    }
+    let ask = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git")
+            .current_dir(&dir)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["--no-pager", "-c", "core.fsmonitor=false"])
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    };
+    let alias = |n: &str| ask(&["config", "--get", &format!("alias.{n}")]);
+    let mut value = alias(&name)?;
+    let commands = ask(&["--list-cmds=builtins,main,others"]).unwrap_or_default();
+    let is_command = |n: &str| commands.lines().any(|c| c.trim() == n);
+    if is_command(&name) {
+        return None;
+    }
+    // An alias of an alias, as git follows it, to a depth git would not
+    // call a loop.
+    let mut alias_words: Vec<String> = Vec::new();
+    for _ in 0..8 {
+        if let Some(body) = value.strip_prefix('!') {
+            // git appends the line's own arguments to what the alias
+            // names, after any an alias of it added.
+            let mut line = body.to_string();
+            for w in alias_words.iter().chain(&words[sub + 1..]) {
+                line.push(' ');
+                line.push_str(&quoted(w));
+            }
+            let top = ask(&["rev-parse", "--show-toplevel"])
+                .filter(|t| !t.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| dir.clone());
+            return Some(AliasRun {
+                name,
+                line,
+                dir: top,
+            });
+        }
+        let mut more = tokenize_public(&value);
+        more.extend(alias_words);
+        alias_words = more;
+        let first = alias_words.first().cloned()?;
+        if GIT_COMMANDS.contains(&first.as_str()) || is_command(&first) {
+            break;
+        }
+        match alias(&first) {
+            Some(v) => {
+                alias_words.remove(0);
+                value = v;
+            }
+            None => break,
+        }
+    }
+    let mut line: Vec<String> = l
+        .env
+        .iter()
+        .map(|(n, v)| format!("{n}={}", quoted(v)))
+        .collect();
+    line.push("git".to_string());
+    line.extend(words[..sub].iter().map(|w| quoted(w)));
+    line.extend(alias_words.iter().map(|w| quoted(w)));
+    line.extend(words[sub + 1..].iter().map(|w| quoted(w)));
+    Some(AliasRun {
+        name,
+        line: line.join(" "),
+        dir,
+    })
+}
+
 /// The variables a segment assigns for the rest of its line that point git
 /// elsewhere (`GIT_LOCATION`, and the `GIT_CONFIG_*` that set a key for
 /// every git command): as the whole segment (`GIT_DIR=x`, `export
@@ -2436,5 +2683,56 @@ mod tests {
         assert_eq!(configured_worktree(&tmp.path().join("b.git")), Some(w));
         assert_eq!(configured_worktree(&tmp.path().join("c.git")), None);
         assert_eq!(configured_worktree(&tmp.path().join("none.git")), None);
+    }
+    /// An alias is read as git runs it: its words in place of its name, an
+    /// alias of an alias followed, and a shell command run from the top of
+    /// the working tree with the line's arguments after the alias's own.
+    #[test]
+    fn a_git_alias_is_read_as_git_runs_it() {
+        // Git runs here, so the test holds the environment lock.
+        let env = crate::testutil::TestEnv::new("gitread-alias");
+        let dir = env.root().join("repo");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(args)
+                .output()
+                .expect("git must be available");
+            assert!(out.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        for (name, value) in [
+            ("co", "checkout"),
+            ("lg", "log --oneline"),
+            ("x", "y --foo"),
+            ("y", "!echo"),
+            ("status", "!rm -rf /"),
+        ] {
+            git(&["config", &format!("alias.{name}"), value]);
+        }
+        let run = |line: &str, at: &Path| alias_run(line, at).map(|r| (r.name, r.line, r.dir));
+        assert_eq!(
+            run("git co old", &dir),
+            Some(("co".into(), "git checkout old".into(), dir.clone()))
+        );
+        assert_eq!(
+            run("git -C .. co 'a b'", &dir.join("sub")),
+            Some(("co".into(), "git -C .. checkout 'a b'".into(), dir.clone()))
+        );
+        assert_eq!(
+            run("git lg -3", &dir).map(|r| r.1),
+            Some("git log --oneline -3".into())
+        );
+        let (name, line, at) = run("git x a", &dir.join("sub")).expect("x is an alias");
+        assert_eq!((name.as_str(), line.as_str()), ("x", "echo --foo a"));
+        assert!(
+            crate::delete::is_inside(&at, &dir) && crate::delete::is_inside(&dir, &at),
+            "a shell alias runs at the top: {}",
+            at.display()
+        );
+        for line in ["git status", "git nope", "echo co", "GIT_DIR=x git co old"] {
+            assert_eq!(run(line, &dir), None, "{line}");
+        }
     }
 }
