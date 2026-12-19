@@ -73,6 +73,11 @@ pub struct ParsedHook {
     /// then empty, a relative path resolves to nothing the gate can know,
     /// and nothing is previewed or copied aside.
     pub cwd_known: bool,
+    /// True when the harness says PowerShell runs the command (Claude
+    /// Code's `PowerShell` tool, Copilot CLI's `powershell` or `pwsh`): the
+    /// line is also read as PowerShell reads it, on every platform
+    /// (`shell::Reading::PowerShell`).
+    pub powershell: bool,
 }
 
 /// Raw JSON in -> normalized hook event out. None = not for us; step aside.
@@ -190,6 +195,7 @@ pub fn parse_input(raw: &str) -> Option<ParsedHook> {
                 .map(str::to_string),
             is_post: post,
             cwd_known,
+            powershell: false,
         });
     }
 
@@ -273,6 +279,7 @@ pub fn parse_input(raw: &str) -> Option<ParsedHook> {
                 .or_else(|| s("tool_call_id")),
             is_post,
             cwd_known: true,
+            powershell: false,
         });
     }
 
@@ -316,6 +323,7 @@ pub fn parse_input(raw: &str) -> Option<ParsedHook> {
                     .or_else(|| s("tool_use_id")),
                 is_post,
                 cwd_known: true,
+                powershell: matches!(tool.as_str(), "powershell" | "pwsh"),
             });
         }
     }
@@ -359,6 +367,7 @@ pub fn parse_input(raw: &str) -> Option<ParsedHook> {
                 .or_else(|| s("tool_call_id")),
             is_post,
             cwd_known: true,
+            powershell: s("tool_name").as_deref() == Some("PowerShell"),
         });
     }
 
@@ -2377,7 +2386,7 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
     // One end for the verdict and the signals both: the answer comes back
     // before the harness's own timeout lets the command run unanswered.
     let until = std::time::Instant::now() + crate::words::LONGEST_LINE;
-    let judged = policy.judge_command_until(&command, &ctx, until);
+    let judged = policy.judge_command_read_until(&command, &ctx, until, input.powershell);
     let base = judged.decision.clone();
     let signals = context::gather_with(&command, &|inner| {
         policy.allows_explicitly_until(inner, &ctx, Some(until))
@@ -3051,6 +3060,26 @@ mod tests {
         assert_eq!(parse_input(raw).unwrap().dialect, Dialect::ClaudeCode);
     }
 
+    /// Which harness tools PowerShell runs: Claude Code's `PowerShell`,
+    /// Copilot CLI's `powershell` and `pwsh` (`ParsedHook::powershell`).
+    #[test]
+    fn a_tool_powershell_runs_is_told_from_one_bash_runs() {
+        let claude = |tool: &str| {
+            let raw = format!(
+                r#"{{"hook_event_name":"PreToolUse","tool_name":"{tool}","tool_input":{{"command":"echo hi"}}}}"#
+            );
+            parse_input(&raw).expect("parses").powershell
+        };
+        assert!(claude("PowerShell"));
+        assert!(!claude("Bash"));
+        let copilot = |tool: &str| {
+            let raw = format!(r#"{{"toolName":"{tool}","toolArgs":{{"command":"echo hi"}}}}"#);
+            parse_input(&raw).expect("parses").powershell
+        };
+        assert!(copilot("powershell") && copilot("pwsh"));
+        assert!(!copilot("bash") && !copilot("cmd") && !copilot("shell"));
+    }
+
     /// The payload Copilot CLI actually sent on Windows, captured live on
     /// Sep 9, 2026 with TERMAXA_HOOK_DEBUG. The tool is `powershell`, not
     /// `shell`; `toolArgs` is an inline object; `sessionId` and `timestamp`
@@ -3066,6 +3095,7 @@ mod tests {
             Some("85a696df-84c3-4b99-95cd-4e076f2529d9")
         );
         assert!(!p.is_post);
+        assert!(p.powershell, "PowerShell runs it");
         for tool in ["pwsh", "cmd"] {
             let raw = format!(r#"{{"toolName":"{tool}","toolArgs":{{"command":"rm -rf /"}}}}"#);
             assert!(parse_input(&raw).is_some(), "{tool} is a shell tool too");
