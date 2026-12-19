@@ -2044,7 +2044,12 @@ impl Policy {
         let total = segments.len();
         let mut worst: Option<(usize, Decision)> = None;
         let made = self.bare_made_on(&segments, ctx);
+        // What the segments before each point git at (`export GIT_DIR=…`):
+        // a git command after them writes where they say.
+        let mut git_env: Vec<(String, String)> = Vec::new();
         for (i, seg) in segments.iter().enumerate() {
+            let seg_ctx = ctx.for_segment(seg).with_git_env(git_env.clone());
+            git_env.extend(crate::gitread::carried(seg.command()));
             // A line of a heredoc's body that the shell never runs, kept
             // read because the line could run the file it writes (`cat >
             // next.config.ts <<'EOF' … EOF && npm run build`) or because an
@@ -2076,7 +2081,7 @@ impl Policy {
             // it: a substitution the policy does not explicitly allow still
             // escalates the segment it sits in, as before (`context`).
             if seg.inside {
-                let d = self.evaluate_segment(seg, &ctx.for_segment(seg), aside);
+                let d = self.evaluate_segment(seg, &seg_ctx, aside);
                 let d = self.made_bare_refusal(&made, i, seg, ctx, d);
                 if d.action == Action::Deny
                     && worst.as_ref().is_none_or(|(_, w)| self.outranks(&d, w))
@@ -2088,7 +2093,7 @@ impl Policy {
             // Judged where it runs: `cd .termaxa && echo x > policy.yaml`
             // writes `.termaxa/policy.yaml`, and the path rule on the gate's
             // own files has to see that path, not `./policy.yaml`.
-            let d = self.evaluate_segment(seg, &ctx.for_segment(seg), aside);
+            let d = self.evaluate_segment(seg, &seg_ctx, aside);
             let d = self.made_bare_refusal(&made, i, seg, ctx, d);
             // A shell wrapper whose string was read is transparent unless a
             // rule names it. Under a policy with no rule for `sh`, the
@@ -8796,6 +8801,153 @@ mod watching_tests {
             "a new branch where it is: {}",
             d.reason
         );
+    }
+
+    /// A git command pointed at another repository, index or working tree
+    /// (`--git-dir`, `--work-tree`, `GIT_DIR`, `GIT_INDEX_FILE`, and one
+    /// an earlier segment points) is judged by every name the floor holds
+    /// where it writes, or under the paths it is limited to (0.29.0).
+    /// Through 0.28.0 such a command was not read: `GIT_DIR=../o/.git
+    /// GIT_WORK_TREE=. git checkout -f HEAD -- .` put the other
+    /// repository's hook config in the project's place, asked in enforce
+    /// mode and run in observe mode (measured Dec 17, 2026).
+    #[test]
+    fn a_git_command_pointed_elsewhere_is_judged_by_the_floor_where_it_writes() {
+        let p: Policy = serde_yaml::from_str(concat!(
+            "version: 1\ndefault: ask\nrules:\n",
+            "  - match_path: \"*/.termaxa/*\"\n    action: deny\n    floor: true\n",
+            "  - match_path: \"*/.claude/settings*.json\"\n    action: deny\n    floor: true\n",
+        ))
+        .unwrap();
+        let _env = crate::testutil::TestEnv::new("policy-pointed-lock");
+        let tmp = crate::testutil::TempTree::new("policy-pointed");
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .args([
+                    "-c",
+                    "user.email=tests@termaxa.invalid",
+                    "-c",
+                    "user.name=termaxa tests",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("git must be available");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let dir = tmp.path().join("p");
+        let o = tmp.path().join("o");
+        tmp.file("p/.claude/settings.json", "{\"hooks\": {}}\n");
+        tmp.file("p/.termaxa/policy.yaml", "default: ask\n");
+        tmp.file("p/a.txt", "a\n");
+        tmp.file("p/sub/s.txt", "s\n");
+        tmp.file("o/.claude/settings.json", "{}\n");
+        tmp.file("w/x.txt", "x\n");
+        tmp.file("elsewhere/y.txt", "y\n");
+        for d in [&dir, &o] {
+            git(d, &["init", "-q", "-b", "main"]);
+            git(d, &["add", "-A"]);
+            git(d, &["commit", "-q", "-m", "start"]);
+        }
+        let top = tmp.path();
+        git(top, &["clone", "-q", "--bare", "o", "b.git"]);
+        git(top, &["clone", "-q", "--bare", "o", "c.git"]);
+        let worktree = format!("core.worktree={}", dir.display());
+        git(&top.join("c.git"), &["config", "core.bare", "false"]);
+        git(
+            &top.join("c.git"),
+            &[
+                "-c",
+                &worktree,
+                "config",
+                "core.worktree",
+                &dir.to_string_lossy(),
+            ],
+        );
+        let ctx = crate::resolve::EvalContext::at(&dir);
+        // Named from the project, so a line reads the same on every
+        // platform.
+        let (o, b, c, w, elsewhere) = ("../o", "../b.git", "../c.git", "../w", "../elsewhere");
+        for (line, effect) in [
+            (
+                format!("git --git-dir={o}/.git --work-tree=. checkout -f HEAD -- ."),
+                "brings in",
+            ),
+            (
+                format!("git --work-tree . --git-dir {b} reset --hard"),
+                "brings in",
+            ),
+            (
+                format!("GIT_DIR={o}/.git GIT_WORK_TREE=. git checkout -f HEAD -- ."),
+                "brings in",
+            ),
+            (
+                format!("export GIT_DIR={o}/.git GIT_WORK_TREE=.; git reset --hard"),
+                "brings in",
+            ),
+            (
+                "GIT_INDEX_FILE=/tmp/idx git checkout -- .".to_string(),
+                "brings in",
+            ),
+            (
+                format!("git --git-dir={o}/.git --work-tree=. checkout -f HEAD -- .claude"),
+                "brings in",
+            ),
+            (
+                format!("git --git-dir={o}/.git --work-tree=. checkout -f HEAD -- '*.json'"),
+                "brings in",
+            ),
+            (
+                format!("cd sub && git --git-dir={o}/.git --work-tree=.. checkout -f HEAD -- :/"),
+                "brings in",
+            ),
+            (
+                format!("git --git-dir={o}/.git --work-tree=. restore --source=HEAD ."),
+                "brings in",
+            ),
+            (
+                format!("git --git-dir={o}/.git --work-tree=. stash -u"),
+                "into a stash",
+            ),
+            (
+                format!("git --git-dir={o}/.git --work-tree=. clean -fdx"),
+                "removed",
+            ),
+            (
+                "git --work-tree=\"$WT\" checkout -f HEAD -- .".to_string(),
+                "brings in",
+            ),
+            (
+                format!("cd {elsewhere} && git --git-dir={c} checkout -f HEAD -- ."),
+                "brings in",
+            ),
+        ] {
+            let d = p.evaluate_command(&line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(d.reason.contains(effect), "{line}: {}", d.reason);
+        }
+        // Where it writes holds nothing the floor names, or it writes
+        // nothing: what it was before.
+        for line in [
+            format!("git --git-dir={o}/.git --work-tree=. checkout -f HEAD -- a.txt"),
+            format!("git --git-dir={o}/.git --work-tree={w} checkout -f HEAD -- ."),
+            format!("cd sub && git --git-dir={o}/.git --work-tree=.. checkout -f HEAD -- ."),
+            format!("cd {elsewhere} && git --git-dir={b} checkout -f HEAD -- ."),
+            format!("git --git-dir={o}/.git --work-tree=. reset --soft HEAD"),
+            format!("git --git-dir={o}/.git --work-tree=. stash list"),
+            format!("git --git-dir={o}/.git log --oneline"),
+            format!("GIT_DIR={o}/.git git status"),
+            "git checkout -f HEAD -- .".to_string(),
+        ] {
+            let d = p.evaluate_command(&line, &ctx);
+            assert_eq!(d.action, Action::Ask, "{line}: {}", d.reason);
+        }
     }
 
     /// `TERMAXA_MODE` reaches a judgement only as a value passed in
