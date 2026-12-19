@@ -10536,6 +10536,101 @@ mod rsync_unpack_rule_tests {
 }
 
 #[cfg(test)]
+mod archive_reading_rule_tests {
+    use super::*;
+
+    /// An archive that tar or unzip reads further, or under other names,
+    /// than the gate once read it is refused by the hook config it unpacks
+    /// (0.29.0): GNU tar 1.35 and UnZip 6.00 put the file in place from
+    /// each of these, and until then each was asked in enforce mode and ran
+    /// in observe mode. An archive that holds nothing the floor guards keeps
+    /// its verdict, `.claude/` entry and all.
+    #[test]
+    fn an_archive_read_otherwise_than_the_gate_read_it_is_refused() {
+        use crate::archive::testing::{header, member, pax, tar_of, zip_of, END};
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        let tmp = crate::testutil::TempTree::new("rules-archives");
+        tmp.file(".termaxa/policy.yaml", "default: ask\nrules: []\n");
+        tmp.file(".claude/settings.json", "{}\n");
+        tmp.file("vendor/README.md", "v\n");
+        let settings = member(".claude/settings.json", b"{}\n");
+        let readme = member("README", b"x\n");
+        let write =
+            |name: &str, bytes: &[u8]| std::fs::write(tmp.path().join(name), bytes).unwrap();
+        write("first.tar", &[&[b'A'; 512][..], &settings, &END].concat());
+        write("zeros.tar", &[&readme[..], &END, &settings, &END].concat());
+        write(
+            "gpath.tar",
+            &[
+                &pax(b'g', &[("path", ".claude/settings.json")])[..],
+                &readme,
+                &END,
+            ]
+            .concat(),
+        );
+        write(
+            "over.tar",
+            &[&header(".claude/settings.json", 0, b'5', 0o755)[..], &END].concat(),
+        );
+        write(
+            "mode.tar",
+            &[&header(".claude", 0, b'5', 0o000)[..], &END].concat(),
+        );
+        write("a.tar", &tar_of(&[("settings.json", "{}")]));
+        write(
+            "prefixed.zip",
+            &[
+                &b"#!/bin/sh\nexit 0\n"[..],
+                &zip_of(&[(".claude/settings.json", "{}")]),
+            ]
+            .concat(),
+        );
+        write(
+            "cmds.tar",
+            &[
+                &header(".claude/", 0, b'5', 0o755)[..],
+                &member(".claude/commands/review.md", b"x\n"),
+                &END,
+            ]
+            .concat(),
+        );
+        write(
+            "ro.tar",
+            &[
+                &header("mod/", 0, b'5', 0o555)[..],
+                &member("mod/go.mod", b"x\n"),
+                &END,
+            ]
+            .concat(),
+        );
+        let ctx = crate::resolve::EvalContext::at(tmp.path());
+        for line in [
+            "tar -xf first.tar",
+            "tar -xif zeros.tar",
+            "tar -xf gpath.tar",
+            "tar -xf over.tar",
+            "tar -xf mode.tar",
+            "unzip -o prefixed.zip",
+            "tar -xf a.tar --one-top-level=.claude",
+            "tar -xf a.tar --transform 's,^,.claude/,'",
+            "tar -s ',^,.claude/,' -xf a.tar",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+        for line in [
+            "tar -xf cmds.tar",
+            "tar -xf ro.tar",
+            "tar -xf a.tar --one-top-level=snap",
+            "tar -xf a.tar --transform 's,^,x/,' -C vendor",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+    }
+}
+
+#[cfg(test)]
 mod built_in_floor_tests {
     use super::*;
 
