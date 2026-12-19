@@ -3989,6 +3989,11 @@ fn runner_lines(
                     add("find -exec".to_string(), l, false, posix);
                 }
             }
+            "tar" | "gtar" | "bsdtar" if in_bash => {
+                for (how, l) in tar_runs(rest) {
+                    add(how, l, false, posix);
+                }
+            }
             "ssh" => {
                 let (remote, local) = ssh_lines(rest);
                 for l in local {
@@ -4365,6 +4370,90 @@ fn parallel_lines(rest: &[String]) -> (Vec<String>, bool) {
         }
     }
     (lines, remote)
+}
+
+/// What tar runs through its own options, each a line a shell reads (GNU
+/// tar hands every one to `sh -c`; 0.29.0, until then a runner the readings
+/// did not know): `--to-command`, which it hands each member to;
+/// `--checkpoint-action=exec=`; `-I` and `--use-compress-program`, which it
+/// runs with `-d` after them to read the archive; `-F`, `--info-script` and
+/// `--new-volume-script`; and `--rsh-command` and `--rmt-command`, for an
+/// archive on another machine. bsdtar's `-I` names a list of members and
+/// runs nothing, and is read as GNU tar's all the same.
+fn tar_runs(rest: &[String]) -> Vec<(String, String)> {
+    const VALUED: &[char] = &[
+        'f', 'C', 'T', 'X', 'b', 'H', 'V', 'N', 'g', 'L', 'F', 'K', 'I',
+    ];
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut add = |how: &str, line: String| {
+        if !line.trim().is_empty() {
+            out.push((format!("tar {how}"), line));
+        }
+    };
+    let mut i = 0;
+    while i < rest.len() {
+        let word = rest[i].clone();
+        i += 1;
+        if let Some(long) = word.strip_prefix("--") {
+            let (name, inline) = match long.split_once('=') {
+                Some((n, v)) => (n.to_string(), Some(v.to_string())),
+                None => (long.to_string(), None),
+            };
+            let runs = matches!(
+                name.as_str(),
+                "to-command"
+                    | "checkpoint-action"
+                    | "use-compress-program"
+                    | "info-script"
+                    | "new-volume-script"
+                    | "rsh-command"
+                    | "rmt-command"
+            );
+            if !runs {
+                continue;
+            }
+            let value = match inline {
+                Some(v) => v,
+                None => {
+                    i += 1;
+                    rest.get(i - 1).cloned().unwrap_or_default()
+                }
+            };
+            match name.as_str() {
+                "checkpoint-action" => {
+                    if let Some(cmd) = value.strip_prefix("exec=") {
+                        add("--checkpoint-action=exec", cmd.to_string());
+                    }
+                }
+                "use-compress-program" => add(&format!("--{name}"), format!("{value} -d")),
+                _ => add(&format!("--{name}"), value),
+            }
+            continue;
+        }
+        let Some(cluster) = word.strip_prefix('-').filter(|c| !c.is_empty()) else {
+            continue;
+        };
+        let letters: Vec<char> = cluster.chars().collect();
+        for (k, c) in letters.iter().enumerate() {
+            if !VALUED.contains(c) {
+                continue;
+            }
+            let attached: String = letters[k + 1..].iter().collect();
+            let value = if attached.is_empty() {
+                i += 1;
+                rest.get(i - 1).cloned().unwrap_or_default()
+            } else {
+                attached
+            };
+            match c {
+                'I' => add("-I", format!("{value} -d")),
+                'F' => add("-F", value),
+                _ => {}
+            }
+            break;
+        }
+    }
+    out
 }
 
 /// The commands `find -exec`, `-execdir`, `-ok` and `-okdir` run, each up to
