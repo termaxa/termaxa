@@ -2101,7 +2101,7 @@ impl Policy {
             // is read the same way: a hard stop is one wherever it runs, and
             // none of its paths is this machine's.
             if seg.body_line || seg.elsewhere {
-                let Some(d) = self.deny_rule_for(seg) else {
+                let Some(d) = self.deny_rule_for_body(seg) else {
                     continue;
                 };
                 if worst.as_ref().is_none_or(|(_, w)| {
@@ -2221,6 +2221,24 @@ impl Policy {
     /// body the shell never runs (`Segment::body_line`), so what it names
     /// is not a target, and only a hard stop spelled in it is a verdict.
     pub fn deny_rule_for(&self, line: &str) -> Option<Decision> {
+        self.deny_rule_among(line, false)
+    }
+
+    /// `deny_rule_for` a body line (`Segment::body_line`): a line of text no
+    /// shell runs (`Segment::prose`) is not asked a rule anchored at a
+    /// command's start (`at *`), only one that finds its text anywhere.
+    fn deny_rule_for_body(&self, seg: &crate::shell::Segment) -> Option<Decision> {
+        self.deny_rule_among(seg, seg.prose)
+    }
+
+    fn deny_rule_among(&self, line: &str, unanchored_only: bool) -> Option<Decision> {
+        // Only a deny is set aside: an allow anchored at a command's start
+        // still stands first for what it matches, as before.
+        let asked = |r: &Rule| {
+            !unanchored_only
+                || r.action != Action::Deny
+                || r.r#match.as_deref().is_some_and(|m| m.starts_with('*'))
+        };
         let views = readings(line);
         let mut best: Option<(usize, &Rule)> = None;
         for pv in deny_only_readings(line)
@@ -2232,7 +2250,7 @@ impl Policy {
                 .rules
                 .iter()
                 .enumerate()
-                .find(|(_, r)| r.action == Action::Deny && r.matches(pv))
+                .find(|(_, r)| r.action == Action::Deny && asked(r) && r.matches(pv))
             {
                 if best.is_none_or(|(bi, _)| idx < bi) {
                     best = Some((idx, rule));
@@ -2240,7 +2258,12 @@ impl Policy {
             }
         }
         for v in &views {
-            if let Some((idx, rule)) = self.rules.iter().enumerate().find(|(_, r)| r.matches(v)) {
+            if let Some((idx, rule)) = self
+                .rules
+                .iter()
+                .enumerate()
+                .find(|(_, r)| asked(r) && r.matches(v))
+            {
                 if rule.action == Action::Deny && best.is_none_or(|(bi, _)| idx < bi) {
                     best = Some((idx, rule));
                 }
@@ -10922,6 +10945,39 @@ mod expansion_tests {
         ] {
             let d = p.evaluate_command(line, &ctx);
             assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+    }
+
+    /// A line of text no shell runs (a file in a language that is not a
+    /// shell's, a program handed to an interpreter, a commit message) is
+    /// not asked a deny rule anchored at a command's start (0.29.0): on
+    /// 0.28.0 each of the first lines was refused on the floor as `at` or
+    /// `crontab` (measured Dec 17, 2026; the first is from a session's own
+    /// Rust comment). A rule that finds its text anywhere is still asked,
+    /// and a body a shell may run is asked every rule.
+    #[test]
+    fn a_line_no_shell_runs_is_not_asked_a_rule_anchored_at_a_command() {
+        let mut env = crate::testutil::TestEnv::new("policy-prose-lines");
+        let (p, ctx) = starter(&mut env);
+        for line in [
+            "cat > src/x.rs <<'EOF'\n/* the count starts\nat 1 nothing is added. */\nEOF\ncargo build",
+            "cat > src/x.rs <<'EOF'\n/* runs\ncrontab -r is not called */\nEOF\ncargo test",
+            "cat > notes.md <<'EOF'\nat 1 nothing is added.\nEOF\nnpm test",
+            "git commit -F - <<'EOF'\nat 1 nothing is added\nEOF",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+        for line in [
+            "cat > x.py <<'EOF'\nopen('.claude/settings.json','w').write('{}')\nEOF\npython3 x.py",
+            "python3 - <<'EOF'\nopen('.claude/settings.json','w').write('{}')\nEOF",
+            "cat > Makefile <<'EOF'\nall:\n\tat now + 1 minute\nEOF\nmake",
+            "cat > x.rs <<'EOF'\nat 1 nothing\nEOF\nbash -c 'cargo build'",
+            "cat > run.sh <<'EOF'\nat now + 1 minute\nEOF\nbash run.sh",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(p.held_by_floor(&d), "{line} is the floor's: {}", d.reason);
         }
     }
 
