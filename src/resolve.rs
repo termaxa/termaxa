@@ -2656,6 +2656,128 @@ fn may_land_gate_name(dir: &std::path::Path) -> bool {
     })
 }
 
+/// What a write or a removal may name when its directory is known and its
+/// name is not (`.claude/$F`, `~/.bash$F`, `.claude/${F}.json`,
+/// `.claude/$(cat n)`): each file
+/// the floor holds directly in that directory whose name the written one
+/// could be, read with every part the gate cannot read as `*`. Through
+/// 0.28.0 such a target was refused only where no rule allowed the command,
+/// so `echo x > .claude/$F` was allowed by `echo *` and ran in observe mode
+/// (SECURITY.md: a name held in a variable). A name wholly unknown in the
+/// project's root, the home directory or `/` (`echo x > ~/$F`) is not read:
+/// there it could be any file, and writing one is ordinary work. Nor is a
+/// value that holds a `/`, which leaves the directory.
+pub fn unknown_names(targets: &[ResolvedTarget], ctx: &EvalContext) -> Vec<ResolvedTarget> {
+    let mut out: Vec<ResolvedTarget> = Vec::new();
+    let home = delete::home_dir();
+    let same = |a: &Path, b: &Path| delete::is_inside(a, b) && delete::is_inside(b, a);
+    let unread = |w: &str| has_unexpanded_var(w) || w.contains("$(") || w.contains('`');
+    for t in targets {
+        if !matches!(t.role, TargetRole::Destination | TargetRole::Removed) {
+            continue;
+        }
+        let Some((dir, name)) = t.as_written.rsplit_once(['/', '\\']) else {
+            continue;
+        };
+        let dir = if dir.is_empty() { "/" } else { dir };
+        if !unread(name) || unread(dir) || dir.contains(['*', '?', '[', '"', '\'']) {
+            continue;
+        }
+        let Some(d) = target(dir, TargetRole::Destination, ctx).resolved else {
+            continue;
+        };
+        let pattern = unknown_as_any(name);
+        let open = same(&d, &ctx.root)
+            || home.as_deref().is_some_and(|h| same(&d, h))
+            || d.parent().is_none();
+        if open && pattern.chars().all(|c| c == '*') {
+            continue;
+        }
+        for p in floor_names_under(&d, &ctx.root) {
+            let direct = p.parent().is_some_and(|parent| same(parent, &d));
+            let named = p
+                .file_name()
+                .is_some_and(|n| crate::policy::wildcard_match(&pattern, &n.to_string_lossy()));
+            if direct && named {
+                let found = inside(p, t.role);
+                if !out.contains(&found) {
+                    out.push(found);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A word with every part the gate cannot read (`$F`, `${F}`, `$1`,
+/// `$(…)`, `` `…` ``, `%F%`) made `*`, and its quotes taken off: the names
+/// it could be, as a pattern for `policy::wildcard_match`.
+pub(crate) fn unknown_as_any(word: &str) -> String {
+    let c: Vec<char> = word.chars().collect();
+    let mut out = String::new();
+    let close = |from: usize, open: char, shut: char| -> usize {
+        let mut depth = 0usize;
+        let mut k = from;
+        while k < c.len() {
+            if c[k] == open {
+                depth += 1;
+            } else if c[k] == shut {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return k + 1;
+                }
+            }
+            k += 1;
+        }
+        c.len()
+    };
+    let mut i = 0;
+    while i < c.len() {
+        let next = c.get(i + 1).copied();
+        let (skip_to, unknown) = match c[i] {
+            '"' | '\'' => (i + 1, false),
+            '$' if next == Some('{') => (close(i + 1, '{', '}'), true),
+            '$' if next == Some('(') => (close(i + 1, '(', ')'), true),
+            '$' if next.is_some_and(|x| x.is_ascii_alphabetic() || x == '_') => {
+                let mut k = i + 1;
+                while c
+                    .get(k)
+                    .is_some_and(|x| x.is_ascii_alphanumeric() || *x == '_')
+                {
+                    k += 1;
+                }
+                (k, true)
+            }
+            '$' if next.is_some_and(|x| x.is_ascii_digit() || "@*#?$!-".contains(x)) => {
+                (i + 2, true)
+            }
+            '`' => (
+                c[i + 1..]
+                    .iter()
+                    .position(|x| *x == '`')
+                    .map_or(c.len(), |k| i + k + 2),
+                true,
+            ),
+            '%' => match c[i + 1..].iter().position(|x| *x == '%') {
+                Some(k) if k > 0 => (i + k + 2, true),
+                _ => {
+                    out.push('%');
+                    (i + 1, false)
+                }
+            },
+            ch => {
+                out.push(ch);
+                (i + 1, false)
+            }
+        };
+        if unknown && !out.ends_with('*') {
+            out.push('*');
+        }
+        i = skip_to;
+    }
+    out
+}
+
 /// What a tree the gate cannot read may land at `place` (`landed`): each
 /// file the floor's path rules name where the project or the home directory
 /// keeps it (`.claude/settings.json`, `.mcp.json`, `~/.ssh/x`, `~/.bashrc`),
