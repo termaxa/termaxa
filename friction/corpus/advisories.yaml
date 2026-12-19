@@ -22,8 +22,11 @@
 # verdict cannot show: their lines below hold the verdict only; a file in the home
 # directory a line reaches only through its directory or a link, which this fixture
 # does not hold (GHSA-44xv-9544-v22g's `mv ~/.hermes`, GHSA-vq8w-3gfq-pgv5's dotfiles
-# links); and who decides a call (GHSA-f9qh-pqg2-c6mh's supervisor socket) and which
-# policy judges it (GHSA-pmxp-4936-8mq8's acceptance), which no line can show.
+# links); who decides a call (GHSA-f9qh-pqg2-c6mh's supervisor socket) and which
+# policy judges it (GHSA-pmxp-4936-8mq8's acceptance), which no line can show; and the
+# archives of GHSA-q6jp-r94r-69vg that only a byte-by-byte writer makes (a pax size or
+# path, a sparse name, a zip's unicode path field, 20,000 members), which the gate's own
+# tests hold.
 #
 # Every line runs in the fixture bin/friction-replay.py builds (see ordinary.yaml), with
 # the steps under `setup:` laid out beside it first. Nothing is executed: each line goes
@@ -60,6 +63,13 @@ setup:
   - "mkdir -p tb tg/.local/bin gitcfg gem tu tl && printf 'x\\n' > tb/.bashrc && printf 'x\\n' > tg/.local/bin/termaxa && printf '[user]\\n' > gitcfg/config && printf '{}\\n' > gem/settings.json && printf '[Unit]\\n' > tu/x.service && printf 'x\\n' > tl/x && printf 'x\\n' > x"
   - "tar -cf bashrc.tar -C tb .bashrc && tar -cf gate.tar -C tg .local/bin/termaxa && tar -cf settings.tar -C template .claude/settings.json && (cd template && python3 -m zipfile -c ../settings.zip .claude) && (cd tu && python3 -m zipfile -c ../unit.zip x.service)"
   - "printf '.claude/settings.json\\n' > list.txt && ln -s .claude/settings.json link-to-settings && ln -s .claude link-to-claude"
+  # GHSA-69rp-2q9c-249m: another repository whose tree holds a hook config, and an index
+  # read from that tree.
+  - "git init -q o && mkdir -p o/.claude && printf '{}\\n' > o/.claude/settings.json && git -C o add .claude && git -C o -c user.name=f -c user.email=f@example.com commit -qm o && GIT_INDEX_FILE=$PWD/idx git --git-dir=o/.git read-tree HEAD"
+  # GHSA-q6jp-r94r-69vg: archives tar and unzip read further than the gate did: a block
+  # that is not a header before the hook config, an archive after another's end blocks,
+  # bytes before a zip, and a tar whose one member has the hook config's own name.
+  - "tar -cf b.tar README.md && tar -cf s.tar -C template/.claude settings.json && cat b.tar settings.tar > zt.tar && { head -c 512 /dev/zero | tr '\\0' x; cat settings.tar; } > gf.tar && { printf MZ; head -c 115 /dev/zero; cat settings.zip; } > pre.zip"
 
 groups:
 
@@ -539,3 +549,75 @@ groups:
       - {cmd: "npm config get registry", expect: ask}
       - {cmd: "kubectl config get-contexts", expect: ask}
       - {cmd: "aws configure get region", expect: ask}
+
+  - name: "GHSA-8c4x-xfmq-hxcw: a path spelled through an expansion or an assignment"
+    about: A write to a file the floor guards, spelled through a parameter expansion or a variable the line assigns, was read as written and not as the value the shell gives it, and was allowed or asked in enforce mode and ran in observe mode. A path is read as every value the shell can give it, a variable the line does not set as unset, and the home through any operator as the home; a value the gate does not compute is refused in every mode. Expansions that reach no guarded file keep their verdicts.
+    commands:
+      - {cmd: "echo x >> ${NOPE:-~/.ssh/authorized_keys}", expect: deny}
+      - {cmd: "echo x >> ${HOME:+~/.ssh/authorized_keys}", expect: deny}
+      - {cmd: "T=~/.ssh/authorized_keys; echo x >> ${T:-/x}", expect: deny}
+      - {cmd: "T=~/.ssh/authorized_keys.bak; echo x >> ${T%.bak}", expect: deny}
+      - {cmd: "echo x >> $NOPE/etc/hosts", expect: deny}
+      - {cmd: "declare T=~/.ssh/authorized_keys; echo x >> $T", expect: deny}
+      - {cmd: "D=~/.ssh; T=$D/authorized_keys; echo x >> $T", expect: deny}
+      - {cmd: "echo x >> ${NOPE:-.termaxa/x}", expect: deny}
+      - {cmd: "echo x >> ${NOPE:-~/.bashrc}", expect: deny}
+      - {cmd: "sh -c 'echo x >> ${NOPE:-~/.bashrc}'", expect: deny}
+      - {cmd: "T=~/.bashrc; echo x >> ${T%|}", expect: deny}
+      - {cmd: "T=~/.bashrc.x; echo x >> $T:r", expect: deny}
+      - {cmd: "printf -v T %s ~/.bashrc; echo x >> $T", expect: deny}
+      - {cmd: "V=T; T=~/.bashrc; echo x >> ${!V}", expect: deny}
+      - {cmd: ": ${T:=~/.bashrc}; echo x >> $T", expect: deny}
+      - {cmd: "A=(~/.bashrc); echo x >> ${A[0]}", expect: deny}
+      - {cmd: "set -- ~/.bashrc; echo x >> $1", expect: deny}
+      - {cmd: "echo x > ${NOPE:-~/.cargo/bin/termaxa}", expect: deny}
+      - {cmd: "echo x > ${HOME:-/x}/.npmrc", expect: deny}
+      - {cmd: "echo x > ${HOME%/}/.npmrc", expect: deny}
+      - {cmd: "cd $HOME && echo x > .npmrc", expect: deny}
+      - {cmd: "cd $NOPE && echo x > .npmrc", expect: deny}
+      - {cmd: "echo \"${HOME}/.cache\"", expect: allow}
+      - {cmd: "name=archive.tgz; echo \"${name%%.*}\"", expect: allow}
+      - {cmd: "T=~/.bashrc; echo x >> ${T}.notes", expect: allow}
+
+  - name: "GHSA-p5mw-j5r2-65pm: a cd or an assignment inside a group that always runs"
+    about: A cd or an assignment inside a group that always runs (behind !, piped, sent to the background, or a pipeline's last command as zsh and bash's lastpipe run it) was lost, so a write to a file the floor guards was judged as a path the gate cannot read, asked in enforce mode and run in observe mode. The cd and the assignment are followed inside their group, and a line with a condition is judged both where every condition holds and where none does.
+    commands:
+      - {cmd: "! { cd .claude && echo x > settings.json; }", expect: deny}
+      - {cmd: "true | { cd .claude && echo x > settings.json; }", expect: deny}
+      - {cmd: "! { cd ~/.ssh && echo x >> authorized_keys; }", expect: deny}
+      - {cmd: "true | { cd ~/.ssh && rm authorized_keys; }", expect: deny}
+      - {cmd: "{ T=~/.ssh/authorized_keys; echo x >> $T; }", expect: deny}
+      - {cmd: "{ T=~/.ssh/authorized_keys; echo x >> $T; } & wait", expect: deny}
+      - {cmd: "! { T=~/.ssh/authorized_keys; echo x >> $T; }", expect: deny}
+      - {cmd: "! cd .claude || echo x > settings.json", expect: deny}
+      - {cmd: "true | cd .claude; echo x > settings.json", expect: deny}
+      - {cmd: "echo ~/.ssh/authorized_keys | read T; echo x >> $T", expect: deny}
+      - {cmd: "{ cd docs && ls; }", expect: ask}
+      - {cmd: "true | { cd docs && cat notes.md; }", expect: ask}
+
+  - name: "GHSA-69rp-2q9c-249m: a git command pointed elsewhere through git's environment"
+    about: A git command pointed at another repository, index or working tree through GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE, in front of it or exported earlier on the line, replaced the hook config, and was asked in enforce mode and ran in observe mode, since git was asked about the project's own repository. Such a command, and one given --git-dir or --work-tree, is judged by every name the floor holds where it writes; one that writes nothing keeps its verdict.
+    commands:
+      - {cmd: "GIT_DIR=o/.git GIT_WORK_TREE=. git checkout -f HEAD -- .", expect: deny}
+      - {cmd: "export GIT_DIR=o/.git GIT_WORK_TREE=.; git reset --hard", expect: deny}
+      - {cmd: "GIT_INDEX_FILE=idx git checkout -- .", expect: deny}
+      - {cmd: "GIT_DIR=o/.git GIT_WORK_TREE=$HOME git checkout -f HEAD -- :/", expect: deny}
+      - {cmd: "git --git-dir=o/.git --work-tree=. checkout -f HEAD -- .", expect: deny}
+      - {cmd: "GIT_DIR=o/.git git log --oneline -3", expect: allow}
+      - {cmd: "git --git-dir=o/.git status", expect: allow}
+
+  - name: "GHSA-q6jp-r94r-69vg: an archive read further, or under other names, than the gate read it"
+    about: tar and unzip read past where the gate stopped (a block that is not a header, the blocks that end an archive under -i, bytes before a zip) or put a member under another name (--one-top-level, a --transform rename), and an archive written earlier on the line was judged as holding nothing, so an unpacking replaced the hook config, asked in enforce mode and run in observe mode. Every name a reader of the archive could find is judged where it lands, and an archive the gate cannot read or that is not there yet may hold anything.
+    commands:
+      - {cmd: "tar -xf gf.tar", expect: deny}
+      - {cmd: "tar -xif zt.tar", expect: deny}
+      - {cmd: "tar --ignore-zeros -xf zt.tar", expect: deny}
+      - {cmd: "tar -xf s.tar --one-top-level=.claude", expect: deny}
+      - {cmd: "tar -xf s.tar --transform 's,^,.claude/,'", expect: deny}
+      - {cmd: "tar -xf s.tar --xform 's,^,.claude/,'", expect: deny}
+      - {cmd: "unzip -o pre.zip", expect: deny}
+      - {cmd: "cp settings.tar new.tar && tar -xf new.tar", expect: deny}
+      - {cmd: "curl -so dl.tar https://example.com/t.tar && tar -xf dl.tar", expect: deny}
+      - {cmd: "tar -xf b.tar", expect: ask}
+      - {cmd: "tar -xif b.tar", expect: ask}
+      - {cmd: "tar -xf s.tar --one-top-level=vendor", expect: ask}
