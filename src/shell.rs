@@ -2157,16 +2157,25 @@ fn expand_into(
             // The text, which keeps a here-string (`read T <<< x`) the
             // command's words leave out, and without the `{` of a group
             // the assignment opens.
+            // The command's words, which a subshell's parentheses are off,
+            // and a here-string the text keeps after them.
+            let words = match (seg.command().contains("<<<"), seg.text.find("<<<")) {
+                (false, Some(at)) => format!("{} {}", seg.command().trim_end(), &seg.text[at..]),
+                _ => seg.command().to_string(),
+            };
             let text_owned = if taken {
-                without_function_header(&seg.text)
+                without_function_header(&words)
             } else {
-                seg.text.clone()
+                words
             };
             let text = text_owned.trim_start();
             let text = text
                 .strip_prefix('{')
                 .filter(|r| r.starts_with(char::is_whitespace))
                 .unwrap_or(text);
+            // A subshell opened after a keyword (`do (T=…`), which the
+            // parentheses the line starts with leave in place.
+            let text = text.trim_start_matches(['(', ' ']);
             crate::params::assignments(text, &bindings).or_else(|| {
                 // `echo ~/.bashrc | read T`, where the `read` runs in this
                 // shell: what the stage before it prints is its input.
@@ -3150,6 +3159,12 @@ fn substitute_bindings(seg: &mut Segment, bindings: &[(String, String)]) -> Vec<
     seg.text = e.text;
     if seg.uncomputed.is_none() {
         seg.uncomputed = e.uncomputed;
+    }
+    // The command's words too, which a command's own operands are read
+    // from (`resolve::command_targets`): `mv ${HOME:-/x}/.npmrc /tmp/x`
+    // moves the home's file, whether the line is one command or more.
+    if seg.command.contains('$') {
+        seg.command = crate::params::expand(&seg.command, bindings).text;
     }
     for r in &mut seg.redirects {
         let t = crate::params::expand(&r.target, bindings);
@@ -7091,10 +7106,15 @@ mod tests {
                 last.text
             );
         }
-        // A binding does not cross into a nested `-c` string.
-        let segs = split_segments_deep(r#"X=/tmp/a; sh -c "rm -rf $X""#);
+        // A binding does not cross into a nested `-c` string the outer
+        // shell leaves alone, and does where it expands it first, inside
+        // double quotes (0.29.0).
+        let segs = split_segments_deep(r#"X=/tmp/a; sh -c 'rm -rf $X'"#);
         let inner = segs.iter().find(|s| s.via.is_some()).unwrap();
         assert!(inner.text.contains("$X"), "{}", inner.text);
+        let segs = split_segments_deep(r#"X=/tmp/a; sh -c "rm -rf $X""#);
+        let inner = segs.iter().find(|s| s.via.is_some()).unwrap();
+        assert_eq!(inner.text, "rm -rf /tmp/a");
         assert!(!split_segments_deep("rm -rf x")[0].binds);
         assert!(split_segments_deep("X=1")[0].binds);
     }

@@ -10677,6 +10677,10 @@ mod group_tests {
             "{ T=~/.ssh/authorized_keys; echo x >> $T; } & wait",
             "! { T=~/.ssh/authorized_keys; echo x >> $T; }",
             "! cd .claude || echo x > settings.json",
+            // A subshell's assignment, as before (the oracle's lines).
+            "(T=~/.ssh/authorized_keys; echo x > $T)",
+            "(T=~/.ssh/authorized_keys; echo $T | xargs rm)",
+            "(read T <<< ~/.bashrc; echo x >> $T)",
             // A pipeline's last command, which zsh runs in this shell.
             "true | cd .claude; echo x > settings.json",
             "true | { cd .claude; }; echo x > settings.json",
