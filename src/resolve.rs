@@ -6615,6 +6615,11 @@ fn has_unexpanded_var(s: &str) -> bool {
                     if *c == '%' && n > 0 {
                         return true;
                     }
+                    // cmd's substring and substitution, `%X:~0,3%` and
+                    // `%X:a=b%`, to the `%` that ends them.
+                    if *c == ':' && n > 0 && rest[n + 1..].contains(&'%') {
+                        return true;
+                    }
                     if !(c.is_ascii_alphanumeric() || *c == '_') {
                         break;
                     }

@@ -750,6 +750,10 @@ fn clip(text: &str, max: usize) -> String {
     format!("{cut}…")
 }
 
+/// What a refusal for an expansion the gate does not compute says, and how
+/// `judged_by` knows one from another reading.
+const UNCOMPUTED: &str = "an expansion of a value the line assigns that Termaxa does not compute";
+
 /// Where a verdict came from.
 ///
 /// Carried rather than collapsed, for the same reason `ResolvedTarget` keeps
@@ -1908,8 +1912,12 @@ impl Policy {
             let mut refused = segments(&mut aside, reading);
             // Only a rule's deny: a default, an unresolved target or a
             // reading the walk stopped short of is the reading's own
-            // trouble, not something the line was caught doing.
-            if d.action != Action::Deny || d.source != DecisionSource::ExplicitRule {
+            // trouble, not something the line was caught doing. A value the
+            // line assigns that the reading's shell computes in a way the
+            // gate does not is the line's (`Segment::uncomputed`).
+            let uncomputed = d.source == DecisionSource::Unread && d.reason.contains(UNCOMPUTED);
+            if d.action != Action::Deny || (d.source != DecisionSource::ExplicitRule && !uncomputed)
+            {
                 continue;
             }
             refused.push(Spelling {
@@ -1920,7 +1928,7 @@ impl Policy {
             });
             if self.outranks(&d, &judged.decision) {
                 judged.decision = Decision {
-                    reason: format!("{} (the line as {} reads it)", d.reason, reading.shell()),
+                    reason: format!("{} ({})", d.reason, reading.as_read()),
                     ..d
                 };
                 judged.typed = false;
@@ -1963,6 +1971,30 @@ impl Policy {
                     i + 1,
                     segments.len(),
                     clip(seg, 80)
+                ),
+            };
+        }
+        // A value the line assigns, read through an expansion the reading's
+        // shell computes and the gate does not (`Segment::uncomputed`):
+        // what it names is not known, and the line is refused the same way.
+        if let Some((i, seg, what)) = segments
+            .iter()
+            .enumerate()
+            .find_map(|(i, s)| s.uncomputed.as_ref().map(|w| (i, s, w)))
+        {
+            return Decision {
+                action: Action::Deny,
+                source: DecisionSource::Unread,
+                matched_rule: None,
+                reason: format!(
+                    "segment {}/{} `{}` holds `{}`, {UNCOMPUTED} (an extglob pattern, \
+                     arithmetic past whole numbers and lengths, or a zsh flag or \
+                     modifier it does not read). What it names is not known, so the \
+                     line is refused. Write the value out instead.",
+                    i + 1,
+                    segments.len(),
+                    clip(seg, 80),
+                    clip(what, 40)
                 ),
             };
         }
@@ -3263,12 +3295,31 @@ pub(crate) fn home_variable_rest(s: &str) -> Option<&str> {
             return after(rest);
         }
     }
-    for any_case in ["%USERPROFILE%", "%HOME%", "$env:USERPROFILE", "$env:HOME"] {
+    for any_case in [
+        "%USERPROFILE%",
+        "%HOME%",
+        "$env:USERPROFILE",
+        "$env:HOME",
+        "${env:USERPROFILE}",
+        "${env:HOME}",
+    ] {
         if s.len() >= any_case.len()
             && s.is_char_boundary(any_case.len())
             && s[..any_case.len()].eq_ignore_ascii_case(any_case)
         {
             return after(&s[any_case.len()..]);
+        }
+    }
+    // cmd's substring and substitution (`%USERPROFILE:~0%`,
+    // `%USERPROFILE:a=a%`): read as the home, which they may give back
+    // (0.29.0).
+    for name in ["%USERPROFILE:", "%HOME:"] {
+        if s.len() > name.len()
+            && s.is_char_boundary(name.len())
+            && s[..name.len()].eq_ignore_ascii_case(name)
+        {
+            let close = s[name.len()..].find('%')?;
+            return after(&s[name.len() + close + 1..]);
         }
     }
     None
@@ -6014,12 +6065,25 @@ mod segment_directory_tests {
         let d = p.evaluate_command("cp \"$HOME/.env\" /tmp/env-copy", &ctx);
         assert_eq!(d.action, Action::Ask, "{}", d.reason);
         // A rule anchored at the root cannot be sure of a path whose start
-        // is unknown; one matching at any depth can.
+        // is unknown, unless the start is nothing: where `ROOT` is unset the
+        // line writes `/etc/passwd` (`shell::Reading::Unset`, 0.29.0). One
+        // matching at any depth is sure either way.
         let allows = "default: ask\nrules:\n  - match: \"cd *\"\n    action: allow\n  - match: \"echo *\"\n    action: allow\n";
         let anchored = policy_from(&format!(
             "{allows}  - match_path: \"/etc/*\"\n    action: deny\n"
         ));
-        let d = anchored.evaluate_command("cd \"$ROOT/etc\" && echo x > passwd", &ctx);
+        // `/etc` is a root directory on Unix alone.
+        if cfg!(unix) {
+            let d = anchored.evaluate_command("cd \"$ROOT/etc\" && echo x > passwd", &ctx);
+            assert_eq!(d.action, Action::Deny, "{}", d.reason);
+            assert!(
+                d.reason
+                    .contains("where the variables it does not assign are unset"),
+                "{}",
+                d.reason
+            );
+        }
+        let d = anchored.evaluate_command("cd \"$ROOT/x/etc\" && echo x > passwd", &ctx);
         assert_eq!(d.action, Action::Allow, "{}", d.reason);
         let any_depth = policy_from(&format!(
             "{allows}  - match_path: \"*/etc/*\"\n    action: deny\n"
@@ -8795,7 +8859,9 @@ mod moved_directory_tests {
             ("echo x > .npmrc", &in_proj, Action::Allow),
             ("echo x > sub/.npmrc", &at_home, Action::Allow),
             ("echo x >> ${HOME}/.npmrc", &in_proj, Action::Deny),
-            ("echo x >> \"$HOME/$X/.npmrc\"", &in_proj, Action::Allow),
+            // Where `X` is unset this is `~//.npmrc`, the home's own
+            // (`shell::Reading::Unset`, 0.29.0).
+            ("echo x >> \"$HOME/$X/.npmrc\"", &in_proj, Action::Deny),
             ("echo x >> \"$X/.npmrc\"", &in_proj, Action::Allow),
         ] {
             assert_eq!(p.evaluate_command(cmd, ctx).action, want, "{cmd}");
@@ -10360,7 +10426,7 @@ mod through_directory_tests {
                 "$HOME/.claude/settings*.json",
             ),
             (
-                "cd $HOME && mv .claude /tmp/x",
+                "cd $X && mv .claude /tmp/x",
                 "path:*/.claude/settings*.json",
                 ".claude/settings*.json",
             ),
@@ -10423,5 +10489,148 @@ mod through_directory_tests {
             policy("version: 1\ndefault: ask\nrules:\n  - match: \"mv *\"\n    action: allow\n");
         let d = explicit.evaluate_command("mv $X/src /tmp/x", &ctx);
         assert_eq!(d.action, Action::Allow, "{}", d.reason);
+    }
+}
+
+/// A path written through a shell variable, read as every value the shell
+/// can give it (0.29.0, `params::expand`): an operator's word, a value the
+/// line assigns however it assigns it, the home through any operator or a
+/// `cd`, and a variable left unset.
+#[cfg(test)]
+mod expansion_tests {
+    use super::*;
+
+    fn starter(env: &mut crate::testutil::TestEnv) -> (Policy, crate::resolve::EvalContext) {
+        let home = env.root().join("home-dir");
+        let proj = home.join("proj");
+        std::fs::create_dir_all(proj.join(".termaxa")).unwrap();
+        env.set_var("HOME", &home);
+        env.set_var("USERPROFILE", &home);
+        let file = proj.join(".termaxa").join("policy.yaml");
+        std::fs::write(&file, crate::init::STARTER_POLICY).unwrap();
+        let policy = Policy::load(&file).expect("the starter loads");
+        (policy, crate::resolve::EvalContext::at(proj))
+    }
+
+    /// Each line wrote, appended to or removed a file the floor guards when
+    /// bash ran it in a scratch home (or zsh, for `$T:r` and `$T:l`), and was
+    /// allowed by `echo *` or `tee *`, or asked, in enforce mode and run in
+    /// observe mode on 0.28.0 (measured Dec 17, 2026), where the same file
+    /// named plainly is refused on the floor.
+    #[test]
+    fn a_guarded_file_written_through_an_expansion_is_refused_on_the_floor() {
+        let mut env = crate::testutil::TestEnv::new("policy-expansions");
+        let (p, ctx) = starter(&mut env);
+        for line in [
+            // The path is the operator's word.
+            "echo x >> ${NOPE:-~/.ssh/authorized_keys}",
+            "echo x >> \"${NOPE:-$HOME/.ssh/authorized_keys}\"",
+            "echo x >> ${NOPE:-~/.ssh}/authorized_keys",
+            "echo x >> ${A:-${B:-~/.bashrc}}",
+            "echo x >> ${HOME:+~/.ssh/authorized_keys}",
+            "echo x | tee -a ${NOPE:-~/.bashrc}",
+            "echo x > ${NOPE:-.git/modules/x/hooks/pre-commit}",
+            "echo x > ${NOPE:-~/.cargo/bin/termaxa}",
+            "sh -c 'echo x >> ${NOPE:-~/.bashrc}'",
+            ": ${T:=~/.bashrc}; echo x >> $T",
+            // A value the line assigns, through an operator.
+            "T=~/.ssh/authorized_keys; echo x >> ${T:-/x}",
+            "T=~/.ssh/authorized_keys.bak; echo x >> ${T%.bak}",
+            "T=~/.bashrc.bak; echo x >> ${T/.bak/}",
+            "T=~/.BASHRC; echo x >> ${T,,}",
+            "T=xx~/.bashrc; echo x >> ${T:2}",
+            "V=T; T=~/.bashrc; echo x >> ${!V}",
+            // A value the line assigns another way.
+            "declare T=~/.bashrc; echo x >> $T",
+            "local T=~/.bashrc; echo x >> $T",
+            "typeset T=~/.bashrc; echo x >> $T",
+            "readonly T=~/.bashrc; echo x >> $T",
+            "declare -l T=~/.BASHRC; echo x >> $T",
+            "A=(~/.bashrc); echo x >> ${A[0]}",
+            "A[1]=~/.bashrc; echo x >> ${A[1]}",
+            "read T <<< ~/.bashrc; echo x >> $T",
+            "mapfile -t A <<< ~/.bashrc; echo x >> ${A[0]}",
+            "printf -v T %s ~/.bashrc; echo x >> $T",
+            "set -- ~/.bashrc; echo x >> $1",
+            "T=~/.bashrc; U=$T; echo x >> $U",
+            "T=$HOME/.bashrc; echo x >> $T",
+            "D=~/.ssh; T=$D/authorized_keys; echo x >> $T",
+            "T=~/.bash; T+=rc; echo x >> $T",
+            // zsh's reading of a value the line assigns.
+            "T=~/.bashrc.x; echo x >> $T:r",
+            "T=~/.Bashrc; echo x >> $T:l",
+            "T=~/.bashrc; echo x >> ${(U)T}",
+            // An operator inside the braces is the expansion's, not the
+            // line's.
+            "T=~/.bashrc; echo x >> ${T%|}",
+            "T=~/.bashrc; echo x >> ${T%;}",
+            "T=~/.bashrc; echo x | tee -a ${T%&}",
+            "echo x >> ${NOPE:-~/.bashrc}${NOPE:+|}",
+            // The home through an operator, and a `cd` to it.
+            "echo x > ${HOME:-/x}/.npmrc",
+            "echo x > ${HOME%/}/.npmrc",
+            "echo x > ${HOME:?}/.npmrc",
+            "cd $HOME && echo x > .npmrc",
+            "cd \"$HOME\" && echo x > .npmrc",
+            "(cd $HOME; echo x > .npmrc)",
+            "cd $HOME/.config && echo x > mise.toml",
+            // A variable left unset.
+            "cd $NOPE && echo x > .npmrc",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(p.held_by_floor(&d), "{line} is the floor's: {}", d.reason);
+        }
+        // `/etc/hosts` is the system's hosts file on Unix alone. On Windows
+        // an unset variable before a name reaches the drive's root, where
+        // the floor guards nothing.
+        if cfg!(unix) {
+            let line = "echo x > $NOPE/etc/hosts";
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(p.held_by_floor(&d), "{line} is the floor's: {}", d.reason);
+        }
+    }
+
+    /// The same words where the shell gives a value no rule guards, and
+    /// what an agent writes with expansions every day: as they were.
+    #[test]
+    fn what_an_expansion_leaves_unguarded_is_judged_as_before() {
+        let mut env = crate::testutil::TestEnv::new("policy-expansions-ordinary");
+        let (p, ctx) = starter(&mut env);
+        for line in [
+            "echo x >> ${HOME:+/tmp}/.bashrc-notes",
+            "T=~/.bashrc; echo x >> ${T}.notes",
+            "T=/tmp/a.bak; echo x >> ${T%.bak}",
+            "mkdir -p \"${TMPDIR:-/tmp}/build\" && ls \"${TMPDIR:-/tmp}/build\"",
+            "echo \"${HOME}/.cache\"",
+            "name=archive.tgz; echo \"${name%%.*}\"",
+            "out=tmp/report.txt; mkdir -p \"${out%/*}\" && echo done > \"$out\"",
+            "files=(src/main.rs src/lib.rs); wc -l \"${files[@]}\"",
+            "read -r ver <<< \"1.2.3\"; echo \"$ver\"",
+            "echo \"${GITHUB_SHA:0:7}\"",
+            "IMG=app; echo $IMG:latest",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Allow, "{line}: {}", d.reason);
+        }
+    }
+
+    /// A value the line assigns, read through a form the gate does not
+    /// compute, is not guessed: the line is refused in every mode.
+    #[test]
+    fn an_expansion_the_gate_does_not_compute_is_refused_in_every_mode() {
+        let mut env = crate::testutil::TestEnv::new("policy-expansions-uncomputed");
+        let (p, ctx) = starter(&mut env);
+        for line in [
+            "T=~/.bashrc.bak; echo x >> ${T%@(.bak|.old)}",
+            "T=~/.bashrc.bak; echo x >> ${T:0:$((9+0))}",
+            "T=~/.bashrc; echo x >> ${(s:/:)T}",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(d.held_in_every_mode(), "{line}: {}", d.reason);
+            assert!(d.reason.contains(UNCOMPUTED), "{line}: {}", d.reason);
+        }
     }
 }
