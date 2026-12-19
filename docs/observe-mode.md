@@ -149,6 +149,26 @@ floor's rules judge such a file: what it held is kept in the commit it came
 from, so a `.env` another branch changes is not refused by the starter's
 `.env` rule.
 
+Since 0.29.0 the floor's path rules hold a guarded file the line reaches
+through the shell's values, git's pointers or what an archive holds as tar
+and unzip read it: a path spelled through a parameter expansion or an
+assignment, read as every value the shell can give it; a `cd` or an
+assignment inside a group that always runs, and a line with a condition,
+judged where it holds and where it does not; a git command pointed at
+another repository, index or working tree, and a git alias; and an
+archive read past a block that is not a header, through its pax headers,
+a zip's leading bytes and a compressed tar's decompressor, with what a
+rename, a download, an archive written earlier on the line or one past the
+reading's budget lands taken as anything. Until then `echo x >>
+${NOPE:-~/.ssh/authorized_keys}` was allowed by `echo *`, and `! { cd
+.claude && echo x > settings.json; }`, `GIT_DIR=../o/.git GIT_WORK_TREE=.
+git checkout -f HEAD -- .` and `tar -xif` of an archive that holds the
+hook config past its end blocks were asked, and each ran in observe mode
+([GHSA-8c4x-xfmq-hxcw](https://github.com/termaxa/termaxa/security/advisories/GHSA-8c4x-xfmq-hxcw),
+[GHSA-p5mw-j5r2-65pm](https://github.com/termaxa/termaxa/security/advisories/GHSA-p5mw-j5r2-65pm),
+[GHSA-69rp-2q9c-249m](https://github.com/termaxa/termaxa/security/advisories/GHSA-69rp-2q9c-249m),
+[GHSA-q6jp-r94r-69vg](https://github.com/termaxa/termaxa/security/advisories/GHSA-q6jp-r94r-69vg)).
+
 Since v0.22.0 the floor's path rules know a guarded file however the shell
 spells its name, not only as it is typed. A line is judged as bash reads
 it, and on Windows as cmd and PowerShell read it, and each word as the
@@ -166,14 +186,15 @@ moved state directory be deleted
 ([GHSA-vh3g-qw73-h9gg](https://github.com/termaxa/termaxa/security/advisories/GHSA-vh3g-qw73-h9gg)).
 
 What the gate does not read it cannot hold. A command behind a runner it
-does not know (`strace`, `flock`, `chroot`, `docker exec`, `ssh`), piped
-into a shell, in an interpreter's inline code or in a script is not read:
+does not know (PowerShell's `Invoke-Command { }` and `Start-Job { }`), in
+an interpreter's inline code or in a script is not read:
 the line gets the verdict of its own words, which under the starter is an
 ask for all of these but a `node <file>` script, and in observe mode it
 runs, unless a floor rule spelled with a leading `*` matches the line as
 typed; the anchored ones do not. The same goes for a guarded file changed
-by `install`, `rsync`, `ln`, `find -exec` or an archive unpacked over the
-project, and for one git brings in through what the gate cannot read
+by an archive the gate cannot read unpacked over the project, one in a
+format it does not read or fed to `tar` through a pipe from a local file,
+and for one git brings in through what the gate cannot read
 before the line runs: what a pull fetches, and a ref or the index moved by
 an earlier command of the same line (`git update-ref`, then `git reset
 --hard`). A commit named by a variable or a substitution (`git checkout

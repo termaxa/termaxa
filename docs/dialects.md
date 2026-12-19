@@ -23,7 +23,7 @@ bytes.
 
 | Harness | `init` flag | File written | Events | Honours |
 | --- | --- | --- | --- | --- |
-| Claude Code | `--claude-code` | `.claude/settings.json` | `PreToolUse` and `PostToolUse` on `Bash\|PowerShell` and on `Write\|Edit\|MultiEdit\|NotebookEdit` | `allow`, `ask`, `deny`; no output means no opinion; a hook that cannot start, fails or times out blocks the call where it sets `"onFailure": "block"`, as `init` does at `PreToolUse` (2.1.295 or later; an earlier version ignores it and runs the call) |
+| Claude Code | `--claude-code` | `.claude/settings.json` | `PreToolUse` and `PostToolUse` on `Bash\|PowerShell` and on `Write\|Edit\|MultiEdit\|NotebookEdit`; `PreToolUse` on `mcp__.*` (0.29.0) | `allow`, `ask`, `deny`; no output means no opinion; a hook that cannot start, fails or times out blocks the call where it sets `"onFailure": "block"`, as `init` does at `PreToolUse` (2.1.295 or later; an earlier version ignores it and runs the call) |
 | Codex CLI | `--codex` | `.codex/hooks.json` | `PreToolUse` and `PostToolUse` on `Bash\|apply_patch` | `deny` only: an explicit `allow` is rejected, an `ask` is a refusal, a failed hook falls open to Codex's own prompt. Headless (`codex exec`) a hook runs only once trusted, or with `--dangerously-bypass-hook-trust` |
 | Cursor | `--cursor` | `.cursor/hooks.json` | `beforeShellExecution` / `afterShellExecution` for the shell; `preToolUse` / `postToolUse` on `Write\|Delete` for the file tools (3.11) | `permission` in the JSON; exit 2 blocks; other non-zero exits fail open |
 | Copilot CLI | `--copilot` | `.github/hooks/hooks.json`; also reads `.claude/settings.json` as repo settings | `toolName` / `toolArgs` (arguments as a JSON string) | top-level `permissionDecision`; a non-zero exit is a hook error, so a deny exits 0 |
@@ -164,13 +164,40 @@ never saw. The plugin's hook stands down for a project's own registration
 only for the tools its matcher covers, so a project wired on `Bash` alone has
 its PowerShell calls judged by the plugin's.
 
-On Linux and macOS a PowerShell command is read as bash reads it, as every
-command there is: a spelling only PowerShell reads, such as a backtick inside
-a name (``Re`move-Item``), matches no rule and falls to the policy's default
-(an `ask` in the starter). On Windows PowerShell's reading is one of the
-readings judged. GitHub Copilot CLI, which reads this file as repo settings,
+On Linux and macOS a command the `Bash` tool sends is read as bash reads it,
+as every command there is. Until 0.29.0 so was one the `PowerShell` tool
+sends: a spelling only PowerShell reads, such as a backtick inside a name
+(``Set-Content .c`laude/settings.json x``), matched no rule and fell to the
+policy's default (an `ask` in the starter). Since 0.29.0 the hook takes the
+tool from the payload, and a line the `PowerShell` tool sends, or Copilot
+CLI's `powershell` or `pwsh`, is also read as PowerShell reads it, on every
+platform. On Windows PowerShell's reading is one of the readings judged for
+every line. GitHub Copilot CLI, which reads this file as repo settings,
 maps both of its shell tools to `Bash` under a Claude-format matcher, so the
 list still reaches them.
+
+### Claude Code's MCP tools, as captured (Dec 18, 2026, 2.1.352)
+
+Claude Code runs a `PreToolUse` hook for an MCP server's tool under the name
+`mcp__<server>__<tool>`, with the tool's arguments in `tool_input` as the
+server's schema names them and the server in `mcp_server` (its `name` and
+`source`). `PostToolUse` carries the server's answer in `tool_response`, a
+list of `{type, text}`. A hook's refusal (exit 2) stops the tool before the
+server sees it: Claude Code reports `PreToolUse:mcp__<server>__<tool> hook
+error` with the reason, lists the call among the session's permission
+denials, and runs nothing. A matcher is a regular expression on that name, so
+`mcp__.*` takes every server's tools.
+
+Until 0.29.0 `init` and the plugin registered the hook for the shell tools
+and the write tools only, so no MCP call reached the gate. Since then both
+register it for `mcp__.*` at `PreToolUse`, failing closed as the others do,
+and a settings file `init` wrote earlier gets it when `init` runs again. The
+hook records each call, its tool and the first 400 characters of its input,
+with no verdict, and judges one whose tool is named like a write and that
+names a path as a native write (below). Nothing else of a call is judged: a
+`command` in a tool's input is the server's to run, not a shell line, and
+`unrecognised: deny` does not refuse it. A `PostToolUse` for an MCP tool gets
+no answer and no record.
 
 ## Native writes
 
