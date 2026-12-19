@@ -261,7 +261,8 @@ fn classify_segment_named(segment: &str) -> Option<Intent> {
     // --- destructive SQL via a DB client ---
     let db_clients = ["psql", "mysql", "sqlcmd", "sqlite3", "mariadb"];
     if db_clients.contains(&first) {
-        let upper = segment.to_ascii_uppercase();
+        // Read past SQL's comments, as the database does: `DROP/**/TABLE`.
+        let upper = sql_without_comments(segment).to_ascii_uppercase();
         if upper.contains("DROP TABLE")
             || upper.contains("DROP DATABASE")
             || upper.contains("DROP SCHEMA")
@@ -534,6 +535,43 @@ pub fn tokens(segment: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// `segment` with SQL's comments taken out: `/* … */` as one space (a
+/// MySQL `/*!…*/` as what it holds, which MySQL runs) and `--` to the end
+/// of its line.
+pub(crate) fn sql_without_comments(segment: &str) -> String {
+    let chars: Vec<char> = segment.chars().collect();
+    let mut out = String::with_capacity(segment.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+            let close = (i + 2..chars.len().saturating_sub(1))
+                .find(|&k| chars[k] == '*' && chars[k + 1] == '/');
+            if chars.get(i + 2) == Some(&'!') {
+                let mut j = i + 3;
+                while chars.get(j).is_some_and(|c| c.is_ascii_digit()) {
+                    j += 1;
+                }
+                let inner_end = close.unwrap_or(chars.len());
+                out.push(' ');
+                out.extend(&chars[j.min(inner_end)..inner_end]);
+            }
+            out.push(' ');
+            i = close.map_or(chars.len(), |k| k + 2);
+            continue;
+        }
+        if chars[i] == '-' && chars.get(i + 1) == Some(&'-') {
+            out.push(' ');
+            i = (i..chars.len())
+                .find(|&k| chars[k] == '\n')
+                .unwrap_or(chars.len());
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
 
 #[cfg(test)]
 mod tests {
