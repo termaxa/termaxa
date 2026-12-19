@@ -6048,17 +6048,25 @@ mod segment_directory_tests {
             "cd \"$X\" && echo {} > settings.json",
             "cd \"$(echo .claude)\" && echo {} > settings.json",
             "cd \"$(git rev-parse --show-toplevel)/.cla*\" && echo {} > settings.json",
-            // Decision #134's example: `policy.yaml` is `./policy.yaml` or
-            // `.termaxa/policy.yaml`, and its end says which of the two it
-            // is not. Decision #62's: a variable at the start of a target
-            // whose end names no rule.
-            "cd .termaxa; ls && cd ..; echo x > policy.yaml",
+            // Decision #62's: a variable at the start of a target whose end
+            // names no rule.
             "echo x > \"$X/policy.yaml\"",
             "echo x > $OUT/notes.txt",
         ] {
             let d = p.evaluate_command(c, &ctx);
             assert_eq!(d.action, Action::Allow, "{c}: {}", d.reason);
         }
+        // Decision #134's example, `policy.yaml` as `./policy.yaml` or
+        // `.termaxa/policy.yaml`: since 0.29.0 each is judged, and where
+        // `ls` fails the `cd ..` is not made and the write lands on the
+        // policy (`shell::Reading::NotTaken`).
+        let d = p.evaluate_command("cd .termaxa; ls && cd ..; echo x > policy.yaml", &ctx);
+        assert_eq!(d.action, Action::Deny, "{}", d.reason);
+        assert!(
+            d.reason.contains("where no condition on it holds"),
+            "{}",
+            d.reason
+        );
         // A variable in a source: read, not written, so no path rule fires
         // (Max Petrusenko's field report, Oct 9, 2026); the starter has no
         // rule for `cp`, so it is the default.
@@ -10631,6 +10639,74 @@ mod expansion_tests {
             assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
             assert!(d.held_in_every_mode(), "{line}: {}", d.reason);
             assert!(d.reason.contains(UNCOMPUTED), "{line}: {}", d.reason);
+        }
+    }
+}
+
+/// A `cd` or an assignment inside a group that always runs, under a
+/// condition, in a body or after `||` or `&&`, followed where it holds and
+/// judged both ways after it (0.29.0): each line wrote or removed a file
+/// the floor guards when bash ran it (zsh, for a pipeline's last command),
+/// and was asked or allowed in enforce mode and run in observe mode on
+/// 0.28.0 (measured Dec 17, 2026).
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+
+    #[test]
+    fn a_cd_or_an_assignment_in_a_group_or_under_a_condition_is_followed() {
+        let mut env = crate::testutil::TestEnv::new("policy-groups");
+        let home = env.root().join("home-dir");
+        let proj = home.join("proj");
+        std::fs::create_dir_all(proj.join(".termaxa")).unwrap();
+        std::fs::create_dir_all(proj.join(".claude")).unwrap();
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        env.set_var("HOME", &home);
+        env.set_var("USERPROFILE", &home);
+        let file = proj.join(".termaxa").join("policy.yaml");
+        std::fs::write(&file, crate::init::STARTER_POLICY).unwrap();
+        let p = Policy::load(&file).expect("the starter loads");
+        let ctx = crate::resolve::EvalContext::at(&proj);
+        for line in [
+            // A group that always runs.
+            "! { cd .claude && echo x > settings.json; }",
+            "true | { cd .claude && echo x > settings.json; }",
+            "true | { cd ~/.ssh && rm authorized_keys; }",
+            "! { cd ~/.ssh && echo x >> authorized_keys; }",
+            "{ T=~/.ssh/authorized_keys; echo x >> $T; }",
+            "{ T=~/.ssh/authorized_keys; echo x >> $T; } & wait",
+            "! { T=~/.ssh/authorized_keys; echo x >> $T; }",
+            "! cd .claude || echo x > settings.json",
+            // A pipeline's last command, which zsh runs in this shell.
+            "true | cd .claude; echo x > settings.json",
+            "true | { cd .claude; }; echo x > settings.json",
+            "echo ~/.bashrc | read T; echo x >> $T",
+            // Under a condition, in a body, after `||` or `&&`.
+            "if true; then cd .claude; echo x > settings.json; fi",
+            "for i in 1; do cd .claude; echo x > settings.json; done",
+            "case x in x) cd .claude; echo x > settings.json;; esac",
+            "f() { cd .claude; echo x > settings.json; }; f",
+            "f() { T=~/.bashrc; echo x >> $T; }; f",
+            "if true; then T=~/.bashrc; echo x >> $T; fi",
+            "if true; then cd .claude; fi; echo x > settings.json",
+            "cd /tmp || cd .claude; echo x > settings.json",
+            "true && { cd .claude; echo x > settings.json; }",
+            "false || { cd .claude; echo x > settings.json; }",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(p.held_by_floor(&d), "{line} is the floor's: {}", d.reason);
+        }
+        // A group in a subshell leaves the shell where it was, and the
+        // condition that holds nowhere writes nothing guarded.
+        for line in [
+            "{ cd .claude; } | cat; echo x > notes.txt",
+            "if [ -d build ]; then cd build && make; fi",
+            "cd src && ls || echo none",
+            "X=docs; if [ -d \"$X\" ]; then cd \"$X\" && ls; fi",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
         }
     }
 }

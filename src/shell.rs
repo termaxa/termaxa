@@ -1100,6 +1100,14 @@ pub enum Reading {
     /// zsh computes them where bash differs: `$T:r`, `${T[2]}`, an array
     /// (`params::expand`).
     Zsh,
+    /// As the walk reads it, with every condition holding: a `cd` or an
+    /// assignment under `if`, in a loop's, a `case` arm's or a function's
+    /// body, or after `||` or `&&`, made, and still in force after the
+    /// body (`expand_into`).
+    Taken,
+    /// As the walk reads it, with no condition holding: those moves and
+    /// assignments not made, and the shell where it was.
+    NotTaken,
 }
 
 impl Reading {
@@ -1107,7 +1115,7 @@ impl Reading {
     pub fn shell(self) -> &'static str {
         match self {
             Reading::Typed => "the gate",
-            Reading::Posix | Reading::Unset => "bash",
+            Reading::Posix | Reading::Unset | Reading::Taken | Reading::NotTaken => "bash",
             Reading::Cmd => "cmd",
             Reading::PowerShell => "PowerShell",
             Reading::Zsh => "zsh",
@@ -1120,6 +1128,12 @@ impl Reading {
             Reading::Unset => {
                 "the line as the shell runs it where the variables it does not assign are unset"
                     .to_string()
+            }
+            Reading::Taken => {
+                "the line as the shell runs it where every condition on it holds".to_string()
+            }
+            Reading::NotTaken => {
+                "the line as the shell runs it where no condition on it holds".to_string()
             }
             _ => format!("the line as {} reads it", self.shell()),
         }
@@ -1137,9 +1151,17 @@ impl Reading {
                 Reading::PowerShell,
                 Reading::Unset,
                 Reading::Zsh,
+                Reading::Taken,
+                Reading::NotTaken,
             ]
         } else {
-            &[Reading::Posix, Reading::Unset, Reading::Zsh]
+            &[
+                Reading::Posix,
+                Reading::Unset,
+                Reading::Zsh,
+                Reading::Taken,
+                Reading::NotTaken,
+            ]
         }
     }
 
@@ -1155,6 +1177,7 @@ impl Reading {
             Reading::PowerShell => line.contains('\\') || line.contains('`'),
             Reading::Unset => crate::params::unset_differs(line),
             Reading::Zsh => crate::params::zsh_differs(line),
+            Reading::Taken | Reading::NotTaken => conditions_differ(line),
         }
     }
 
@@ -1162,8 +1185,75 @@ impl Reading {
     /// read differently: the line itself is judged in its place, and a
     /// string it hands to a shell is read as the walk reads it.
     fn expansions_only(self) -> bool {
-        matches!(self, Reading::Unset | Reading::Zsh)
+        matches!(
+            self,
+            Reading::Unset | Reading::Zsh | Reading::Taken | Reading::NotTaken
+        )
     }
+}
+
+/// `text` without a function's header in front of its body: `f() { cd x`
+/// is `cd x`, as is `function f { cd x`.
+fn without_function_header(text: &str) -> String {
+    let t = text.trim_start();
+    let rest = t
+        .strip_prefix("function ")
+        .map(str::trim_start)
+        .unwrap_or(t);
+    let name_end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')))
+        .unwrap_or(rest.len());
+    if name_end == 0 {
+        return text.to_string();
+    }
+    let after = rest[name_end..].trim_start();
+    let after = after
+        .strip_prefix("()")
+        .map(str::trim_start)
+        .unwrap_or(after);
+    if !(t.starts_with("function ") || rest[name_end..].trim_start().starts_with("()")) {
+        return text.to_string();
+    }
+    match after.strip_prefix('{') {
+        Some(body) if body.starts_with(char::is_whitespace) || body.is_empty() => {
+            body.trim_start().to_string()
+        }
+        _ => text.to_string(),
+    }
+}
+
+/// Could a condition on `line` decide where the shell is, or what a
+/// variable holds, after it: a `cd` or an assignment, and a condition, a
+/// loop, a `case`, a function or a `||` or `&&`. Only such a line has the
+/// readings where every condition holds and where none does.
+fn conditions_differ(line: &str) -> bool {
+    let moves = [
+        "cd ",
+        "pushd",
+        "chdir",
+        "Set-Location",
+        "sl ",
+        "=",
+        "read ",
+        "printf -v",
+        "mapfile",
+    ]
+    .iter()
+    .any(|w| line.contains(w));
+    let conditions = [
+        "||",
+        "&&",
+        "then",
+        "do ",
+        "do\n",
+        "case ",
+        "()",
+        "function ",
+        "else",
+    ]
+    .iter()
+    .any(|w| line.contains(w));
+    moves && conditions
 }
 
 /// The reading being judged on this thread (`reading_as`).
@@ -1935,6 +2025,24 @@ fn expand_into(
     // The bindings in force where each open `( … )` began: an assignment
     // inside a subshell is gone when it closes.
     let mut binding_scopes: Vec<Vec<(String, String)>> = Vec::new();
+    // The `{ … }` groups among the segments (`brace_groups`): a `cd` and an
+    // assignment inside one are followed for the rest of it, and where the
+    // group runs in a subshell (piped, sent to the background) they are
+    // gone when it closes.
+    // zsh runs the last command of a pipeline in this shell, and so does
+    // bash with `lastpipe` on (and no job control, as under an agent): a
+    // `cd`, a `read` or an assignment there stays after the pipeline.
+    let last_stage_own =
+        reading == Reading::Zsh || segments.iter().any(|s| s.text.contains("lastpipe"));
+    // The readings where every condition holds and where none does
+    // (`Reading::Taken`, `Reading::NotTaken`): a `cd` or an assignment under
+    // a condition, in a body or after `||` or `&&` made and kept, or not
+    // made at all. The line as typed leaves the shell somewhere unknown
+    // after one, and the variable unread.
+    let taken = reading == Reading::Taken;
+    let not_taken = reading == Reading::NotTaken;
+    let groups = brace_groups(&segments, last_stage_own);
+    let mut group_binding_scopes: Vec<Vec<(String, String)>> = Vec::new();
     let mut inner: Vec<Segment> = Vec::new();
     // Whether each segment may not run at all: inside `if`/`while`/`until`/
     // `for`/`case`/`select`, or after a stripped keyword (`then cd x`). A
@@ -1980,6 +2088,10 @@ fn expand_into(
                 tick_open = true;
             }
         }
+        let k = inner.len();
+        if groups.opens_subshell(k) {
+            group_binding_scopes.push(bindings.clone());
+        }
         for _ in 0..pp.opens {
             binding_scopes.push(bindings.clone());
         }
@@ -2002,10 +2114,20 @@ fn expand_into(
         if keyword_only {
             seg.keyword = true;
         }
-        conditional.push(control_depth > 0 || keyword_stripped);
+        // `!` in front of a command changes its status and nothing about
+        // whether it runs: `! { cd .claude && …; }` runs the `cd`. Until
+        // 0.29.0 it was read as a condition, as `then` is.
+        let condition = keyword_stripped && seg.leaders.iter().any(|l| l != "!");
+        conditional.push(control_depth > 0 || condition);
         // After the keyword is off (`then cd x` is a `cd`), and with the
-        // bindings made before this segment.
-        cds.push(cd_effect(&with_bindings(seg.command(), &bindings)));
+        // bindings made before this segment. Where every condition holds, a
+        // function's body runs too, and its header comes off.
+        let own_words = if taken {
+            without_function_header(seg.command())
+        } else {
+            seg.command().to_string()
+        };
+        cds.push(cd_effect(&with_bindings(&own_words, &bindings)));
         if matches!(first.as_str(), "fi" | "done" | "esac") {
             control_depth = control_depth.saturating_sub(1);
         }
@@ -2013,15 +2135,54 @@ fn expand_into(
         // `do X=…`) may never run, so it does not bind (#94's rule): the
         // segments after it are read as written. Nor does one in a
         // pipeline or sent to the background: it ran in a subshell.
-        let own =
-            prev != Some(Joiner::Pipe) && !matches!(seg.joiner, Joiner::Pipe | Joiner::Background);
+        // The first command of a group piped into is the group's, and so
+        // is the pipe after its last: inside the group they run in one
+        // shell (`brace_groups`).
+        let last_stage = last_stage_own && !matches!(seg.joiner, Joiner::Pipe | Joiner::Background);
+        let own = (prev != Some(Joiner::Pipe) || groups.first_of_one(k) || last_stage)
+            && (!matches!(seg.joiner, Joiner::Pipe | Joiner::Background) || groups.closes_one(k));
         // What the segment assigns, with the values the line assigned
         // before it (`params::assignments`): `U=$T`, `declare T=…`,
         // `read T <<< …`, an array.
-        let assigned = if !keyword_stripped && own && seg.redirects.is_empty() {
+        let gated = matches!(prev, Some(Joiner::And | Joiner::Or));
+        let may_not_run = condition || gated || control_depth > 0;
+        let made = if taken {
+            true
+        } else if not_taken {
+            !may_not_run
+        } else {
+            !condition
+        };
+        let assigned = if made && own && seg.redirects.is_empty() {
             // The text, which keeps a here-string (`read T <<< x`) the
-            // command's words leave out.
-            crate::params::assignments(&seg.text, &bindings)
+            // command's words leave out, and without the `{` of a group
+            // the assignment opens.
+            let text_owned = if taken {
+                without_function_header(&seg.text)
+            } else {
+                seg.text.clone()
+            };
+            let text = text_owned.trim_start();
+            let text = text
+                .strip_prefix('{')
+                .filter(|r| r.starts_with(char::is_whitespace))
+                .unwrap_or(text);
+            crate::params::assignments(text, &bindings).or_else(|| {
+                // `echo ~/.bashrc | read T`, where the `read` runs in this
+                // shell: what the stage before it prints is its input.
+                let printed = inner
+                    .last()
+                    .filter(|_| prev == Some(Joiner::Pipe))
+                    .and_then(|p: &Segment| literal_printed(p.command(), false))?;
+                let first = text.split_whitespace().next()?;
+                if !matches!(first, "read" | "mapfile" | "readarray")
+                    || text.contains("<<")
+                    || printed.contains(['\'', '\n'])
+                {
+                    return None;
+                }
+                crate::params::assignments(&format!("{text} <<< '{printed}'"), &bindings)
+            })
         } else {
             None
         };
@@ -2036,6 +2197,11 @@ fn expand_into(
         }
         for _ in 0..pp.closes {
             if let Some(outer) = binding_scopes.pop() {
+                bindings = outer;
+            }
+        }
+        if groups.closes_subshell(k) {
+            if let Some(outer) = group_binding_scopes.pop() {
                 bindings = outer;
             }
         }
@@ -2054,6 +2220,8 @@ fn expand_into(
     // a newline), what follows runs whether or not the list's `cd` ran, so
     // the list's moves count only if each one is certain to have been
     // attempted: first in the list, or after nothing but other `cd`s.
+    // Where each open `{ … }` that runs in a subshell began.
+    let mut group_dirs: Vec<RunDir> = Vec::new();
     let mut list_start = here.clone();
     let mut list_only_cds = true;
     let mut list_uncertain = false;
@@ -2081,6 +2249,9 @@ fn expand_into(
         // line names (`claude_snapshot`).
         seg.scaffold = via.is_some() && (snapshot || harness_scaffold(&seg));
         let pp = parens[i];
+        if groups.opens_subshell(i) {
+            group_dirs.push(here.clone());
+        }
         for _ in 0..pp.opens {
             subshells.push(here.clone());
         }
@@ -2093,7 +2264,9 @@ fn expand_into(
             .take_while(|&k| joiners[k] == Joiner::Pipe)
             .map(|k| texts[k].clone())
             .collect();
-        let own_shell = !piped_in && !matches!(seg.joiner, Joiner::Pipe | Joiner::Background);
+        let last_stage = last_stage_own && !matches!(seg.joiner, Joiner::Pipe | Joiner::Background);
+        let own_shell = (!piped_in || groups.first_of_one(i) || last_stage)
+            && (!matches!(seg.joiner, Joiner::Pipe | Joiner::Background) || groups.closes_one(i));
         let gated_and = prev_joiner == Some(Joiner::And);
         let gated_or = prev_joiner == Some(Joiner::Or);
         // Past the depth limit a `-c` string is not read, and the segment
@@ -2173,7 +2346,11 @@ fn expand_into(
             // `cmd /c` and `powershell -Command` hand theirs to cmd and to
             // PowerShell, whatever shell typed the line (#64).
             let script = match reading {
-                Reading::Typed | Reading::Unset | Reading::Zsh => script,
+                Reading::Typed
+                | Reading::Unset
+                | Reading::Zsh
+                | Reading::Taken
+                | Reading::NotTaken => script,
                 _ => respelled(&script, reads_as).unwrap_or(script),
             };
             let after = expand_into(
@@ -2240,7 +2417,11 @@ fn expand_into(
             }
             *read += 1;
             let line = match reading {
-                Reading::Typed | Reading::Unset | Reading::Zsh => r.line,
+                Reading::Typed
+                | Reading::Unset
+                | Reading::Zsh
+                | Reading::Taken
+                | Reading::NotTaken => r.line,
                 _ => respelled(&r.line, r.reads_as).unwrap_or(r.line),
             };
             let from = out.len();
@@ -2317,8 +2498,21 @@ fn expand_into(
                 moves_to = Some(after);
             }
         }
+        if not_taken && (conditional[i] || gated_or || gated_and) {
+            // No condition holds: the move was not made.
+            moves_to = None;
+        }
+        if taken && joiner == Joiner::Or {
+            // `cd /tmp || cd .claude`: what follows `||` runs where the
+            // `cd` before it failed, so where every condition holds that
+            // one was not made.
+            moves_to = None;
+        }
         if let Some(to) = moves_to {
-            here = if conditional[i] || gated_or || to == RunDir::Unknown {
+            here = if taken {
+                // Every condition holds: the move was made, and stands.
+                to
+            } else if conditional[i] || gated_or || to == RunDir::Unknown {
                 // It may or may not have run, or ran only where something
                 // failed: nothing after it can say where the shell is.
                 RunDir::Unknown
@@ -2349,6 +2543,13 @@ fn expand_into(
                 closed = true;
             }
         }
+        // A group that ran in a subshell leaves the shell where it was.
+        if groups.closes_subshell(i) {
+            if let Some(outer) = group_dirs.pop() {
+                here = outer;
+                closed = true;
+            }
+        }
         match joiner {
             Joiner::And | Joiner::Or | Joiner::Pipe => {}
             Joiner::Background => {
@@ -2359,7 +2560,7 @@ fn expand_into(
             }
             Joiner::Sequence | Joiner::End => {
                 if !closed {
-                    here = if list_uncertain {
+                    here = if list_uncertain && !taken {
                         RunDir::Unknown
                     } else if list_exit_guarded || joiner == Joiner::End {
                         // At the end of the line nothing follows; at the end
@@ -2378,6 +2579,53 @@ fn expand_into(
         }
     }
     here
+}
+
+/// The `{ … }` groups of a list of segments, read off their words: the
+/// segment each opens at (its first word `{`, after any `!`) and closes at
+/// (its first word `}`), and whether it runs in a subshell, which a group
+/// piped from or into another command, or sent to the background, does.
+#[derive(Debug, Default)]
+struct BraceGroups {
+    /// (opens at, closes at, in a subshell).
+    groups: Vec<(usize, usize, bool)>,
+}
+
+impl BraceGroups {
+    fn opens_subshell(&self, i: usize) -> bool {
+        self.groups.iter().any(|&(o, _, sub)| sub && o == i)
+    }
+    fn closes_subshell(&self, i: usize) -> bool {
+        self.groups.iter().any(|&(_, c, sub)| sub && c == i)
+    }
+    fn first_of_one(&self, i: usize) -> bool {
+        self.groups.iter().any(|&(o, _, _)| o == i)
+    }
+    fn closes_one(&self, i: usize) -> bool {
+        self.groups.iter().any(|&(_, c, _)| c == i)
+    }
+}
+
+fn brace_groups(segs: &[Segment], last_stage_own: bool) -> BraceGroups {
+    let mut out = BraceGroups::default();
+    let mut open: Vec<usize> = Vec::new();
+    for (i, seg) in segs.iter().enumerate() {
+        let mut words = seg.text.split_whitespace().skip_while(|w| *w == "!");
+        let first = words.next().unwrap_or("");
+        if first == "{" {
+            open.push(i);
+        }
+        let closes = seg.text.trim_start().starts_with('}');
+        if closes {
+            if let Some(o) = open.pop() {
+                let piped_into = o > 0 && segs[o - 1].joiner == Joiner::Pipe;
+                let piped_on = matches!(seg.joiner, Joiner::Pipe | Joiner::Background);
+                out.groups
+                    .push((o, i, (piped_into && !last_stage_own) || piped_on));
+            }
+        }
+    }
+    out
 }
 
 /// Words that may stand in front of a command and open or continue a
