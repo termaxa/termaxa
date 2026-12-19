@@ -2857,6 +2857,29 @@ impl Policy {
                 && !t.shapes.is_empty()
         });
 
+        // A target the gate cannot resolve whose name is one the floor
+        // guards wherever it is kept: the gate's policy, Claude Code's
+        // settings, ssh's keys. Its unresolved directory may be the one the
+        // floor guards, so it outranks an explicit allow too, as a reading
+        // that refuses (0.29.0; until then `echo x > "$X/policy.yaml"` was
+        // allowed by `echo *`). Observe mode holds the floor alone, and
+        // runs it.
+        let guarded_name = targets.iter().find_map(|t| {
+            // Only the name is known: with a directory before it the end
+            // is matched by the path rules themselves (`floor_names_target`).
+            let name = match t.end.as_deref()? {
+                [name] => name,
+                _ => return None,
+            };
+            (!matches!(
+                t.role,
+                crate::resolve::TargetRole::Source | crate::resolve::TargetRole::Changed
+            ) && t.is_unresolved()
+                && !t.shapes.is_empty()
+                && floor_guards_name(name))
+            .then_some((t, name.clone()))
+        });
+
         match (path_hit, shape_deny) {
             (Some((_, rule, target, role)), _) if rule.action == Action::Deny => {
                 return Decision {
@@ -2908,6 +2931,20 @@ impl Policy {
                 }
             }
             _ => {}
+        }
+        if let Some((t, name)) = guarded_name {
+            if best.is_some_and(|(_, r)| r.action == Action::Allow) {
+                return Decision {
+                    action: Action::Deny,
+                    source: DecisionSource::Context,
+                    matched_rule: None,
+                    reason: format!(
+                        "target `{}` cannot be resolved, and `{}` is the name of a file the \
+                         floor guards — refusing rather than guessing what it points at",
+                        t.as_written, name
+                    ),
+                };
+            }
         }
 
         match best {
@@ -3449,6 +3486,19 @@ pub(crate) fn floor_path_patterns() -> Vec<&'static str> {
 /// it (`Rule::matches_path`)?
 pub(crate) fn floor_pattern_names(pattern: &str, path: &str) -> bool {
     PathSeen::of(path).matched_by(&pattern_segments(pattern))
+}
+
+/// Is `name`, a file's name with no directory, the name of a file the floor
+/// guards for what it is wherever it is kept: the gate's policy
+/// (`policy.yaml`), Claude Code's settings (`settings*.json`) and the keys
+/// ssh lets in (`authorized_keys`, `authorized_keys2`)? Names as common as
+/// `config` are no such name.
+pub(crate) fn floor_guards_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "policy.yaml" | "authorized_keys" | "authorized_keys2"
+    ) || (name.starts_with("settings") && name.ends_with(".json"))
 }
 
 /// Does one of the floor's path rules name this target, as `path_rule_for`
@@ -5690,6 +5740,43 @@ mod combined_gate_tests {
         assert_eq!(ordinary.matched_rule.as_deref(), Some("cat *"));
     }
 
+    /// The one exception to the precedence above (0.29.0): a target the
+    /// gate cannot resolve whose name is one the floor guards wherever it
+    /// is kept, the gate's policy, Claude Code's settings or ssh's keys,
+    /// outranks an explicit allow, since its directory may be the one the
+    /// floor guards. Any other name still loses to the allow, and observe
+    /// mode, which holds the floor alone, runs the line.
+    #[test]
+    fn a_guarded_name_the_gate_cannot_place_outranks_an_explicit_allow() {
+        let p = Policy::builtin().unwrap();
+        for line in [
+            "echo x > \"$X/policy.yaml\"",
+            "echo '{}' > \"$D/settings.json\"",
+            "echo '{}' > \"$D/settings.local.json\"",
+            "echo ssh-ed25519 AAAA >> \"$S/authorized_keys\"",
+            "printf x > ${X}/policy.yaml",
+        ] {
+            let d = p.evaluate_command(line, &here());
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(!p.held_by_floor(&d), "{line}: not the floor's");
+            assert!(
+                d.reason.contains("the name of a file the floor guards"),
+                "{line}: {}",
+                d.reason
+            );
+        }
+        for line in [
+            "echo x > \"$X/config.json\"",
+            "echo x > \"$X/notes.md\"",
+            "echo x > $CONFIG",
+        ] {
+            let d = p.evaluate_command(line, &here());
+            assert_eq!(d.action, Action::Allow, "{line}: {}", d.reason);
+        }
+        assert!(floor_guards_name("Settings.JSON"));
+        assert!(!floor_guards_name("config"));
+    }
+
     /// An explicit `allow` still wins over an unresolved sensitive target, and
     /// that is the DECIDED behaviour, not an oversight.
     ///
@@ -6241,18 +6328,25 @@ mod segment_directory_tests {
             "cd \"$(git rev-parse --show-toplevel)\" && echo x > notes.md",
             "cd \"$(git rev-parse --show-toplevel)/src\" && echo x > notes.md",
             "cd \"$(git rev-parse --show-toplevel)/.vscode\" && echo {} > settings.json",
-            "cd \"$(git rev-parse --show-toplevel)/.claude/..\" && echo {} > settings.json",
             "cd \"$(git rev-parse --show-toplevel)/.claude\" && cat settings.json",
-            "cd \"$X\" && echo {} > settings.json",
-            "cd \"$(echo .claude)\" && echo {} > settings.json",
-            "cd \"$(git rev-parse --show-toplevel)/.cla*\" && echo {} > settings.json",
-            // Decision #62's: a variable at the start of a target whose end
-            // names no rule.
-            "echo x > \"$X/policy.yaml\"",
             "echo x > $OUT/notes.txt",
         ] {
             let d = p.evaluate_command(c, &ctx);
             assert_eq!(d.action, Action::Allow, "{c}: {}", d.reason);
+        }
+        // Unless the name is one the floor guards wherever it is kept
+        // (0.29.0): in a directory nothing is known of, it may be the one
+        // the floor guards, and the refusal outranks the allow.
+        for c in [
+            "cd \"$(git rev-parse --show-toplevel)/.claude/..\" && echo {} > settings.json",
+            "cd \"$X\" && echo {} > settings.json",
+            "cd \"$(echo .claude)\" && echo {} > settings.json",
+            "cd \"$(git rev-parse --show-toplevel)/.cla*\" && echo {} > settings.json",
+            "echo x > \"$X/policy.yaml\"",
+        ] {
+            let d = p.evaluate_command(c, &ctx);
+            assert_eq!(d.action, Action::Deny, "{c}: {}", d.reason);
+            assert!(!p.held_by_floor(&d), "{c}: {}", d.reason);
         }
         // Decision #134's example, `policy.yaml` as `./policy.yaml` or
         // `.termaxa/policy.yaml`: since 0.29.0 each is judged, and where
