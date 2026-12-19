@@ -29,9 +29,12 @@ use std::time::{Duration, Instant};
 
 /// How many entries one reading takes before it stops, and for how long it
 /// reads: the delete preview's 5,000 files are a count of what is copied,
-/// and a name costs far less to read than a file does to copy.
+/// and a name costs far less to read than a file does to copy. A second of
+/// reading takes in an ordinary archive of a few hundred megabytes whole
+/// (0.29.0; it was 300 ms), and what an archive holds past either is judged
+/// as anything where it lands.
 const MOST_ENTRIES: usize = 20_000;
-const MOST_TIME: Duration = Duration::from_millis(300);
+const MOST_TIME: Duration = Duration::from_secs(1);
 
 /// What an archive was found to hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
