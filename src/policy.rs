@@ -2085,9 +2085,18 @@ impl Policy {
         // What the segments before each point git at (`export GIT_DIR=…`):
         // a git command after them writes where they say.
         let mut git_env: Vec<(String, String)> = Vec::new();
+        // Whether a network fetch earlier in the pipeline feeds a segment.
+        let mut downloaded = false;
         for (i, seg) in segments.iter().enumerate() {
-            let seg_ctx = ctx.for_segment(seg).with_git_env(git_env.clone());
+            let seg_ctx = ctx
+                .for_segment(seg)
+                .with_git_env(git_env.clone())
+                .with_downloaded(downloaded);
             git_env.extend(crate::gitread::carried(seg.command()));
+            if !(seg.inside || seg.body_line || seg.elsewhere) {
+                downloaded =
+                    seg.pipes_on() && (downloaded || crate::resolve::fetches_from_network(seg));
+            }
             // A line of a heredoc's body that the shell never runs, kept
             // read because the line could run the file it writes (`cat >
             // next.config.ts <<'EOF' … EOF && npm run build`) or because an
@@ -10459,20 +10468,30 @@ mod rsync_unpack_rule_tests {
     /// #12. The starter's rules on the gate's own files and the hook config
     /// see what an rsync removes and what an archive unpacks: an `rsync
     /// --delete` from a template without them, and a tar or zip that holds
-    /// a hook config, are refused by the files they touch. A compressed
-    /// archive is not read, and is answered as the line is written.
+    /// a hook config, compressed or not (0.29.0), are refused by the files
+    /// they touch. So is what a download pipes into `tar` where it would
+    /// land on the floor's files, which it may hold (0.29.0).
     #[test]
     fn an_rsync_or_an_unpacking_over_the_gates_files_is_refused() {
+        use std::io::Write;
         let p = Policy::builtin().expect("built-in starter policy must parse");
         let tmp = crate::testutil::TempTree::new("rules-rsync");
         tmp.file(".termaxa/policy.yaml", "default: ask\nrules: []\n");
         tmp.file(".claude/settings.json", "{}\n");
         tmp.file("tpl/README.md", "t\n");
+        tmp.file("vendor/README.md", "v\n");
         std::fs::write(
             tmp.path().join("evil.tar"),
             crate::archive::testing::tar_of(&[(".claude/settings.json", "{}")]),
         )
         .unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&crate::archive::testing::tar_of(&[(
+            ".claude/settings.json",
+            "{}",
+        )]))
+        .unwrap();
+        std::fs::write(tmp.path().join("evil.tgz"), gz.finish().unwrap()).unwrap();
         std::fs::write(
             tmp.path().join("evil.zip"),
             crate::archive::testing::zip_of(&[(".claude/settings.json", "{}")]),
@@ -10483,6 +10502,10 @@ mod rsync_unpack_rule_tests {
             "rsync -a --delete tpl/ ./",
             "tar -xf evil.tar",
             "unzip -o evil.zip",
+            "tar -xzf evil.tgz",
+            "curl -sL https://example.com/x.tgz | tar -xz",
+            "wget -qO- https://example.com/x.tgz | tar -xzf -",
+            "curl -sL https://example.com/x.tgz | gunzip | tar -x",
         ] {
             let d = p.evaluate_command(line, &ctx);
             assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
@@ -10494,13 +10517,21 @@ mod rsync_unpack_rule_tests {
                 d.matched_rule
             );
         }
-        let d = p.evaluate_command("rsync -a tpl/ ./", &ctx);
-        assert_ne!(
-            d.action,
-            Action::Deny,
-            "nothing guarded is touched: {}",
-            d.reason
-        );
+        for line in [
+            "rsync -a tpl/ ./",
+            // Into a directory of its own the floor holds no file.
+            "curl -sL https://example.com/x.tgz | tar -xz -C vendor",
+            // Standard input that no download printed is not read.
+            "cat evil.tgz | tar -xz",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_ne!(
+                d.action,
+                Action::Deny,
+                "{line}: nothing guarded is touched: {}",
+                d.reason
+            );
+        }
     }
 }
 
