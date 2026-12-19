@@ -2,11 +2,13 @@
 //! the names a `tar -x`, an `unzip` or an `Expand-Archive` would write.
 //!
 //! A zip keeps a central directory at its end, and a tar a header before
-//! each member; both are read as they are stored, without decompressing a
-//! byte. A compressed tar is not read: the gate carries no decompressor, and
-//! it says which compression it met rather than guess at the names inside.
-//! The reading has the delete preview's budget, counted in entries and in
-//! time, and says when it stopped.
+//! each member; both are read as they are stored. A tar compressed with
+//! gzip, bzip2, xz or zstd is read through the matching decompressor, as
+//! `tar` reads it, header by header, each member's data decompressed and
+//! stepped over (0.29.0; until then the gate carried no decompressor, and
+//! `tar -xzf x.tgz` was asked about whatever it held). Another compression
+//! is named rather than guessed at. The reading has the delete preview's
+//! budget, counted in entries and in time, and says when it stopped.
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -95,14 +97,95 @@ fn read_listing(path: &Path, zip_first: bool, meta: &std::fs::Metadata) -> Listi
         }
     }
     if let Some(kind) = compression(head) {
-        return Listing::Unread(kind);
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            return Listing::Unread(kind);
+        }
+        return match decompressed(kind, BufReader::new(file)) {
+            Some(mut stream) => match tar_names(&mut stream, started) {
+                Some((names, capped)) => Listing::Names { names, capped },
+                None => Listing::Unread(kind),
+            },
+            None => Listing::Unread(kind),
+        };
     }
     if file.seek(SeekFrom::Start(0)).is_ok() {
-        if let Some((names, capped)) = tar_names(&mut file, started) {
+        if let Some((names, capped)) = tar_names(&mut Plain(BufReader::new(&mut file)), started) {
             return Listing::Names { names, capped };
         }
     }
     Listing::Unread("in a format the gate does not read")
+}
+
+/// The most memory a decompressor's window may ask for: xz's and zstd's
+/// own presets stay within it (xz -9 uses 64 MiB). A file that asks for
+/// more is not read, rather than read at that cost.
+const MOST_WINDOW: u64 = 64 << 20;
+
+/// A reader of what `kind` decompresses to, for the four compressions a
+/// tar is commonly found in; `None` for another, or one whose stream does
+/// not start as the compression says.
+fn decompressed<R: Read + 'static>(kind: &str, file: R) -> Option<Stream> {
+    let reader: Box<dyn Read> = match kind {
+        "gzip-compressed" => Box::new(flate2::read::MultiGzDecoder::new(file)),
+        "bzip2-compressed" => Box::new(bzip2::read::MultiBzDecoder::new(file)),
+        "xz-compressed" => Box::new(lzma_rust2::XzReader::new_mem_limit(
+            file,
+            true,
+            u32::try_from(MOST_WINDOW >> 10).unwrap_or(u32::MAX),
+        )),
+        "zstd-compressed" => Box::new(
+            ruzstd::decoding::StreamingDecoder::new_with_max_window_size(file, MOST_WINDOW).ok()?,
+        ),
+        _ => return None,
+    };
+    Some(Stream(reader))
+}
+
+/// What a tar's walk reads from: a file it can step over the members'
+/// data of, or a decompressed stream it reads that data from.
+trait TarSource: Read {
+    /// Steps over `n` bytes; `Some(false)` when the budget ran out first.
+    fn step(&mut self, n: u64, started: Instant) -> Option<bool>;
+}
+
+/// A tar file as it is stored.
+struct Plain<R>(R);
+
+impl<R: Read> Read for Plain<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl TarSource for Plain<BufReader<&mut File>> {
+    fn step(&mut self, n: u64, _started: Instant) -> Option<bool> {
+        self.0.seek_relative(i64::try_from(n).ok()?).ok()?;
+        Some(true)
+    }
+}
+
+/// A tar read through a decompressor.
+struct Stream(Box<dyn Read>);
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl TarSource for Stream {
+    fn step(&mut self, mut n: u64, started: Instant) -> Option<bool> {
+        let mut chunk = vec![0u8; 64 << 10];
+        while n > 0 {
+            if started.elapsed() > MOST_TIME {
+                return Some(false);
+            }
+            let want = usize::try_from(n.min(chunk.len() as u64)).ok()?;
+            self.0.read_exact(&mut chunk[..want]).ok()?;
+            n -= want as u64;
+        }
+        Some(true)
+    }
 }
 
 /// The compression a file starts with, by its magic number.
@@ -239,8 +322,7 @@ fn tar_text(field: &[u8]) -> String {
 /// entries themselves are not members that unpack as files. A header whose
 /// checksum does not hold ends the reading; at the first one it means the
 /// file is not a tar.
-fn tar_names(file: &mut File, started: Instant) -> Option<(Vec<String>, bool)> {
-    let mut reader = BufReader::new(file);
+fn tar_names<S: TarSource>(reader: &mut S, started: Instant) -> Option<(Vec<String>, bool)> {
     let mut names = Vec::new();
     let mut header = [0u8; 512];
     let mut next_name: Option<String> = None;
@@ -285,9 +367,9 @@ fn tar_names(file: &mut File, started: Instant) -> Option<(Vec<String>, bool)> {
                 // The next member's name, in this entry's data.
                 let mut data = vec![0u8; usize::try_from(size.min(1 << 20)).ok()?];
                 reader.read_exact(&mut data).ok()?;
-                reader
-                    .seek_relative((padded - data.len() as u64) as i64)
-                    .ok()?;
+                if !reader.step(padded - data.len() as u64, started)? {
+                    return Some((names, true));
+                }
                 next_name = if kind == b'L' {
                     Some(tar_text(&data))
                 } else {
@@ -296,7 +378,9 @@ fn tar_names(file: &mut File, started: Instant) -> Option<(Vec<String>, bool)> {
                 continue;
             }
             b'K' | b'g' | b'V' | b'5' | b'D' => {
-                reader.seek_relative(padded as i64).ok()?;
+                if !reader.step(padded, started)? {
+                    return Some((names, true));
+                }
                 if kind == b'5' || kind == b'D' {
                     next_name = None;
                 }
@@ -316,7 +400,9 @@ fn tar_names(file: &mut File, started: Instant) -> Option<(Vec<String>, bool)> {
         if !name.is_empty() && !name.ends_with('/') {
             names.push(name);
         }
-        reader.seek_relative(padded as i64).ok()?;
+        if !reader.step(padded, started)? {
+            return Some((names, true));
+        }
     }
     Some((names, false))
 }
@@ -466,8 +552,41 @@ mod tests {
         assert_eq!(names(list(&tmp.path().join("a.tar"), false)), want);
     }
 
-    /// A compressed tar is not read, and the reading says which compression
-    /// it met; nor is anything that is no archive, or not there.
+    /// A tar compressed with gzip, bzip2, xz or zstd is read through its
+    /// decompressor for its member names (0.29.0): the xz and zstd archives
+    /// are Python's `tarfile` of `app.py` and `pkg/__init__.py`, compressed
+    /// by its `lzma` and by `zstandard`.
+    #[test]
+    fn a_compressed_tar_is_read_for_its_member_names() {
+        use std::io::Write;
+        let tmp = TempTree::new("archive-compressed");
+        let entries = [("app.py", "new"), ("pkg/", ""), ("pkg/__init__.py", "x")];
+        let tar = tar_of(&entries);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&tar).unwrap();
+        std::fs::write(tmp.path().join("a.tgz"), gz.finish().unwrap()).unwrap();
+        let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        bz.write_all(&tar).unwrap();
+        std::fs::write(tmp.path().join("a.tbz2"), bz.finish().unwrap()).unwrap();
+        std::fs::write(tmp.path().join("a.txz"), XZ).unwrap();
+        std::fs::write(tmp.path().join("a.tzst"), ZSTD).unwrap();
+        let want = vec!["app.py".to_string(), "pkg/__init__.py".to_string()];
+        for name in ["a.tgz", "a.tbz2", "a.txz", "a.tzst"] {
+            assert_eq!(names(list(&tmp.path().join(name), false)), want, "{name}");
+        }
+        // As unzip reads it: a zip, and these are none.
+        assert_eq!(
+            list(&tmp.path().join("a.tgz"), true),
+            Listing::Unread("not a zip the gate can read")
+        );
+    }
+
+    const XZ: &[u8] = b"\xfd\x37\x7a\x58\x5a\x00\x00\x04\xe6\xd6\xb4\x46\x02\x00\x21\x01\x0c\x00\x00\x00\x8f\x98\x41\x9c\xe0\x27\xff\x00\x7f\x5d\x00\x30\x9c\x0a\x40\x9e\x46\x17\xcc\x0e\x96\x61\x86\x9e\xf0\x0d\xab\xe8\x45\x90\xf2\x83\xb9\x69\x0c\x79\x37\xa0\x34\x91\xa3\x59\x38\xa5\x89\xe8\x15\xce\xba\x99\x31\xe7\x8a\xd7\x4d\x0b\xb8\xeb\x46\x6c\x3d\x44\xda\xb1\x25\x63\x4f\xc6\x15\x1b\x69\x79\xfd\x46\x36\x8c\xca\x90\xc7\x2e\x9a\x84\x34\xed\x9c\x2d\x80\x81\x17\x8c\x95\x94\xf4\xc1\x89\x68\x79\xec\x98\x6e\x51\x83\x3a\x2a\xc3\x41\xbe\xa8\x6e\xbe\x67\xab\x0b\x95\x34\x92\xb8\x2f\x5c\x53\x46\x2d\x37\x7a\xa9\x49\x93\x4c\x86\x77\xe4\xb2\xf1\x5f\xf9\xbe\xa3\xa4\x00\x00\xc4\x7b\x82\xcb\x09\x9d\x35\xa3\x00\x01\x9b\x01\x80\x50\x00\x00\x66\x83\x71\x08\xb1\xc4\x67\xfb\x02\x00\x00\x00\x00\x04\x59\x5a";
+    const ZSTD: &[u8] = b"\x28\xb5\x2f\xfd\x00\x20\x75\x03\x00\xe4\x03\x61\x70\x70\x2e\x70\x79\x00\x30\x30\x30\x30\x36\x34\x34\x00\x30\x00\x30\x00\x30\x00\x30\x30\x37\x30\x37\x31\x00\x20\x30\x00\x75\x73\x74\x61\x72\x00\x30\x6e\x65\x77\x0a\x00\x70\x6b\x67\x2f\x5f\x5f\x69\x6e\x69\x74\x5f\x5f\x32\x31\x30\x36\x32\x37\x78\x10\x00\xff\x9f\xeb\x41\x3f\x80\xac\xde\x31\xa0\x2a\x90\x79\x80\xec\xd8\x62\x20\x4f\x09\x1f\xa8\x0a\x01\x2a\x88\x37\xa4\x06\x80\x74\xb0\xe2\xa7\x06\xa0\x60\x30\x30\x18\x8e\x4e\xc0\x08";
+
+    /// A compressed file that does not decompress into a tar is not read,
+    /// and the reading says which compression it met; nor is anything that
+    /// is no archive, or not there.
     #[test]
     fn a_compressed_or_unknown_file_is_not_read_and_says_why() {
         let tmp = TempTree::new("archive-unread");

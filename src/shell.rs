@@ -5552,6 +5552,11 @@ pub struct CdStep {
 }
 
 impl Segment {
+    /// Whether this segment's output is the next segment's input (`|`).
+    pub fn pipes_on(&self) -> bool {
+        matches!(self.joiner, Joiner::Pipe)
+    }
+
     /// The directory this segment runs in when the line starts in `start`,
     /// or `None` when a `cd` before it cannot be followed, in full or in
     /// part (`run_dir_end` has the part).

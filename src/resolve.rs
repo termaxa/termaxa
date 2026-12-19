@@ -76,6 +76,10 @@ pub struct EvalContext {
     /// GIT_DIR=…`, `gitread::carried`): a git command after them is
     /// pointed elsewhere too (`gitread::pointed`).
     pub git_env: Vec<(String, String)>,
+    /// Whether this segment's standard input is what a network fetch before
+    /// it in its pipeline printed (`curl … | tar -xz`): an archive read
+    /// from it holds whatever the server sends (`unpacked_for_rules`).
+    pub downloaded: bool,
 }
 
 impl EvalContext {
@@ -89,6 +93,7 @@ impl EvalContext {
             cwd_end: Vec::new(),
             moved: false,
             git_env: Vec::new(),
+            downloaded: false,
         }
     }
 
@@ -104,6 +109,7 @@ impl EvalContext {
             cwd_end: Vec::new(),
             moved: false,
             git_env: Vec::new(),
+            downloaded: false,
         }
     }
 
@@ -124,6 +130,7 @@ impl EvalContext {
             cwd_end: Vec::new(),
             moved: false,
             git_env: Vec::new(),
+            downloaded: false,
         }
     }
 
@@ -140,6 +147,7 @@ impl EvalContext {
                 cwd_known: true,
                 cwd_end: Vec::new(),
                 git_env: self.git_env.clone(),
+                downloaded: self.downloaded,
             },
             _ => Self {
                 cwd: self.cwd.clone(),
@@ -148,8 +156,16 @@ impl EvalContext {
                 cwd_end: end.unwrap_or_default(),
                 moved: self.moved,
                 git_env: self.git_env.clone(),
+                downloaded: self.downloaded,
             },
         }
+    }
+
+    /// This context for a segment whose standard input a network fetch
+    /// before it in its pipeline printed, or not.
+    pub fn with_downloaded(mut self, downloaded: bool) -> Self {
+        self.downloaded = downloaded;
+        self
     }
 
     /// This context with what earlier segments of the line point git at.
@@ -3859,6 +3875,26 @@ fn member_landings(ex: &Extract, destination: &Path, names: &[String]) -> Vec<Pa
     out
 }
 
+/// Whether a segment prints what it fetches over the network, for the
+/// command it pipes into: `curl` and `wget` (`-O -`, and `curl` with no
+/// file named), `http`, `xh`, `fetch`, `gh api` and `gh release download
+/// -O -`, `aws s3 cp … -`, `gsutil cat`, `rclone cat`.
+pub fn fetches_from_network(seg: &crate::shell::Segment) -> bool {
+    let tokens = delete::tokenize_words(seg.command());
+    let Some((head, at)) = delete::resolve_head(&tokens) else {
+        return false;
+    };
+    let args: Vec<&str> = tokens[at + 1..].iter().map(String::as_str).collect();
+    let has = |w: &str| args.contains(&w);
+    match head.as_str() {
+        "curl" | "http" | "https" | "xh" | "xhs" | "fetch" | "wget" | "aria2c" => true,
+        "gh" => matches!(args.first(), Some(&"api")) || (has("release") && has("download")),
+        "aws" => has("s3") && has("cp") && has("-"),
+        "gsutil" | "rclone" => has("cat"),
+        _ => false,
+    }
+}
+
 /// The archive an unpacking reads, on disk, and what it holds. unzip finds
 /// `a` as `a`, else as `a.zip`.
 fn unpacked_names(ex: &Extract, ctx: &EvalContext) -> crate::archive::Listing {
@@ -3941,8 +3977,19 @@ fn unpacked_for_rules(ex: &Extract, ctx: &EvalContext, out: &mut Vec<ResolvedTar
     let Some(destination) = on_disk(&dest, ctx) else {
         return;
     };
-    let crate::archive::Listing::Names { names, .. } = unpacked_names(ex, ctx) else {
-        return;
+    let names = match unpacked_names(ex, ctx) {
+        crate::archive::Listing::Names { names, .. } => names,
+        // An archive a download pipes in holds whatever the server sends,
+        // as a copy from another machine does (0.29.0; until then `curl -L
+        // … | tar -xz` was asked in enforce mode and ran in observe mode,
+        // whatever it unpacked over).
+        crate::archive::Listing::Unread(_) if ex.archive == "-" && ctx.downloaded => {
+            for p in unknown_lands(&destination, ctx) {
+                out.push(inside(p, TargetRole::Destination));
+            }
+            return;
+        }
+        _ => return,
     };
     let guarded = read_scope(ctx);
     let inside_one = guarded.iter().any(|g| delete::is_inside(&destination, g));
