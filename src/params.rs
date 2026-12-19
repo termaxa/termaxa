@@ -134,11 +134,21 @@ pub(crate) fn expand(text: &str, bindings: &[(String, String)]) -> Expanded {
     }
 }
 
-/// Does `line` hold an expansion that zsh computes differently from bash for
-/// a value a line can assign: a modifier (`$T:r`, `${T:h}`), a subscript, a
-/// flag, an array, or a replacement with `&` in it? Only such a line has a
-/// zsh reading of its own.
+/// Does `line` hold something zsh reads differently from bash: an
+/// expansion of a value a line can assign with a modifier (`$T:r`,
+/// `${T:h}`), a subscript, a flag, an array, or a replacement with `&` in
+/// it, or a pipeline whose last command could move the shell or assign?
+/// Only such a line has a zsh reading of its own.
 pub(crate) fn zsh_differs(line: &str) -> bool {
+    // zsh runs a pipeline's last command in this shell: a `cd`, a `read`
+    // or a group there stays.
+    if line.contains('|')
+        && ["cd ", "pushd", "{", "read", "mapfile", "readarray", "="]
+            .iter()
+            .any(|w| line.contains(w))
+    {
+        return true;
+    }
     if !line.contains('$') || !line.contains('=') {
         return false;
     }
