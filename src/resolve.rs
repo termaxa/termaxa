@@ -4028,7 +4028,19 @@ fn unpacked_for_rules(ex: &Extract, ctx: &EvalContext, out: &mut Vec<ResolvedTar
         anything(&destination, out);
     }
     let (names, dirs) = match unpacked_names(ex, ctx) {
-        crate::archive::Listing::Names { names, dirs, .. } => (names, dirs),
+        crate::archive::Listing::Names {
+            names,
+            dirs,
+            capped,
+        } => {
+            // What the reading did not reach may be anything, as what a
+            // download pipes in may (0.29.0; until then a member past the
+            // budget was unpacked unjudged).
+            if capped {
+                anything(&destination, out);
+            }
+            (names, dirs)
+        }
         // An archive a download pipes in holds whatever the server sends,
         // as a copy from another machine does (0.29.0; until then `curl -L
         // … | tar -xz` was asked in enforce mode and ran in observe mode,

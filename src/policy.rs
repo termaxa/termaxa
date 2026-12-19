@@ -10622,11 +10622,20 @@ mod archive_reading_rule_tests {
             let d = p.evaluate_command(line, &ctx);
             assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
         }
+        let many: Vec<u8> = (0..20_100)
+            .flat_map(|i| member(&format!("pad/{i:05}"), b""))
+            .chain(settings.iter().copied())
+            .chain(END)
+            .collect();
+        write("many.tar", &many);
+        let d = p.evaluate_command("tar -xf many.tar", &ctx);
+        assert_eq!(d.action, Action::Deny, "past the budget: {}", d.reason);
         for line in [
             "tar -xf cmds.tar",
             "tar -xf ro.tar",
             "tar -xf a.tar --one-top-level=snap",
             "tar -xf a.tar --transform 's,^,x/,' -C vendor",
+            "tar -xf many.tar -C vendor",
             "curl -sLo new.tgz https://example.com/x.tgz && tar -xzf new.tgz -C vendor",
         ] {
             let d = p.evaluate_command(line, &ctx);
