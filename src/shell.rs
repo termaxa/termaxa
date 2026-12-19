@@ -78,6 +78,21 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
                 cur.push(chars[i + 1]);
                 i += 1;
             }
+            // A parameter expansion is one word to the shell, to its
+            // matching brace: `${T%|}` and `${X:-a;b}` hold no pipe and
+            // no list. Until 0.29.0 the walk split there, and `T=~/.bashrc;
+            // echo x >> ${T%|}` wrote `.bashrc` through a redirect whose
+            // target was cut at the `|`, allowed by `echo *`.
+            '$' if !in_single && !in_comment && chars.get(i + 1) == Some(&'{') => {
+                match crate::params::brace_end(&chars, i + 1) {
+                    Some(end) => {
+                        cur.extend(&chars[i..end]);
+                        i = end;
+                        continue;
+                    }
+                    None => cur.push(c),
+                }
+            }
             _ if in_single || in_double => cur.push(c),
             // A comment: a `#` that starts a word, to the end of its line.
             // bash, zsh and PowerShell read none of it; cmd.exe has no
@@ -1020,6 +1035,16 @@ fn target_word(chars: &[char], cur: &mut String, mut j: usize, literal: bool) ->
                 target.push(d);
                 j += 1;
             }
+            // A parameter expansion is the target's, to its matching brace
+            // (`split_with`): `>> ${T%|}` names one file and runs no pipe.
+            None if !literal && d == '$' && chars.get(j + 1) == Some(&'{') => {
+                if let Some(end) = crate::params::brace_end(chars, j + 1) {
+                    cur.extend(&chars[j..end]);
+                    target.extend(&chars[j..end]);
+                    j = end;
+                    continue;
+                }
+            }
             None if d.is_whitespace() => break,
             None if matches!(d, ';' | '\n' | '|') => break,
             None if d == '&' && !is_redirection_amp(chars, j) => break,
@@ -1067,6 +1092,14 @@ pub enum Reading {
     Cmd,
     /// PowerShell.
     PowerShell,
+    /// As the walk reads it, with every variable the line neither assigns
+    /// nor the shell sets for itself unset: `${X:-~/.bashrc}` is
+    /// `~/.bashrc`, and `cd $X` goes home (`params::expand`).
+    Unset,
+    /// As the walk reads it, with the values the line assigns computed as
+    /// zsh computes them where bash differs: `$T:r`, `${T[2]}`, an array
+    /// (`params::expand`).
+    Zsh,
 }
 
 impl Reading {
@@ -1074,9 +1107,21 @@ impl Reading {
     pub fn shell(self) -> &'static str {
         match self {
             Reading::Typed => "the gate",
-            Reading::Posix => "bash",
+            Reading::Posix | Reading::Unset => "bash",
             Reading::Cmd => "cmd",
             Reading::PowerShell => "PowerShell",
+            Reading::Zsh => "zsh",
+        }
+    }
+
+    /// How a reason names the reading a refusal came from.
+    pub fn as_read(self) -> String {
+        match self {
+            Reading::Unset => {
+                "the line as the shell runs it where the variables it does not assign are unset"
+                    .to_string()
+            }
+            _ => format!("the line as {} reads it", self.shell()),
         }
     }
 
@@ -1086,9 +1131,15 @@ impl Reading {
     /// reads the line.
     pub fn others() -> &'static [Reading] {
         if cfg!(windows) {
-            &[Reading::Posix, Reading::Cmd, Reading::PowerShell]
+            &[
+                Reading::Posix,
+                Reading::Cmd,
+                Reading::PowerShell,
+                Reading::Unset,
+                Reading::Zsh,
+            ]
         } else {
-            &[Reading::Posix]
+            &[Reading::Posix, Reading::Unset, Reading::Zsh]
         }
     }
 
@@ -1102,8 +1153,22 @@ impl Reading {
             Reading::Posix => line.contains('\\') || has_group(line),
             Reading::Cmd => line.contains('\\') || line.contains('^'),
             Reading::PowerShell => line.contains('\\') || line.contains('`'),
+            Reading::Unset => crate::params::unset_differs(line),
+            Reading::Zsh => crate::params::zsh_differs(line),
         }
     }
+
+    /// Whether this reading is the line as typed, with only its expansions
+    /// read differently: the line itself is judged in its place, and a
+    /// string it hands to a shell is read as the walk reads it.
+    fn expansions_only(self) -> bool {
+        matches!(self, Reading::Unset | Reading::Zsh)
+    }
+}
+
+/// The reading being judged on this thread (`reading_as`).
+pub(crate) fn current_reading() -> Reading {
+    READING.with(|r| r.get())
 }
 
 thread_local! {
@@ -1154,6 +1219,12 @@ pub fn other_readings(line: &str, shells: &[Reading]) -> Vec<(Reading, String)> 
         if !reading.concerns(line) {
             continue;
         }
+        // The same line, its expansions read another way
+        // (`params::expand`).
+        if reading.expansions_only() {
+            out.push((reading, line.to_string()));
+            continue;
+        }
         let read = match respelled(line, reading) {
             Some(read) => read,
             None => {
@@ -1165,7 +1236,10 @@ pub fn other_readings(line: &str, shells: &[Reading]) -> Vec<(Reading, String)> 
                 line.to_string()
             }
         };
-        if !out.iter().any(|(_, other)| *other == read) {
+        if !out
+            .iter()
+            .any(|(r, other)| !r.expansions_only() && *other == read)
+        {
             out.push((reading, read));
         }
     }
@@ -1202,7 +1276,7 @@ pub fn other_readings(line: &str, shells: &[Reading]) -> Vec<(Reading, String)> 
 /// each line of a heredoc's body is respelled on its own, the way
 /// `read_lines` reads it. Inside `$( … )` a string's quotes do not reach.
 pub fn respelled(line: &str, reading: Reading) -> Option<String> {
-    if !reading.concerns(line) {
+    if !reading.concerns(line) || reading.expansions_only() {
         return None;
     }
     let read = respell(line, reading, false);
@@ -1909,8 +1983,9 @@ fn expand_into(
         for _ in 0..pp.opens {
             binding_scopes.push(bindings.clone());
         }
-        if !bindings.is_empty() {
-            substitute_bindings(&mut seg, &bindings);
+        for (name, value) in substitute_bindings(&mut seg, &bindings) {
+            bindings.retain(|(n, _)| n != &name);
+            bindings.push((name, value));
         }
         // Every control keyword in front of the command opens a level:
         // `then if x` is a nested `if`, and its `fi` must not close the
@@ -1940,9 +2015,23 @@ fn expand_into(
         // pipeline or sent to the background: it ran in a subshell.
         let own =
             prev != Some(Joiner::Pipe) && !matches!(seg.joiner, Joiner::Pipe | Joiner::Background);
-        if let Some((name, value)) = simple_assignment(&seg).filter(|_| !keyword_stripped && own) {
-            bindings.retain(|(n, _)| n != &name);
-            bindings.push((name, value));
+        // What the segment assigns, with the values the line assigned
+        // before it (`params::assignments`): `U=$T`, `declare T=…`,
+        // `read T <<< …`, an array.
+        let assigned = if !keyword_stripped && own && seg.redirects.is_empty() {
+            // The text, which keeps a here-string (`read T <<< x`) the
+            // command's words leave out.
+            crate::params::assignments(&seg.text, &bindings)
+        } else {
+            None
+        };
+        if let Some(assigned) = assigned {
+            for (name, value) in assigned {
+                bindings.retain(|(n, _)| n != &name);
+                if let Some(value) = value {
+                    bindings.push((name, value));
+                }
+            }
             seg.binds = true;
         }
         for _ in 0..pp.closes {
@@ -2084,7 +2173,7 @@ fn expand_into(
             // `cmd /c` and `powershell -Command` hand theirs to cmd and to
             // PowerShell, whatever shell typed the line (#64).
             let script = match reading {
-                Reading::Typed => script,
+                Reading::Typed | Reading::Unset | Reading::Zsh => script,
                 _ => respelled(&script, reads_as).unwrap_or(script),
             };
             let after = expand_into(
@@ -2151,7 +2240,7 @@ fn expand_into(
             }
             *read += 1;
             let line = match reading {
-                Reading::Typed => r.line,
+                Reading::Typed | Reading::Unset | Reading::Zsh => r.line,
                 _ => respelled(&r.line, r.reads_as).unwrap_or(r.line),
             };
             let from = out.len();
@@ -2477,6 +2566,16 @@ fn cd_effect(command: &str) -> Option<CdEffect> {
             if stack {
                 return Some(CdEffect::Unknown);
             }
+            // The variable that holds the home is the home, as the path
+            // rules read it (`policy::home_variable_rest`): `cd $HOME`
+            // goes where a bare `cd` goes. Until 0.29.0 it moved somewhere
+            // unknown, and `cd $HOME && echo x > .npmrc` was allowed by
+            // `echo *` where `cd ~ && echo x > .npmrc` is refused.
+            if let Some(rest) = crate::policy::home_variable_rest(w) {
+                if !rest.contains(['$', '`', '%']) {
+                    return Some(CdEffect::To(format!("~{rest}")));
+                }
+            }
             // `~-`, `~+` and `~user` name directories the gate cannot
             // read; `~` and `~/x` are home.
             let anothers_home =
@@ -2790,28 +2889,34 @@ fn strip_control_keywords(seg: &mut Segment) -> (bool, bool) {
     (false, stripped)
 }
 
-fn substitute_bindings(seg: &mut Segment, bindings: &[(String, String)]) {
+/// The segment's text and redirect targets with its expansions read
+/// (`params::expand`): each value the line assigned put in, computed as the
+/// reading's shell computes it, the home read as the home, and a variable
+/// nothing assigned read as the reading takes it. What an expansion assigns
+/// (`${X:=w}`) is returned, to bind for the segments after it.
+fn substitute_bindings(seg: &mut Segment, bindings: &[(String, String)]) -> Vec<(String, String)> {
     if !seg.text.contains('$') {
-        return;
+        return Vec::new();
     }
-    for (name, value) in bindings {
-        seg.text = subst(&seg.text, name, value);
-        for r in &mut seg.redirects {
-            r.target = subst(&r.target, name, value);
+    let e = crate::params::expand(&seg.text, bindings);
+    seg.text = e.text;
+    if seg.uncomputed.is_none() {
+        seg.uncomputed = e.uncomputed;
+    }
+    for r in &mut seg.redirects {
+        let t = crate::params::expand(&r.target, bindings);
+        r.target = t.text;
+        if seg.uncomputed.is_none() {
+            seg.uncomputed = t.uncomputed;
         }
     }
+    e.assigned
 }
 
-/// `text` with every binding substituted, the way `substitute_bindings`
-/// substitutes a segment's text.
+/// `text` with its expansions read, the way `substitute_bindings` reads a
+/// segment's text.
 fn with_bindings(text: &str, bindings: &[(String, String)]) -> String {
-    let mut out = text.to_string();
-    if out.contains('$') {
-        for (name, value) in bindings {
-            out = subst(&out, name, value);
-        }
-    }
-    out
+    crate::params::expand(text, bindings).text
 }
 
 // `$NAME` and `${NAME}` outside single quotes; inside them the shell
@@ -4964,6 +5069,12 @@ pub struct Segment {
     /// <(cat <(cat <(kubectl delete pod web-1)))))` was allowed by `cat *`
     /// (measured Nov 13, 2026).
     pub unread: bool,
+    /// An expansion of a value the line assigns that the reading being
+    /// judged does not compute (`params::expand`), as written: an extglob
+    /// pattern, arithmetic past integers and lengths, zsh's flags. Where
+    /// the write it names lands is not known, and the policy refuses the
+    /// line in every mode, as it does an unread one.
+    pub uncomputed: Option<String>,
     /// The operator that ended this segment, which decides whether a `cd`
     /// in it carries over to the next one: through `&&`, `;` and a newline
     /// it does; through `|` and `&` it ran in a subshell and does not.
@@ -5229,6 +5340,7 @@ fn flush(
             inside: false,
             elsewhere: false,
             unread: false,
+            uncomputed: None,
             joiner,
             upstream: Vec::new(),
             leaders: Vec::new(),
@@ -6711,8 +6823,11 @@ mod tests {
         );
         assert_eq!(bound("X=/tmp/a; rm -rf $XY"), ["rm -rf $XY"]);
         assert_eq!(bound("X=/tmp/a; rm -rf '$X'"), ["rm -rf '$X'"]);
+        // A value that names another variable binds to that name, and is
+        // read as it would be written (0.29.0): `$Y` is as unknown as `$X`.
+        assert_eq!(bound("X=$Y; rm -rf $X"), ["rm -rf $Y"]);
+        assert_eq!(bound("X=/tmp/a; Y=$X/b; rm -rf $Y"), ["rm -rf /tmp/a/b"]);
         for not_bound in [
-            "X=$Y; rm -rf $X",
             "X=$(pwd); rm -rf $X",
             "X=`pwd`; rm -rf $X",
             "X=*.log; rm -rf $X",

@@ -15,6 +15,7 @@ mod init;
 mod intent;
 mod names;
 mod notify;
+mod params;
 mod paths;
 mod pg;
 mod policy;
