@@ -1840,6 +1840,27 @@ impl Policy {
         self.judged_by(command, ctx, crate::shell::Reading::others(), until)
     }
 
+    /// `judge_command_until` for a line the harness says PowerShell runs
+    /// (`powershell`): read as PowerShell reads it too, on every platform.
+    /// Through 0.28.0 Claude Code's `PowerShell` tool on macOS and Linux
+    /// was read as bash alone, so ``Set-Content .cla`ude/settings.json x``,
+    /// which PowerShell runs as a write to the hook config, was asked in
+    /// enforce mode and ran in observe mode (measured Dec 17, 2026).
+    pub fn judge_command_read_until(
+        &self,
+        command: &str,
+        ctx: &crate::resolve::EvalContext,
+        until: Instant,
+        powershell: bool,
+    ) -> Judged {
+        self.judged_by(
+            command,
+            ctx,
+            crate::shell::Reading::others_for(powershell),
+            until,
+        )
+    }
+
     /// `judge_command` with the shells named: the machine's own for the
     /// hook, all three for a test of what each adds.
     #[cfg(test)]

@@ -1165,6 +1165,24 @@ impl Reading {
         }
     }
 
+    /// `others`, with PowerShell's reading where the harness says
+    /// PowerShell runs the line and the machine's own readings leave it
+    /// out.
+    pub fn others_for(powershell: bool) -> &'static [Reading] {
+        if powershell && !Reading::others().contains(&Reading::PowerShell) {
+            &[
+                Reading::Posix,
+                Reading::PowerShell,
+                Reading::Unset,
+                Reading::Zsh,
+                Reading::Taken,
+                Reading::NotTaken,
+            ]
+        } else {
+            Reading::others()
+        }
+    }
+
     /// Whether `line` holds a character this reading takes differently
     /// from `Typed` at all. Every one of them involves a backslash, a
     /// caret or a backtick, or a parenthesis that opens inside a word

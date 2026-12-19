@@ -456,6 +456,50 @@ fn a_denied_command_answers_and_exits_two() {
     assert_eq!(out.code, 2, "the exit code is the belt to stdout's braces");
 }
 
+/// Claude Code's `PowerShell` tool runs its line in PowerShell on every
+/// platform, and the line is read as PowerShell reads it there too
+/// (0.29.0): a backtick before a letter is the letter. Through 0.28.0 the
+/// tool's line was read as bash alone on macOS and Linux. The Bash tool's
+/// line has PowerShell's reading where PowerShell is the machine's own,
+/// on Windows.
+#[test]
+fn a_powershell_tools_line_is_read_as_powershell_reads_it_on_every_platform() {
+    let tmp = scratch("pwsh");
+    let (home, proj) = (tmp.join("home"), project(&tmp, DENIES_AN_ECHO));
+    let line = "echo tmx-mar`ker";
+    let answer = |tool: &str| {
+        hook(
+            &home,
+            &proj,
+            &serde_json::json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": tool,
+                "cwd": proj.display().to_string(),
+                "tool_input": { "command": line }
+            }),
+            &[],
+        )
+    };
+    let out = answer("PowerShell");
+    assert!(
+        out.stdout.contains("\"deny\""),
+        "PowerShell: {:?}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("as PowerShell reads it"),
+        "{:?}",
+        out.stdout
+    );
+    let out = answer("Bash");
+    assert_eq!(
+        out.stdout.contains("\"deny\""),
+        cfg!(windows),
+        "Bash: {:?}",
+        out.stdout
+    );
+}
+
 #[test]
 fn an_unmatched_allow_says_nothing_at_all_to_claude_code() {
     // decline-not-allow: where no rule matched and the default is allow, the
