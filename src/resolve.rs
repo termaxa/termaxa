@@ -72,6 +72,10 @@ pub struct EvalContext {
     /// after `cd ~/.ssh`) names a file in that directory as surely as
     /// `./authorized_keys` does (`unread_writes`).
     pub moved: bool,
+    /// What earlier segments of the line point git at (`export
+    /// GIT_DIR=…`, `gitread::carried`): a git command after them is
+    /// pointed elsewhere too (`gitread::pointed`).
+    pub git_env: Vec<(String, String)>,
 }
 
 impl EvalContext {
@@ -84,6 +88,7 @@ impl EvalContext {
             cwd_known: true,
             cwd_end: Vec::new(),
             moved: false,
+            git_env: Vec::new(),
         }
     }
 
@@ -98,6 +103,7 @@ impl EvalContext {
             cwd_known: true,
             cwd_end: Vec::new(),
             moved: false,
+            git_env: Vec::new(),
         }
     }
 
@@ -117,6 +123,7 @@ impl EvalContext {
             cwd_known: true,
             cwd_end: Vec::new(),
             moved: false,
+            git_env: Vec::new(),
         }
     }
 
@@ -132,6 +139,7 @@ impl EvalContext {
                 root: self.root.clone(),
                 cwd_known: true,
                 cwd_end: Vec::new(),
+                git_env: self.git_env.clone(),
             },
             _ => Self {
                 cwd: self.cwd.clone(),
@@ -139,8 +147,15 @@ impl EvalContext {
                 cwd_known: false,
                 cwd_end: end.unwrap_or_default(),
                 moved: self.moved,
+                git_env: self.git_env.clone(),
             },
         }
+    }
+
+    /// This context with what earlier segments of the line point git at.
+    pub fn with_git_env(mut self, env: Vec<(String, String)>) -> Self {
+        self.git_env = env;
+        self
     }
 
     /// The context one segment of a command line runs in: where every `cd`
@@ -1118,11 +1133,14 @@ fn gate_lookup_spans(segment: &str) -> Vec<(usize, usize)> {
 fn tree_contents(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
     let mut out: Vec<ResolvedTarget> = Vec::new();
     let mut budget = delete::WalkBudget::new();
+    // What earlier segments point git at (`export GIT_DIR=…`).
+    let mut carried: Vec<(String, String)> = ctx.git_env.clone();
     for seg in crate::shell::split_segments_deep(segment)
         .into_iter()
         .filter(|s| !s.elsewhere)
     {
         let ctx = ctx.for_operands(&seg);
+        carried.extend(crate::gitread::carried(seg.command()));
         for t in delete::segment_targets(&seg) {
             removed_with(&t.text, &ctx, &mut budget, &mut out);
         }
@@ -1153,8 +1171,13 @@ fn tree_contents(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
         }
         let Some(cm) = copy_move_of(&head, &tokens[at..]) else {
             if head == "git" {
-                undone_by_git(&tokens[at..], &ctx, &mut budget, &mut out);
-                brought_by_git(&seg, &tokens[at..], &ctx, &mut out);
+                match crate::gitread::pointed(seg.command(), &carried) {
+                    Some(p) => pointed_git(&p, &ctx, &mut out),
+                    None => {
+                        undone_by_git(&tokens[at..], &ctx, &mut budget, &mut out);
+                        brought_by_git(&seg, &tokens[at..], &ctx, &mut out);
+                    }
+                }
             }
             continue;
         };
@@ -2063,6 +2086,7 @@ fn undone_by_git(
     budget: &mut delete::WalkBudget,
     out: &mut Vec<ResolvedTarget>,
 ) {
+    // A command pointed elsewhere is `pointed_git`'s.
     if tokens
         .iter()
         .any(|t| t.starts_with("--git-dir") || t.starts_with("--work-tree"))
@@ -2164,6 +2188,117 @@ fn brought_by_git(
             appends: false,
             shown_as: None,
         });
+    }
+}
+
+/// What a git command pointed away from the repository it finds where it
+/// runs (`gitread::Pointed`: `--git-dir`, `--work-tree`, `GIT_DIR`,
+/// `GIT_INDEX_FILE` and the rest) writes into a working tree: every name
+/// the floor holds there, or under the paths it is limited to. Git is not
+/// asked, as it is for a command it runs where it finds itself
+/// (`undone_by_git`, `brought_by_git`): the repository, the index or the
+/// tree is the one the line names, and its config is the line's to write.
+/// A working tree the gate cannot read could be the project's or the home
+/// directory. Through 0.28.0 such a command was not read, and
+/// `GIT_DIR=/tmp/o/.git GIT_WORK_TREE=. git checkout -f HEAD -- .` put the
+/// other repository's hook config in the project's place, asked in enforce
+/// mode and run in observe mode (measured Dec 17, 2026).
+fn pointed_git(p: &crate::gitread::Pointed, ctx: &EvalContext, out: &mut Vec<ResolvedTarget>) {
+    let Some(verb) = p.words.first().map(String::as_str) else {
+        return;
+    };
+    let args: Vec<&str> = p.words[1..].iter().map(String::as_str).collect();
+    let has = |names: &[&str]| args.iter().any(|a| names.contains(a));
+    let first = args.first().copied();
+    let role = match verb {
+        "clean" if !has(&["-n", "--dry-run"]) => TargetRole::Removed,
+        "stash" if matches!(first, Some("pop" | "apply" | "branch")) => TargetRole::BroughtIn,
+        "stash"
+            if matches!(first, None | Some("push" | "save"))
+                || first.is_some_and(|a| a.starts_with('-')) =>
+        {
+            TargetRole::Stashed
+        }
+        "reset" if !has(&["--hard", "--merge", "--keep"]) => return,
+        "read-tree" if !has(&["-u"]) => return,
+        "apply" if has(&["--cached", "--check", "--stat", "--numstat", "--summary"]) => return,
+        "restore" if has(&["--staged", "-S"]) && !has(&["--worktree", "-W"]) => return,
+        "checkout" | "switch" | "restore" | "reset" | "merge" | "pull" | "rebase"
+        | "cherry-pick" | "revert" | "am" | "apply" | "read-tree" | "checkout-index"
+        | "sparse-checkout" => TargetRole::BroughtIn,
+        _ => return,
+    };
+    let home = delete::home_dir();
+    let anywhere = || -> Vec<PathBuf> {
+        std::iter::once(ctx.root.clone())
+            .chain(home.clone())
+            .collect()
+    };
+    let base = ctx.cwd_known.then(|| ctx.cwd.clone());
+    // A directory the line names, from where git runs.
+    let named = |v: &str| -> Option<PathBuf> {
+        let v = ["$PWD", "${PWD}"]
+            .iter()
+            .find_map(|w| v.strip_prefix(w).map(|rest| format!(".{rest}")))
+            .unwrap_or_else(|| v.to_string());
+        if v.is_empty() || v == "." {
+            return base.clone();
+        }
+        crate::gitread::dir_from(&v, base.as_deref())
+    };
+    let trees: Vec<PathBuf> = match (&p.work_tree, &p.git_dir) {
+        (Some(t), _) => named(t).map_or_else(anywhere, |t| vec![t]),
+        (None, Some(d)) => match named(d) {
+            Some(dir) => base
+                .clone()
+                .into_iter()
+                .chain(crate::gitread::configured_worktree(&dir))
+                .collect(),
+            None => anywhere(),
+        },
+        // An index, an object store or a namespace of its own: the
+        // repository's own working tree.
+        (None, None) => base
+            .as_deref()
+            .and_then(|b| git_line(b, &["rev-parse", "--show-toplevel"]))
+            .map(PathBuf::from)
+            .into_iter()
+            .collect(),
+    };
+    let trees = if trees.is_empty() { anywhere() } else { trees };
+    // The paths it is limited to (`-- <paths>`): each from where git runs
+    // when that is inside the tree, otherwise from the tree's top, as git
+    // reads them; the whole tree for a pattern.
+    let limited: Vec<&str> = match p.words.iter().position(|w| w == "--") {
+        Some(i) => p.words[i + 1..].iter().map(String::as_str).collect(),
+        None => Vec::new(),
+    };
+    let mut places: Vec<PathBuf> = Vec::new();
+    for tree in &trees {
+        if limited.is_empty()
+            || limited
+                .iter()
+                .any(|w| w.starts_with(':') || w.contains(['*', '?', '[']))
+        {
+            places.push(tree.clone());
+            continue;
+        }
+        let from = base
+            .as_deref()
+            .filter(|b| delete::is_inside(b, tree))
+            .unwrap_or(tree);
+        for w in &limited {
+            places.push(delete::resolve_path_in(w, from));
+        }
+    }
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for place in places {
+        for path in floor_names_under(&place, &ctx.root) {
+            if !seen.contains(&path) {
+                seen.push(path.clone());
+                out.push(inside(path, role));
+            }
+        }
     }
 }
 

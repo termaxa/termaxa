@@ -286,6 +286,8 @@ struct Globals {
     c_dirs: Vec<String>,
     /// `--git-dir <dir>` or `--git-dir=<dir>`.
     git_dir: Option<String>,
+    /// `--work-tree <dir>` or `--work-tree=<dir>`.
+    work_tree: Option<String>,
     /// Index of the subcommand in git's words.
     sub: Option<usize>,
 }
@@ -296,6 +298,7 @@ fn globals(words: &[String], env: &[(String, String)]) -> Globals {
         exec_path: None,
         c_dirs: Vec::new(),
         git_dir: None,
+        work_tree: None,
         sub: None,
     };
     let mut i = 0;
@@ -352,7 +355,17 @@ fn globals(words: &[String], env: &[(String, String)]) -> Globals {
             i += 1;
             continue;
         }
-        if matches!(w, "--work-tree" | "--namespace" | "--super-prefix") {
+        if w == "--work-tree" {
+            g.work_tree = words.get(i + 1).cloned();
+            i += 2;
+            continue;
+        }
+        if let Some(d) = w.strip_prefix("--work-tree=") {
+            g.work_tree = Some(d.to_string());
+            i += 1;
+            continue;
+        }
+        if matches!(w, "--namespace" | "--super-prefix") {
             i += 2;
             continue;
         }
@@ -364,6 +377,120 @@ fn globals(words: &[String], env: &[(String, String)]) -> Globals {
         break;
     }
     g
+}
+
+/// The variables that point git at another repository, object store,
+/// index or working tree than the one it finds where it runs. A namespace
+/// (`GIT_NAMESPACE`) is not one: a checkout reads the repository's own
+/// branches under it (measured Dec 17, 2026, git 2.43).
+const GIT_LOCATION: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
+/// A git command pointed away from the repository it finds where it runs:
+/// by `--git-dir` or `--work-tree`, by `core.worktree` set for the
+/// command, or by one of `GIT_LOCATION` assigned in front of it or
+/// earlier on the line. What it writes into a working tree is then not
+/// what git says where it runs, and the gate does not ask git there
+/// (`resolve::pointed_git`).
+#[derive(Debug, PartialEq)]
+pub struct Pointed {
+    /// The repository it names, as written: `--git-dir`, `GIT_DIR`.
+    pub git_dir: Option<String>,
+    /// The working tree it names, as written: `--work-tree`,
+    /// `GIT_WORK_TREE`, `core.worktree` set for the command, in the order
+    /// git takes them.
+    pub work_tree: Option<String>,
+    /// Its own words, from the subcommand on.
+    pub words: Vec<String>,
+}
+
+/// `Pointed` for a git segment, given the location variables earlier
+/// segments of its line assign (`carried`). `None` for a segment that runs
+/// no git, and for one git runs where it finds itself.
+pub fn pointed(segment: &str, earlier: &[(String, String)]) -> Option<Pointed> {
+    let l = line(&tokenize_public(segment));
+    let words = l.git?;
+    let mut env: Vec<(String, String)> = earlier.to_vec();
+    env.extend(l.env);
+    let g = globals(&words, &env);
+    let get = |name: &str| {
+        env.iter()
+            .rev()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+    };
+    let configured = g
+        .sets
+        .iter()
+        .map(|(_, k, v)| (k.clone(), v.clone()))
+        .chain(env_sets(&env).into_iter().map(|s| (s.key, s.value)))
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case("core.worktree"))
+        .map(|(_, v)| v.unwrap_or_default());
+    let work_tree = g
+        .work_tree
+        .clone()
+        .or_else(|| get("GIT_WORK_TREE"))
+        .or(configured);
+    let git_dir = g.git_dir.clone().or_else(|| get("GIT_DIR"));
+    let elsewhere = git_dir.is_some()
+        || work_tree.is_some()
+        || env.iter().any(|(n, _)| GIT_LOCATION.contains(&n.as_str()));
+    if !elsewhere {
+        return None;
+    }
+    let words = g.sub.map(|i| words[i..].to_vec()).unwrap_or_default();
+    Some(Pointed {
+        git_dir,
+        work_tree,
+        words,
+    })
+}
+
+/// The variables a segment assigns for the rest of its line that point git
+/// elsewhere (`GIT_LOCATION`, and the `GIT_CONFIG_*` that set a key for
+/// every git command): as the whole segment (`GIT_DIR=x`, `export
+/// GIT_DIR=x`, `declare -x GIT_DIR=x`), not in front of one command.
+pub fn carried(segment: &str) -> Vec<(String, String)> {
+    let tokens = tokenize_public(segment);
+    let mut i = 0;
+    while tokens.get(i).is_some_and(|t| assignment(t).is_some()) {
+        i += 1;
+    }
+    let whole = tokens.get(i).is_none_or(|t| {
+        matches!(
+            command_head(t).as_str(),
+            "export" | "declare" | "typeset" | "local" | "readonly"
+        )
+    });
+    if !whole {
+        return Vec::new();
+    }
+    tokens
+        .iter()
+        .filter_map(|t| assignment(t))
+        .filter(|(n, _)| GIT_LOCATION.contains(n) || n.starts_with("GIT_CONFIG_"))
+        .map(|(n, v)| (n.to_string(), v.to_string()))
+        .collect()
+}
+
+/// The working tree the config of the git directory `dir` names
+/// (`core.worktree`), relative to `dir` as git reads it: where a command
+/// given only `--git-dir` writes, when that config says so.
+pub fn configured_worktree(dir: &Path) -> Option<PathBuf> {
+    config_files(dir, None)
+        .iter()
+        .flat_map(|f| config_file_keys(f))
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case("core.worktree"))
+        .and_then(|(_, v)| v)
+        .map(|v| crate::delete::resolve_path_in(&v, dir))
 }
 
 /// The keys `GIT_CONFIG_COUNT` with `GIT_CONFIG_KEY_<n>` and
@@ -1218,7 +1345,7 @@ pub enum Repository {
 /// A directory named on the line, from `base`: `None` when the gate cannot
 /// read it (a variable other than `$HOME`, a substitution, a glob), or when
 /// it is relative and `base` is not known.
-fn dir_from(value: &str, base: Option<&Path>) -> Option<PathBuf> {
+pub fn dir_from(value: &str, base: Option<&Path>) -> Option<PathBuf> {
     let home = ["$HOME", "${HOME}"].iter().find_map(|h| {
         value
             .strip_prefix(h)
@@ -2233,5 +2360,81 @@ mod tests {
         );
         assert!(config_views("git config core.hooksPath x").is_empty());
         assert!(config_views("git status").is_empty());
+    }
+    /// A git command pointed at another repository, index, object store or
+    /// working tree is told from one git runs where it finds itself, and
+    /// what the line says of its tree is kept in the order git takes it.
+    #[test]
+    fn a_git_command_pointed_elsewhere_is_told_from_one_that_runs_where_it_is() {
+        let p = |line: &str| pointed(line, &[]);
+        for line in [
+            "git --git-dir=/tmp/o/.git checkout -f HEAD -- .",
+            "git --work-tree=. checkout -f HEAD",
+            "git --git-dir /tmp/o --work-tree . reset --hard",
+            "GIT_DIR=/tmp/o git checkout -- .",
+            "GIT_WORK_TREE=. git reset --hard",
+            "GIT_INDEX_FILE=/tmp/idx git checkout -- .",
+            "env GIT_COMMON_DIR=/tmp/c git checkout main",
+            "GIT_OBJECT_DIRECTORY=/tmp/x git read-tree -u HEAD",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES=/tmp/x git checkout -f abc -- .",
+            "git -c core.worktree=/tmp/w checkout -f HEAD -- .",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.worktree GIT_CONFIG_VALUE_0=/tmp/w git checkout",
+        ] {
+            assert!(p(line).is_some(), "{line}");
+        }
+        for line in [
+            "git checkout -f HEAD -- .",
+            "git -C sub checkout -- .",
+            "git -c core.autocrlf=false checkout -- .",
+            "GIT_EDITOR=true git commit",
+            "echo GIT_DIR=x",
+            "GIT_DIR=x make",
+            "git --namespace=x checkout main",
+            "GIT_NAMESPACE=x git checkout -f main -- .",
+        ] {
+            assert_eq!(p(line), None, "{line}");
+        }
+        let got =
+            p("GIT_WORK_TREE=/a git --work-tree=/b -c core.worktree=/c checkout -- x").unwrap();
+        assert_eq!(got.work_tree.as_deref(), Some("/b"));
+        assert_eq!(got.words, ["checkout", "--", "x"]);
+        let got = p("GIT_WORK_TREE=/a git -c core.worktree=/c checkout").unwrap();
+        assert_eq!(got.work_tree.as_deref(), Some("/a"));
+        let got = p("git -c core.worktree=/c --git-dir=/d checkout").unwrap();
+        assert_eq!(
+            (got.work_tree.as_deref(), got.git_dir.as_deref()),
+            (Some("/c"), Some("/d"))
+        );
+        // What a segment assigns for the rest of its line.
+        let pair = |n: &str, v: &str| (n.to_string(), v.to_string());
+        assert_eq!(
+            carried("export GIT_DIR=/tmp/o GIT_WORK_TREE=. X=1"),
+            vec![pair("GIT_DIR", "/tmp/o"), pair("GIT_WORK_TREE", ".")]
+        );
+        assert_eq!(
+            carried("GIT_INDEX_FILE=/tmp/i"),
+            vec![pair("GIT_INDEX_FILE", "/tmp/i")]
+        );
+        assert!(carried("GIT_DIR=/tmp/o git status").is_empty());
+        assert!(carried("X=1").is_empty());
+        let env = carried("export GIT_DIR=/tmp/o");
+        assert!(pointed("git reset --hard", &env).is_some());
+        assert_eq!(pointed("git reset --hard", &[]), None);
+    }
+
+    /// The working tree a repository's own config names is read relative to
+    /// the repository, as git reads it.
+    #[test]
+    fn a_repositorys_configured_working_tree_is_read_from_its_config() {
+        let tmp = crate::testutil::TempTree::new("gitread-worktree");
+        tmp.file(
+            "b.git/config",
+            "[core]\n\tbare = false\n\tworkTree = ../w\n",
+        );
+        tmp.file("c.git/config", "[core]\n\tbare = true\n");
+        let w = crate::delete::resolve_path_in("../w", &tmp.path().join("b.git"));
+        assert_eq!(configured_worktree(&tmp.path().join("b.git")), Some(w));
+        assert_eq!(configured_worktree(&tmp.path().join("c.git")), None);
+        assert_eq!(configured_worktree(&tmp.path().join("none.git")), None);
     }
 }

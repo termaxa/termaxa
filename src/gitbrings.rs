@@ -49,8 +49,11 @@
 //! checkout-index`), because every command of a line is read before any of
 //! it runs; what a pull fetches; a rebase, merge, cherry-pick, revert or am
 //! already under way (`--continue`, `--skip`, `--abort`); `bisect`;
-//! submodules; a patch read from a pipe; a git alias; and a command given
-//! `--git-dir` or `--work-tree`. A commit or a patch named by a variable or
+//! submodules; a patch read from a pipe; and a git alias. A command pointed
+//! at another repository, index or working tree (`--git-dir`,
+//! `--work-tree`, `GIT_DIR`, `GIT_INDEX_FILE`) is not read here: git would
+//! be asked about the line's own repository, so `resolve::pointed_git`
+//! takes every name the floor holds where it writes. A commit or a patch named by a variable or
 //! a substitution is not read either; it is handed back as such
 //! (`Brought::unread`), and the policy refuses rather than guess, as for a
 //! path held in a variable.
@@ -140,7 +143,8 @@ fn whole_words(tokens: &[String]) -> Vec<String> {
 
 /// The directory a git command runs in and the index of its verb: `-C`
 /// moves it; `None` when the command points git elsewhere (`--git-dir`,
-/// `--work-tree`, not read) or names its directory in a variable.
+/// `--work-tree`, read by `resolve::pointed_git`) or names its directory in
+/// a variable.
 fn where_git_runs(tokens: &[String], start: &Path, known: bool) -> Option<(PathBuf, bool, usize)> {
     let mut dir = start.to_path_buf();
     let mut known = known;
