@@ -63,6 +63,7 @@ pub fn run(dir: &Path) -> Result<i32> {
                         crate::ui::decision(&pol.default.to_string())
                     );
                     report_floor(&pol);
+                    report_word_stars(&pol);
                     // Observe mode (decision #108): say the mode and where it
                     // came from, and in observe mode say plainly that nothing
                     // outside the floor is blocked.
@@ -612,6 +613,44 @@ fn report_on_path(on_path: &[PathBuf], exe: Option<&Path>) -> Option<String> {
 /// rules it took from the floor built into this version, the ones its
 /// `floor_off` turns off, a label there that names nothing, and the
 /// starter's `git_keys` where the file has no list.
+/// The allows a policy holds that end in a word and `*` with nothing
+/// between (`tsc*`): each allows every longer word too (`tscx`), where
+/// `tsc *` would not. Those the starter writes are left out, as read.
+fn word_stars(pol: &crate::policy::Policy) -> Vec<String> {
+    let starter: Vec<String> = crate::policy::Policy::builtin()
+        .map(|s| s.rules.iter().filter_map(|r| r.r#match.clone()).collect())
+        .unwrap_or_default();
+    pol.rules
+        .iter()
+        .filter(|r| r.action == crate::policy::Action::Allow && r.inherited.is_none())
+        .filter_map(|r| r.r#match.clone())
+        .filter(|m| {
+            let before = m.strip_suffix('*').and_then(|head| head.chars().last());
+            before.is_some_and(|c| c.is_alphanumeric()) && !starter.contains(m)
+        })
+        .collect()
+}
+
+/// `word_stars`, said where the person reads about the policy.
+fn report_word_stars(pol: &crate::policy::Policy) {
+    let found = word_stars(pol);
+    let Some(first) = found.first() else {
+        return;
+    };
+    println!(
+        "  {} {} allow rule(s) end in a word and `*` with no space, so they allow longer words too (`{}` allows `{}x`): {}",
+        crate::ui::amber("!"),
+        found.len(),
+        first,
+        first.trim_end_matches('*'),
+        found
+            .iter()
+            .map(|m| format!("`{m}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+}
+
 fn report_floor(pol: &crate::policy::Policy) {
     let taken = pol.floor_taken();
     if taken > 0 {
@@ -1344,6 +1383,32 @@ fn write_ignoring_sigpipe(mut stdin: impl std::io::Write, payload: &[u8]) -> std
 
 #[cfg(test)]
 mod tests {
+    /// An allow the person wrote that ends in a word and `*` is named; one
+    /// with a space before the `*`, a deny, and the starter's own are not.
+    #[test]
+    fn an_allow_ending_in_a_word_and_a_star_is_named() {
+        let pol: crate::policy::Policy = serde_yaml::from_str(concat!(
+            "version: 1\ndefault: ask\nrules:\n",
+            "  - match: \"mytool*\"\n    action: allow\n",
+            "  - match: \"other *\"\n    action: allow\n",
+            "  - match: \"risky*\"\n    action: deny\n",
+            "  - match: \"tsc*\"\n    action: allow\n",
+            "  - match: \"build-2*\"\n    action: allow\n",
+        ))
+        .unwrap();
+        let starter_has_tsc = crate::policy::Policy::builtin()
+            .unwrap()
+            .rules
+            .iter()
+            .any(|r| r.r#match.as_deref() == Some("tsc*"));
+        let mut want = vec!["mytool*".to_string()];
+        if !starter_has_tsc {
+            want.push("tsc*".to_string());
+        }
+        want.push("build-2*".to_string());
+        assert_eq!(word_stars(&pol), want);
+    }
+
     /// The first `termaxa` on PATH is the one a hook that names the gate
     /// runs, and `doctor` says which, and says so loudly for a stand-in.
     #[cfg(unix)]
