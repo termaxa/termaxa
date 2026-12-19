@@ -3508,6 +3508,14 @@ struct Extract {
     /// An option this does not follow (tar's `--exclude`, `--transform`,
     /// `-T`, `--one-top-level`): at most what is listed lands.
     approximate: bool,
+    /// GNU tar's `--one-top-level=DIR`: each member lands under `DIR`
+    /// unless its name starts with it (0.29.0).
+    one_top: Option<String>,
+    /// A rename the gate does not follow: GNU tar's `--transform` and
+    /// `--xform`, bsdtar's `-s`, and `--one-top-level` with no directory,
+    /// which GNU tar makes of the archive's name. What lands is not known
+    /// (0.29.0; until then each member was judged under its own name).
+    renamed: bool,
 }
 
 /// The unpackings: `tar` with `-x` (GNU tar and bsdtar, the `tar.exe` of
@@ -3599,6 +3607,8 @@ fn tar_extract(rest: &[String]) -> Option<Extract> {
                 ex.dest = value;
             }
             'T' | 'X' => ex.approximate = true,
+            // bsdtar's `-s` renames by a pattern; GNU tar's keeps the order.
+            's' => ex.renamed = true,
             _ => {}
         }
     }
@@ -3656,8 +3666,17 @@ fn tar_extract(rest: &[String]) -> Option<Extract> {
                     ex.strip = value.and_then(|v| v.parse().ok()).unwrap_or(0)
                 }
                 "wildcards" => ex.member_patterns = true,
-                "exclude" | "exclude-from" | "files-from" | "transform" | "xform"
-                | "one-top-level" | "keep-newer-files" => ex.approximate = true,
+                "exclude" | "exclude-from" | "files-from" | "keep-newer-files" => {
+                    ex.approximate = true
+                }
+                "transform" | "xform" => {
+                    ex.approximate = true;
+                    ex.renamed = true;
+                }
+                "one-top-level" => match value.filter(|v| !v.is_empty()) {
+                    Some(top) => ex.one_top = Some(top),
+                    None => ex.renamed = true,
+                },
                 _ => {}
             }
             continue;
@@ -3862,7 +3881,12 @@ fn member_landings(ex: &Extract, destination: &Path, names: &[String]) -> Vec<Pa
         if parts.is_empty() {
             continue;
         }
-        let rel = parts.join("/");
+        let mut rel = parts.join("/");
+        if let Some(top) = &ex.one_top {
+            if !(rel == *top || rel.starts_with(&format!("{top}/"))) {
+                rel = format!("{top}/{rel}");
+            }
+        }
         let land = if absolute && ex.absolute && ex.strip == 0 && !ex.junk_paths {
             delete::resolve_path_in(&format!("/{rel}"), destination)
         } else if climbs {
@@ -3927,9 +3951,17 @@ fn unpacked_over(ex: &Extract, ctx: &EvalContext) -> Vec<Replacement> {
     }
     let replaces_links = ex.tool != "Expand-Archive";
     match unpacked_names(ex, ctx) {
-        Listing::Names { names, capped } => {
+        Listing::Names {
+            names,
+            dirs,
+            capped,
+        } => {
             let mut files: Vec<PathBuf> = Vec::new();
-            for land in member_landings(ex, &destination, &names) {
+            let dir_names: Vec<String> = dirs.into_iter().map(|d| d.name).collect();
+            let lands = member_landings(ex, &destination, &names)
+                .into_iter()
+                .chain(member_landings(ex, &destination, &dir_names));
+            for land in lands {
                 if let Some(file) = written_over(&land, replaces_links) {
                     if !files.contains(&file) {
                         files.push(file);
@@ -3977,20 +4009,54 @@ fn unpacked_for_rules(ex: &Extract, ctx: &EvalContext, out: &mut Vec<ResolvedTar
     let Some(destination) = on_disk(&dest, ctx) else {
         return;
     };
-    let names = match unpacked_names(ex, ctx) {
-        crate::archive::Listing::Names { names, .. } => names,
+    // What may land where the floor holds files: each of them.
+    let anything = |place: &Path, out: &mut Vec<ResolvedTarget>| {
+        for p in unknown_lands(place, ctx) {
+            if !out.iter().any(|t| t.resolved.as_ref() == Some(&p)) {
+                out.push(inside(p, TargetRole::Destination));
+            }
+        }
+    };
+    // A rename the gate does not follow may land a member under any name
+    // (0.29.0; until then `tar -xf a.tar --transform 's,^,.claude/,'` was
+    // judged by the names the archive holds).
+    if ex.renamed {
+        anything(&destination, out);
+    }
+    let (names, dirs) = match unpacked_names(ex, ctx) {
+        crate::archive::Listing::Names { names, dirs, .. } => (names, dirs),
         // An archive a download pipes in holds whatever the server sends,
         // as a copy from another machine does (0.29.0; until then `curl -L
         // … | tar -xz` was asked in enforce mode and ran in observe mode,
         // whatever it unpacked over).
         crate::archive::Listing::Unread(_) if ex.archive == "-" && ctx.downloaded => {
-            for p in unknown_lands(&destination, ctx) {
-                out.push(inside(p, TargetRole::Destination));
-            }
+            anything(&destination, out);
             return;
         }
         _ => return,
     };
+    // A directory's own entry puts a directory where no directory stands,
+    // in place of a file too, and gives one that stands its permissions:
+    // closed to its owner, the files the floor holds in it are taken with
+    // it (0.29.0).
+    let mut lands = member_landings(ex, &destination, &names);
+    for d in &dirs {
+        let mut at = member_landings(ex, &destination, std::slice::from_ref(&d.name));
+        if at.is_empty() && d.name.split('/').all(|p| p.is_empty() || p == ".") {
+            // The entry for the directory it unpacks into.
+            at.push(match &ex.one_top {
+                Some(top) => destination.join(top),
+                None => destination.clone(),
+            });
+        }
+        for land in at {
+            if !land.is_dir() {
+                lands.push(land);
+            } else if d.closes {
+                anything(&land, out);
+            }
+        }
+    }
     let guarded = read_scope(ctx);
     let inside_one = guarded.iter().any(|g| delete::is_inside(&destination, g));
     let above_one = guarded.iter().any(|g| delete::is_inside(g, &destination))
@@ -3998,7 +4064,7 @@ fn unpacked_for_rules(ex: &Extract, ctx: &EvalContext, out: &mut Vec<ResolvedTar
     if !inside_one && !above_one && !may_land_gate_name(&destination) {
         return;
     }
-    for land in member_landings(ex, &destination, &names) {
+    for land in lands {
         if inside_one
             || ((above_one
                 && (guarded.iter().any(|g| delete::is_inside(&land, g))
