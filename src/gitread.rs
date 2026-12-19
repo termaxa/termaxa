@@ -727,6 +727,12 @@ pub fn carried(segment: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Whether `path` is there and is not a file the gate can read (a named
+/// pipe, a device): a config git would read, whose keys are not known.
+pub fn config_unreadable(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok() && !crate::delete::plain_file(path)
+}
+
 /// The working tree the config of the git directory `dir` names
 /// (`core.worktree`), relative to `dir` as git reads it: where a command
 /// given only `--git-dir` writes, when that config says so.
@@ -1617,6 +1623,9 @@ pub fn dir_from(value: &str, base: Option<&Path>) -> Option<PathBuf> {
 /// `gitdir: <path>` line, or its whole first line, relative to the file's
 /// directory.
 fn named_in(file: &Path, prefix: &str) -> Option<PathBuf> {
+    if !crate::delete::plain_file(file) {
+        return None;
+    }
     let bytes = std::fs::read(file).ok()?;
     let text = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).into_owned();
     let first = text.lines().next()?.trim();
@@ -1904,6 +1913,10 @@ fn config_value(raw: &str) -> String {
 /// (true). Read as far as 256 KiB; what it cannot read it leaves out, and
 /// a key it cannot place is named `?`, which no list holds.
 pub fn config_file_keys(path: &Path) -> Vec<(String, Option<String>)> {
+    // A named pipe or a device is not read (`config_unreadable`).
+    if !crate::delete::plain_file(path) {
+        return Vec::new();
+    }
     let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
     };

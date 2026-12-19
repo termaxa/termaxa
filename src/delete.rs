@@ -3140,6 +3140,16 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
 // signals
 // ---------------------------------------------------------------------------
 
+/// Whether `path` is a file whose content can be read without waiting on
+/// anything: a regular file, or a link to one. A named pipe, a socket or a
+/// device is not: opening a pipe nothing writes to waits for ever, and the
+/// gate would hold the call past the harness's own timeout (0.29.0; until
+/// then `git apply x.patch`, with `x.patch` made by `mkfifo`, held the hook
+/// until the harness gave up).
+pub fn plain_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file())
+}
+
 /// Is `target` inside `root`?
 ///
 /// Both sides go through `for_compare` so they are always in the same form.

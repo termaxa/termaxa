@@ -963,7 +963,13 @@ fn patched(am: bool, args: &[String], input: Option<&str>, here: &Here, b: &mut 
     }
     let mut readable = Vec::new();
     for f in files {
-        if unreadable(&f) {
+        // A named pipe or a device is read by git when the command runs,
+        // and would hold the gate's own reading until something wrote to
+        // it (`delete::plain_file`).
+        let pipe = (here.known || Path::new(&f).is_absolute())
+            && !crate::delete::plain_file(&here.dir.join(&f))
+            && std::fs::symlink_metadata(here.dir.join(&f)).is_ok();
+        if unreadable(&f) || pipe {
             b.unread.push(f);
         } else if here.known || Path::new(&f).is_absolute() {
             readable.push(f);

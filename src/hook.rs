@@ -1984,7 +1984,7 @@ pub fn run(plugin: bool, hermes: bool) -> Result<()> {
             // The witness goes down before anything that can fail: see
             // witness.rs.
             crate::witness::leave(&buf);
-            decide(&buf)?
+            decide_in_time(&buf)?
         }
     };
     if let Some(r) = &outcome.rendered {
@@ -1999,6 +1999,70 @@ pub fn run(plugin: bool, hermes: bool) -> Result<()> {
         std::process::exit(outcome.exit_code);
     }
     Ok(())
+}
+
+/// How long the hook takes before it answers without a verdict: the
+/// judgement's own end (`words::LONGEST_LINE`) and as long again for the
+/// preview, the copy aside and the record, inside Codex's 15 seconds.
+const LONGEST_HOOK: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// `decide`, answered with a refusal when it has not returned in
+/// `LONGEST_HOOK` (0.29.0). The judgement reads its clock between calls to
+/// the file system, so one call that did not return (a network share that
+/// does not answer, a named pipe nothing writes to) held the hook past the
+/// harness's own timeout, and Codex and Cursor run a command whose hook did
+/// not answer. A receipt after the command ran is left unanswered.
+fn decide_in_time(raw: &str) -> Result<Outcome> {
+    let payload = raw.to_string();
+    match in_time(move || decide(&payload), LONGEST_HOOK) {
+        Some(decided) => decided,
+        None => Ok(late(raw)),
+    }
+}
+
+/// What `work` returns, when it returns within `within`; `None` when it has
+/// not, and it is left to run on a thread of its own until the process
+/// ends.
+fn in_time<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+    within: std::time::Duration,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("termaxa-decide".into())
+        .spawn(move || {
+            let _ = tx.send(work());
+        })
+        .ok()?;
+    rx.recv_timeout(within).ok()
+}
+
+/// The answer to a call the gate could not judge in `LONGEST_HOOK`.
+fn late(raw: &str) -> Outcome {
+    let parsed = parse_input(raw);
+    if parsed.as_ref().is_some_and(|p| p.is_post) {
+        return Outcome {
+            rendered: None,
+            exit_code: 0,
+            audit_seq: None,
+        };
+    }
+    let dialect = parsed.map_or(Dialect::ClaudeCode, |p| p.dialect);
+    Outcome {
+        rendered: Some(render_response(
+            dialect,
+            "deny",
+            &format!(
+                "[termaxa] the check did not finish in {} seconds: a call to the file \
+                 system on this line has not returned (a network share that does not \
+                 answer, a named pipe nothing writes to). Refused rather than left to the \
+                 harness's own timeout.",
+                LONGEST_HOOK.as_secs()
+            ),
+        )),
+        exit_code: 2,
+        audit_seq: None,
+    }
 }
 
 /// A payload the reader could not parse, that nevertheless looks like a
@@ -3058,6 +3122,32 @@ mod tests {
     fn shared_shape_without_tag_defaults_to_claude() {
         let raw = r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#;
         assert_eq!(parse_input(raw).unwrap().dialect, Dialect::ClaudeCode);
+    }
+
+    /// The hook answers within its own time, whatever a call to the file
+    /// system does: a judgement that has not returned is refused, and a
+    /// receipt is left unanswered (`decide_in_time`).
+    #[test]
+    fn a_judgement_that_does_not_return_in_time_is_refused() {
+        let quick = std::time::Duration::from_millis(50);
+        assert_eq!(in_time(|| 2, std::time::Duration::from_secs(5)), Some(2));
+        let stalled = in_time(
+            || std::thread::sleep(std::time::Duration::from_secs(2)),
+            quick,
+        );
+        assert_eq!(stalled, None);
+        let pre = r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git apply x.patch"}}"#;
+        let out = late(pre);
+        assert_eq!(out.exit_code, 2);
+        let said = out.rendered.expect("a refusal is rendered");
+        assert!(
+            said.contains("\"deny\"") && said.contains("did not finish"),
+            "{said}"
+        );
+        let post =
+            r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}"#;
+        let out = late(post);
+        assert_eq!((out.rendered, out.exit_code), (None, 0));
     }
 
     /// Which harness tools PowerShell runs: Claude Code's `PowerShell`,
