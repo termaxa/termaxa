@@ -111,16 +111,16 @@ termaxa report       # "Observed, not enforced": what would have been asked, den
 ### 複合コマンドは、最も危険な部分で判定される
 
 ```console
-$ termaxa check "git status && rm -rf ./build"
-command   git status && rm -rf ./build
+$ termaxa check "git status && rm -rf ./scratch"
+command   git status && rm -rf ./scratch
 decision  deny
 rule      *rm -rf*
-reason    segment 2/2 `rm -rf ./build` — Recursive force delete blocked by default policy.
+reason    segment 2/2 `rm -rf ./scratch` — Recursive force delete blocked by default policy.
 context   destructive flag detected: -rf  ⚠
 
 delete impact
-  target      : /home/dev/proj/build
-  contains    : 1 files across 1 directory
+  target      : /home/dev/proj/scratch
+  contains    : 12 files across 1 directory
   insurance   : copy 1 path(s) to .termaxa/backups before deletion (automatic on run/hook)
 ```
 

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: A way past the gate
+    url: https://github.com/termaxa/termaxa/security/advisories/new
+    about: Report it privately as a security advisory, not as an issue. SECURITY.md says what happens next.
+  - name: A question, or an idea to talk through
+    url: https://github.com/termaxa/termaxa/discussions
+    about: Ask in Discussions.

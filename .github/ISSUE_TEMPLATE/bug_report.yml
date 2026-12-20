@@ -1,0 +1,52 @@
+name: Bug report
+description: Termaxa asked about or refused ordinary work, crashed, or a backup did not come back.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Did Termaxa let a destructive command through?** That is a way past the gate. Please don't file it here: report it privately at https://github.com/termaxa/termaxa/security/advisories/new, as [SECURITY.md](https://github.com/termaxa/termaxa/blob/main/SECURITY.md) describes.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: 'What `termaxa --version` prints.'
+      placeholder: termaxa 0.29.0
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: The operating system and shell, and the agent if one ran the command.
+      placeholder: Windows 11, PowerShell 7, Claude Code
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: The command
+      description: The exact line, as the agent or you ran it.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: answer
+    attributes:
+      label: What Termaxa did
+      description: 'What `termaxa check "<the command>"` prints, or what the hook said in the agent.'
+      render: console
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: policy
+    attributes:
+      label: Your policy changes
+      description: 'Any rules you added or changed in `.termaxa/policy.yaml`. Leave it empty if you use the starter as `termaxa init` wrote it.'
+      render: yaml

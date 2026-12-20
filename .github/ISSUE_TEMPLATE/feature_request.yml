@@ -1,0 +1,21 @@
+name: Feature request
+description: Something Termaxa should judge differently, or do that it doesn't yet.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: work
+    attributes:
+      label: What you are trying to do
+      description: The work, and where Termaxa gets in the way or falls short.
+    validations:
+      required: true
+  - type: textarea
+    id: commands
+    attributes:
+      label: The commands, if any
+      description: Each command line, and what you would want the gate to answer for it.
+      render: shell
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help

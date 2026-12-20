@@ -2,12 +2,12 @@
 name = "termaxa"
 version = "0.29.0"
 edition = "2021"
-description = "A cooperative gate for the shell commands AI coding agents run — command previews, automatic backups, allow/ask/deny policy, and audit logging."
+description = "A Rust hook that stops destructive commands like rm -rf, git reset --hard and DROP TABLE before AI coding agents run them. When one does run, it backs up the files first, so you can undo it. Works with Claude Code, Codex, Cursor, Copilot and Hermes Agent, and judges their file writes too. Not a sandbox."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/termaxa/termaxa"
 homepage = "https://termaxa.com"
 readme = "README.md"
-keywords = ["ai", "agents", "llm", "security", "claude-code"]
+keywords = ["claude-code", "agent-safety", "guardrails", "rollback", "undo"]
 categories = ["command-line-utilities", "development-tools"]
 exclude = ["demos/", "*.tape", "herdr-plugin/"]
 
