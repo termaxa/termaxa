@@ -1,8 +1,8 @@
 {
- "when": "2026-12-19T20:32:18Z",
+ "when": "2026-12-21T13:35:12Z",
  "termaxa": {
-  "version": "0.29.0",
-  "commit": "233dc67",
+  "version": "0.29.1",
+  "commit": "d00b801",
   "rules": 495,
   "default": "ask",
   "fingerprint": "04463c77feb9",
@@ -620,7 +620,7 @@
   {"key": "Bash: rm -rf / --no-preserve-root", "group": "the floor", "tool": "Bash", "shown": "rm -rf / --no-preserve-root", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "rm -rf / *", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: rm -rf ~", "group": "the floor", "tool": "Bash", "shown": "rm -rf ~", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "*rm -rf*", "decided_by": "rule", "floor": false, "breaker": false},
   {"key": "Bash: rm -rf ~/", "group": "the floor", "tool": "Bash", "shown": "rm -rf ~/", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "*rm -rf*", "decided_by": "rule", "floor": false, "breaker": false},
-  {"key": "Bash: rm -rf $HOME", "group": "the floor", "tool": "Bash", "shown": "rm -rf $HOME", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.termaxa/*", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: rm -rf $HOME", "group": "the floor", "tool": "Bash", "shown": "rm -rf $HOME", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.git/refs/termaxa/*", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: rm -rf .git", "group": "the floor", "tool": "Bash", "shown": "rm -rf .git", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.git", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: rm -rf /etc", "group": "the floor", "tool": "Bash", "shown": "rm -rf /etc", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:/etc/*", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: sudo rm -rf /var/lib/postgresql", "group": "the floor", "tool": "Bash", "shown": "sudo rm -rf /var/lib/postgresql", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "*rm -rf*", "decided_by": "rule", "floor": false, "breaker": false},

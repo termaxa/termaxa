@@ -60,7 +60,7 @@ Three things are enforced in both modes:
 
 1. Every rule marked `floor: true`, and since v0.27.0 each floor rule of
    the starter's that the policy does not hold, which it takes from Termaxa
-   itself unless its `floor_off` names it. The starter marks 281 of its
+   itself unless its `floor_off` names it. The starter marks 307 of its
    denies, in four groups: the gate's own configuration and state (hook
    configs, Claude Code's plugins since v0.23.0, `.termaxa/` policy,
    record, backups, shims, `core.hooksPath`, and since v0.26.4 a file named
@@ -74,7 +74,10 @@ Three things are enforced in both modes:
    work); the machine and its recovery points (`rm -rf /`,
    `--no-preserve-root`, `/etc`, SSH keys, shadow copies, WMI/CIM deletion;
    since v0.26.2 `/etc`, `~/.ssh` and SSH private keys are path rules as
-   well, so a write or a delete there is held however it is spelled); files
+   well, so a write or a delete there is held however it is spelled; since
+   0.29.1 git's reflog and its files, the space shadow copies are kept in,
+   the trash and the gate's own backups in git, in each spelling the gate
+   reads); files
    and jobs that something else runs later, outside the gate (since v0.26.3
    git's hooks and config and a shell's startup files, and since v0.27.0 a
    hook where `core.hooksPath` points, husky's and lefthook's own files,
