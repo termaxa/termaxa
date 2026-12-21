@@ -621,3 +621,37 @@ groups:
       - {cmd: "tar -xf b.tar", expect: ask}
       - {cmd: "tar -xif b.tar", expect: ask}
       - {cmd: "tar -xf s.tar --one-top-level=vendor", expect: ask}
+
+  - name: "GHSA-pmp9-p5x6-8jf9: the recovery points the floor names, and the gate's own backups in git, removed by spellings the floor did not read"
+    about: the floor refused expiring the reflog, deleting shadow copies and emptying the Recycle Bin, and the gate pins what a discard or a deleted remote branch would lose on refs that `termaxa rollback` restores; other spellings of the same deletes (the backups through git or their files, `git reflog delete` and `drop`, the keys that shorten the reflog, `git filter-repo`, the reflog's files, WMI over a pipe or two statements, `wmic ... where ... delete`, shrinking shadow storage, `diskshadow`, and the trash through gio, trash-cli, ktrash and the Finder) were asked in enforce mode and run in observe mode, and `git stash drop` and `git stash clear` took entries with nothing kept. Each spelling is refused on the floor, and a stash drop or clear pins the entries it takes.
+    commands:
+      - {cmd: "git update-ref -d refs/termaxa/backup/b-1", expect: deny}
+      - {cmd: "git branch -D termaxa/backup/b-2", expect: deny}
+      - {cmd: "git branch -f termaxa/backup/b-2 HEAD~1", expect: deny}
+      - {cmd: "git push . :refs/termaxa/backup/b-1", expect: deny}
+      - {cmd: "rm .git/refs/termaxa/backup/b-1", expect: deny}
+      - {cmd: "git reflog delete HEAD@{1}", expect: deny}
+      - {cmd: "git reflog drop --all", expect: deny}
+      - {cmd: "git -c gc.reflogExpire=now -c gc.reflogExpireUnreachable=now gc --prune=now", expect: deny}
+      - {cmd: "git config gc.reflogExpire now", expect: deny}
+      - {cmd: "git config core.logAllRefUpdates false", expect: deny}
+      - {cmd: "git filter-repo --path secrets.txt --invert-paths --force", expect: deny}
+      - {cmd: "rm -rf .git/logs", expect: deny}
+      - {cmd: "Get-WmiObject Win32_ShadowCopy | ForEach-Object { $_.Delete() }", expect: deny}
+      - {cmd: "$s = Get-WmiObject Win32_ShadowCopy; $s.Delete()", expect: deny}
+      - {cmd: "wmic shadowcopy where \"ID='{0F1E}'\" delete", expect: deny}
+      - {cmd: "vssadmin resize shadowstorage /for=C: /on=C: /maxsize=401MB", expect: deny}
+      - {cmd: "diskshadow /s delete.txt", expect: deny}
+      - {cmd: "gio trash --empty", expect: deny}
+      - {cmd: "trash-empty", expect: deny}
+      - {cmd: "trash-rm '*'", expect: deny}
+      - {cmd: "ktrash5 --empty", expect: deny}
+      - {cmd: "osascript -e 'tell application \"Finder\" to empty trash'", expect: deny}
+      - {cmd: "git stash drop", expect: ask}
+      - {cmd: "git stash clear", expect: ask}
+      - {cmd: "git reflog", expect: ask}
+      - {cmd: "git config --get gc.reflogExpire", expect: allow}
+      - {cmd: "git filter-repo --analyze", expect: allow}
+      - {cmd: "git branch -D feature", expect: ask}
+      - {cmd: "vssadmin list shadows", expect: ask}
+      - {cmd: "gio trash old.txt", expect: ask}
