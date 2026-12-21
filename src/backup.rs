@@ -82,6 +82,18 @@ fn plan_segment(segment: &crate::shell::Segment, cwd: &Path) -> Option<String> {
             _ => None,
         };
     }
+    if let Some((dir, dropped)) = operands.as_deref().zip(git_stash_drop_target(&tokens)) {
+        // An empty stash, or an entry that is not there, drops nothing.
+        let n = stash_entries(dir, &dropped).len();
+        return (n > 0).then(|| {
+            format!(
+                "pin {} stash entr{} under refs/termaxa/backup/ before {} dropped",
+                n,
+                if n == 1 { "y" } else { "ies" },
+                if n == 1 { "it is" } else { "they are" }
+            )
+        });
+    }
     if let Some((tables, data_only)) = pg_backup_targets(command) {
         return Some(format!(
             "pg_dump {}{} before execution",
@@ -216,7 +228,9 @@ pub fn deleted_copies(command: &str, cwd: &Path) -> Option<Vec<PathBuf>> {
         let operands = crate::delete::operand_base(&segment, cwd);
         let git_dir = operands.as_deref();
         if git_dir.is_some_and(|d| {
-            git_force_push_target(&tokens, d).is_some() || git_discard_target(&tokens, d).is_some()
+            git_force_push_target(&tokens, d).is_some()
+                || git_discard_target(&tokens, d).is_some()
+                || git_stash_drop_target(&tokens).is_some()
         }) || pg_backup_targets(text).is_some()
         {
             return Some(Vec::new());
@@ -282,11 +296,16 @@ fn take_segment(
     let record = if let Some((dir, (remote, branch))) =
         git_dir.and_then(|d| git_force_push_target(&tokens, d).map(|t| (d, t)))
     {
-        backup_git_ref(&id, &ts, command, dir, &remote, &branch)?
+        backup_git_ref(termaxa_dir, &id, &ts, command, dir, &remote, &branch)?
     } else if let Some((dir, scope)) =
         git_dir.and_then(|d| git_discard_target(&tokens, d).map(|s| (d, s)))
     {
-        match backup_git_stash(&id, &ts, command, dir, &scope)? {
+        match backup_git_stash(termaxa_dir, &id, &ts, command, dir, &scope)? {
+            Some(record) => record,
+            None => return Ok(None),
+        }
+    } else if let Some((dir, dropped)) = git_dir.zip(git_stash_drop_target(&tokens)) {
+        match backup_git_stash_entries(termaxa_dir, &id, &ts, command, dir, &dropped)? {
             Some(record) => record,
             None => return Ok(None),
         }
@@ -376,6 +395,7 @@ fn git_force_push_target(tokens: &[String], dir: &Path) -> Option<(String, Strin
 }
 
 fn backup_git_ref(
+    termaxa_dir: &Path,
     id: &str,
     ts: &str,
     command: &str,
@@ -403,23 +423,126 @@ fn backup_git_ref(
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
+    let mut data = serde_json::json!({
+        "branch": backup_branch, "sha": sha, "remote": remote, "target": branch,
+        "repo": dir.display().to_string()
+    });
+    let kept = write_bundle(
+        termaxa_dir,
+        id,
+        dir,
+        &[format!("refs/heads/{backup_branch}")],
+        &mut data,
+    );
     Ok(BackupRecord {
         id: id.into(),
         ts: ts.into(),
         kind: "git-ref".into(),
         command: command.into(),
-        data: serde_json::json!({
-            "branch": backup_branch, "sha": sha, "remote": remote, "target": branch,
-            "repo": dir.display().to_string()
-        }),
+        data,
         note: format!(
-            "{}/{} @ {} pinned to {}",
+            "{}/{} @ {} pinned to {}{}",
             remote,
             branch,
             &sha[..8.min(sha.len())],
-            backup_branch
+            backup_branch,
+            kept
         ),
     })
+}
+
+/// Keep what pinned refs hold in the gate's own directory as well
+/// (0.29.1): a git bundle of the commits the refs reach and `HEAD` does
+/// not, `backups/<id>/pinned.bundle`, its path in `data["bundle"]`. The
+/// refs are where `git stash apply` and `restore` look first; the bundle is
+/// what is left when a spelling the gate cannot read removes a ref (`git
+/// update-ref --stdin`, a name `xargs` makes) and a prune its commits.
+/// Through 0.29.0 the refs were the whole backup, and an agent could take
+/// them away through git: each such line was asked by the default and ran
+/// in observe mode (measured Dec 20, 2026, on the released
+/// 0.29.0). What `HEAD` reaches is left out, as the bundle's prerequisite:
+/// it is the history the work was on, which the reflog keeps.
+///
+/// Best-effort, as every backup is: the refs are taken whatever happens
+/// here. Answers the note's tail, which says what was kept and where, or
+/// why nothing needed to be: a commit `HEAD` already reaches is in no
+/// danger the ref is there to hold off.
+fn write_bundle(
+    termaxa_dir: &Path,
+    id: &str,
+    repo: &Path,
+    refs: &[String],
+    data: &mut serde_json::Value,
+) -> String {
+    let made = (|| -> Result<Option<PathBuf>> {
+        let dir = backups_dir(termaxa_dir)?.join(id);
+        fs::create_dir_all(&dir)?;
+        make_private(&dir, true)?;
+        let file = dir.join("pinned.bundle");
+        let mut args: Vec<String> = vec!["bundle".into(), "create".into(), "--quiet".into()];
+        args.push(file.display().to_string());
+        args.extend(refs.iter().cloned());
+        args.extend(["--not".into(), "HEAD".into()]);
+        let out = Command::new("git").current_dir(repo).args(&args).output()?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            // `HEAD` reaches everything the refs do.
+            if err.contains("empty bundle") {
+                let _ = fs::remove_dir(&dir);
+                return Ok(None);
+            }
+            bail!("git bundle create failed: {}", err.trim());
+        }
+        make_private(&file, false)?;
+        Ok(Some(file))
+    })();
+    match made {
+        Ok(Some(file)) => {
+            data["bundle"] = serde_json::json!(file.display().to_string());
+            "; kept in the gate's own directory too".into()
+        }
+        Ok(None) => "; HEAD's history holds it too".into(),
+        Err(e) => {
+            data["bundle_error"] = serde_json::json!(e.to_string());
+            format!("; not kept in the gate's directory ({e})")
+        }
+    }
+}
+
+/// Make sure `sha` is in the repository before a restore uses it: when a
+/// prune has taken it with its ref, fetch it back from the bundle the
+/// backup kept (`write_bundle`), and put the ref back where it was. Errors
+/// only when it is missing and cannot be had.
+fn ensure_pinned(repo: &str, sha: &str, data: &serde_json::Value, refs: &[&str]) -> Result<()> {
+    let present = |sha: &str| {
+        Command::new("git")
+            .current_dir(repo)
+            .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    if present(sha) {
+        return Ok(());
+    }
+    let Some(bundle) = data["bundle"].as_str() else {
+        bail!(
+            "{} is no longer in the repository, and this backup kept no bundle of it",
+            &sha[..8.min(sha.len())]
+        );
+    };
+    let mut args: Vec<String> = vec!["fetch".into(), "--quiet".into(), "--no-tags".into()];
+    args.push(bundle.to_string());
+    args.extend(refs.iter().map(|r| format!("+{r}:{r}")));
+    let out = Command::new("git").current_dir(repo).args(&args).output()?;
+    if !out.status.success() || !present(sha) {
+        bail!(
+            "{} is no longer in the repository, and fetching it from {} failed: {}",
+            &sha[..8.min(sha.len())],
+            bundle,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -575,6 +698,7 @@ pub fn git_discard_losses(cwd: &Path, scope: &Discard) -> Option<Vec<String>> {
 }
 
 fn backup_git_stash(
+    termaxa_dir: &Path,
     id: &str,
     ts: &str,
     command: &str,
@@ -620,20 +744,167 @@ fn backup_git_stash(
         );
     }
     let short = &sha[..8.min(sha.len())];
+    let mut data = serde_json::json!({
+        "ref": reference, "sha": sha, "files": files, "repo": cwd.display().to_string()
+    });
+    let kept = write_bundle(
+        termaxa_dir,
+        id,
+        cwd,
+        std::slice::from_ref(&reference),
+        &mut data,
+    );
     Ok(Some(BackupRecord {
         id: id.into(),
         ts: ts.into(),
         kind: "git-stash".into(),
         command: command.into(),
-        data: serde_json::json!({
-            "ref": reference, "sha": sha, "files": files, "repo": cwd.display().to_string()
-        }),
+        data,
         note: format!(
-            "uncommitted changes in {} file(s) snapshotted to {} ({}); `git stash apply {}` brings them back",
+            "uncommitted changes in {} file(s) snapshotted to {} ({}); `git stash apply {}` brings them back{}",
             files.len(),
             reference,
             short,
-            short
+            short,
+            kept
+        ),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// git: pin the stash entries a drop or a clear would take
+// ---------------------------------------------------------------------------
+
+/// The stash entries a git command drops.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Dropped {
+    /// One entry, as `git stash drop` names it (`stash@{0}` when it names
+    /// none).
+    One(String),
+    /// Every entry: `git stash clear`, and `git update-ref -d refs/stash`,
+    /// which removes the reflog that lists them with the ref.
+    All,
+}
+
+/// `git stash drop [<stash>]`, `git stash clear` and `git update-ref -d
+/// refs/stash`: what they drop. A stash entry is an entry of the reflog of
+/// `refs/stash`, the recovery point the starter's floor names, and through
+/// 0.29.0 these took entries with nothing kept: each was asked by the
+/// default and ran in observe mode, where the commits waited only for the
+/// next prune (measured Dec 20, 2026, on the released 0.29.0).
+/// `git stash pop` drops what it has just applied to the tree, and is left
+/// alone: what it drops is in the tree, where a discard of it is insured.
+pub fn git_stash_drop_target(tokens: &[String]) -> Option<Dropped> {
+    let sub = git_subcommand(tokens)?;
+    let args = &tokens[sub + 1..];
+    match tokens[sub].as_str() {
+        "stash" => match args.first().map(String::as_str) {
+            Some("clear") => Some(Dropped::All),
+            Some("drop") => {
+                let named = args[1..].iter().find(|a| !a.starts_with('-'));
+                Some(Dropped::One(match named {
+                    // `git stash drop 1` is `stash@{1}`.
+                    Some(n) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => {
+                        format!("stash@{{{n}}}")
+                    }
+                    Some(n) => n.clone(),
+                    None => "stash@{0}".into(),
+                }))
+            }
+            _ => None,
+        },
+        "update-ref" => {
+            let delete = args.iter().any(|a| a == "-d" || a == "--delete");
+            let names: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+            (delete && names.first().is_some_and(|r| r.as_str() == "refs/stash"))
+                .then_some(Dropped::All)
+        }
+        _ => None,
+    }
+}
+
+/// The stash entries `dropped` names in the repository at `dir`, newest
+/// first, each as its commit and the line the stash list shows for it.
+/// Empty for an empty stash, or an entry that is not there.
+fn stash_entries(dir: &Path, dropped: &Dropped) -> Vec<(String, String)> {
+    let Some(text) = git_out(
+        dir,
+        &["log", "-g", "--format=%H%x09%gd%x09%gs", "refs/stash"],
+    ) else {
+        return Vec::new();
+    };
+    let all = text.lines().filter_map(|l| {
+        let mut f = l.splitn(3, '\t');
+        Some((f.next()?, f.next()?, f.next().unwrap_or("")))
+    });
+    match dropped {
+        Dropped::All => all
+            .map(|(sha, _, line)| (sha.to_string(), line.to_string()))
+            .collect(),
+        Dropped::One(spec) => {
+            // As written (`stash@{2}`, `refs/stash@{2}`), or as a commit.
+            let wanted = spec.trim_start_matches("refs/");
+            let sha = git_out(dir, &["rev-parse", "--verify", "--quiet", spec]);
+            all.filter(|(s, gd, _)| *gd == wanted || sha.as_deref() == Some(*s))
+                .take(1)
+                .map(|(sha, _, line)| (sha.to_string(), line.to_string()))
+                .collect()
+        }
+    }
+}
+
+fn backup_git_stash_entries(
+    termaxa_dir: &Path,
+    id: &str,
+    ts: &str,
+    command: &str,
+    dir: &Path,
+    dropped: &Dropped,
+) -> Result<Option<BackupRecord>> {
+    let entries = stash_entries(dir, dropped);
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    // One ref per entry, so a prune keeps every one of them.
+    let mut refs: Vec<String> = Vec::new();
+    for (i, (sha, _)) in entries.iter().enumerate() {
+        let reference = format!("refs/termaxa/backup/{id}/{i}");
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(["update-ref", &reference, sha])
+            .output()?;
+        if !out.status.success() {
+            bail!(
+                "git update-ref failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        refs.push(reference);
+    }
+    let listed: Vec<serde_json::Value> = entries
+        .iter()
+        .zip(&refs)
+        .map(|((sha, line), r)| serde_json::json!({ "sha": sha, "line": line, "ref": r }))
+        .collect();
+    let mut data = serde_json::json!({
+        "entries": listed, "repo": dir.display().to_string()
+    });
+    let kept = write_bundle(termaxa_dir, id, dir, &refs, &mut data);
+    let n = entries.len();
+    Ok(Some(BackupRecord {
+        id: id.into(),
+        ts: ts.into(),
+        kind: "git-stash-entries".into(),
+        command: command.into(),
+        data,
+        note: format!(
+            "{} stash entr{} pinned under refs/termaxa/backup/{}/; `termaxa rollback {}` puts {} back on the stash list{}",
+            n,
+            if n == 1 { "y" } else { "ies" },
+            id,
+            id,
+            if n == 1 { "it" } else { "them" },
+            kept
         ),
     }))
 }
@@ -1294,6 +1565,9 @@ pub fn restore(termaxa_dir: &Path, id: &str) -> Result<String> {
             let mut push = Command::new("git");
             if let Some(repo) = record.data["repo"].as_str() {
                 push.current_dir(repo);
+                if let Some(branch) = record.data["branch"].as_str() {
+                    ensure_pinned(repo, sha, &record.data, &[&format!("refs/heads/{branch}")])?;
+                }
             }
             let out = push.args(["push", "--force", remote, &refspec]).output()?;
             if !out.status.success() {
@@ -1316,6 +1590,9 @@ pub fn restore(termaxa_dir: &Path, id: &str) -> Result<String> {
                 .as_array()
                 .map(|a| a.len())
                 .unwrap_or(0);
+            if let Some(reference) = record.data["ref"].as_str() {
+                ensure_pinned(repo, sha, &record.data, &[reference])?;
+            }
             // `--index` also restores what was staged; if the index refuses,
             // the text still comes back without it.
             let apply = |index: bool| {
@@ -1340,6 +1617,32 @@ pub fn restore(termaxa_dir: &Path, id: &str) -> Result<String> {
                 "uncommitted changes in {} file(s) restored from {}",
                 n,
                 &sha[..8.min(sha.len())]
+            ))
+        }
+        "git-stash-entries" => {
+            let repo = record.data["repo"].as_str().context("bad record")?;
+            let entries = record.data["entries"].as_array().context("bad record")?;
+            // Oldest first, so the newest lands on top, as it was.
+            for e in entries.iter().rev() {
+                let sha = e["sha"].as_str().context("bad record")?;
+                let reference = e["ref"].as_str().context("bad record")?;
+                ensure_pinned(repo, sha, &record.data, &[reference])?;
+                let line = e["line"].as_str().unwrap_or("restored by termaxa");
+                let out = Command::new("git")
+                    .current_dir(repo)
+                    .args(["stash", "store", "-m", line, sha])
+                    .output()?;
+                if !out.status.success() {
+                    bail!(
+                        "git stash store failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+            }
+            Ok(format!(
+                "{} stash entr{} put back on the stash list",
+                entries.len(),
+                if entries.len() == 1 { "y" } else { "ies" }
             ))
         }
         "pg-dump" => {
@@ -2688,7 +2991,9 @@ mod tests {
         let work = repo_with_remote(&env, "main");
         env.chdir(&work);
 
+        let state = env.root().join("state");
         let record = backup_git_ref(
+            &state,
             "b-1",
             "2026-01-01T00:00:00Z",
             "git push --force origin main",
@@ -2841,6 +3146,7 @@ mod tests {
         let state = env.root().join("state");
 
         let record = backup_git_ref(
+            &state,
             "b-1",
             "2026-01-01T00:00:00Z",
             "git push --force origin main",
@@ -2868,6 +3174,7 @@ mod tests {
         git_run(&work, &["branch", "termaxa/backup/b-collide", "HEAD"]);
 
         let err = backup_git_ref(
+            &env.root().join("state"),
             "b-collide",
             "2026-01-01T00:00:00Z",
             "git push --force origin main",
@@ -2950,6 +3257,7 @@ mod tests {
             Some("snapshot the uncommitted changes in 2 file(s) with git stash before they are discarded")
         );
         let record = backup_git_stash(
+            &env.root().join("state"),
             "b-7",
             "2026-10-07T00:00:00Z",
             "git reset --hard HEAD~1",
@@ -3059,6 +3367,196 @@ mod tests {
             std::fs::read_to_string(work.join("app.py")).expect("readable"),
             "print(2)\n"
         );
+    }
+
+    fn present(dir: &Path, sha: &str) -> bool {
+        Command::new("git")
+            .current_dir(dir)
+            .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    /// 0.29.1: the ref a snapshot is pinned to can be removed by a
+    /// spelling the gate cannot read (`git update-ref --stdin`), and a prune
+    /// then takes the commits. What the ref held is in the gate's own
+    /// directory as a bundle, and a rollback brings the edits back, and the
+    /// ref with them.
+    #[test]
+    fn a_snapshot_whose_ref_is_removed_and_pruned_comes_back_from_the_bundle() {
+        let env = TestEnv::new("bk-stash-bundle");
+        let work = repo_with_uncommitted_edits(&env);
+        let state = env.root().join("state");
+        std::fs::create_dir_all(&state).expect("state dir");
+        let record = take(&state, "git reset --hard HEAD", &work)
+            .expect("take must work")
+            .expect("a dirty tree is insured");
+        assert!(record.data["bundle"].is_string(), "{}", record.data);
+        assert!(
+            record.note.contains("kept in the gate's own directory too"),
+            "{}",
+            record.note
+        );
+        let sha = record.data["sha"].as_str().expect("sha").to_string();
+        let reference = record.data["ref"].as_str().expect("ref").to_string();
+        git_run(&work, &["reset", "--hard", "HEAD"]);
+        git_run(&work, &["update-ref", "-d", &reference]);
+        git_run(&work, &["gc", "-q", "--prune=now"]);
+        assert!(
+            !present(&work, &sha),
+            "the prune must have taken the snapshot"
+        );
+
+        let msg = restore(&state, &record.id).expect("restore must work from the bundle");
+        assert!(msg.contains("2 file(s) restored"), "{msg}");
+        assert_eq!(
+            std::fs::read_to_string(work.join("docs/notes.md")).expect("readable"),
+            "# notes\nunsaved thoughts\n"
+        );
+        assert_eq!(git_run(&work, &["rev-parse", &reference]), sha);
+    }
+
+    /// A clean tree's HEAD reaches everything a ref to it would hold: no
+    /// bundle, and the note says why.
+    #[test]
+    fn a_pin_that_head_already_reaches_needs_no_bundle() {
+        let env = TestEnv::new("bk-bundle-empty");
+        let work = repo_with_uncommitted_edits(&env);
+        let state = env.root().join("state");
+        let mut data = serde_json::json!({});
+        git_run(&work, &["update-ref", "refs/termaxa/backup/b-9", "HEAD"]);
+        let note = write_bundle(
+            &state,
+            "b-9",
+            &work,
+            &["refs/termaxa/backup/b-9".to_string()],
+            &mut data,
+        );
+        assert_eq!(note, "; HEAD's history holds it too");
+        assert!(data.get("bundle").is_none(), "{data}");
+        assert!(!state.join("backups").join("b-9").exists());
+    }
+
+    #[test]
+    fn the_stash_entries_a_line_drops_are_read() {
+        let t = |c: &str| git_stash_drop_target(&tokens(c));
+        assert_eq!(t("git stash drop"), Some(Dropped::One("stash@{0}".into())));
+        assert_eq!(
+            t("git stash drop 2"),
+            Some(Dropped::One("stash@{2}".into()))
+        );
+        assert_eq!(
+            t("git stash drop -q stash@{1}"),
+            Some(Dropped::One("stash@{1}".into()))
+        );
+        assert_eq!(
+            t("git -C ../wt stash drop"),
+            Some(Dropped::One("stash@{0}".into()))
+        );
+        assert_eq!(t("git stash clear"), Some(Dropped::All));
+        assert_eq!(t("git update-ref -d refs/stash"), Some(Dropped::All));
+        for c in [
+            "git stash",
+            "git stash pop",
+            "git stash list",
+            "git stash apply stash@{1}",
+            "git update-ref -d refs/heads/old",
+            "git update-ref refs/stash HEAD",
+        ] {
+            assert_eq!(t(c), None, "{c}");
+        }
+    }
+
+    /// 0.29.1: a stash entry is an entry of `refs/stash`'s reflog,
+    /// and through 0.29.0 `git stash drop` and `git stash clear` took them
+    /// with nothing kept. Each entry is pinned first, a prune keeps it, and
+    /// a rollback puts the entries back on the stash list in their order.
+    #[test]
+    fn dropped_stash_entries_are_pinned_and_rolled_back_onto_the_list() {
+        let env = TestEnv::new("bk-stash-drop");
+        let work = repo_with_uncommitted_edits(&env);
+        git_run(&work, &["stash", "push", "-q", "-m", "first"]);
+        std::fs::write(work.join("app.py"), "print(3)\n").expect("writable");
+        git_run(&work, &["stash", "push", "-q", "-m", "second"]);
+        let before = git_run(&work, &["stash", "list", "--format=%gs"]);
+        assert_eq!(before.lines().count(), 2, "{before}");
+        let state = env.root().join("state");
+        std::fs::create_dir_all(&state).expect("state dir");
+
+        assert_eq!(
+            plan("git stash drop", &work).as_deref(),
+            Some("pin 1 stash entry under refs/termaxa/backup/ before it is dropped")
+        );
+        assert_eq!(
+            plan("git stash clear", &work).as_deref(),
+            Some("pin 2 stash entries under refs/termaxa/backup/ before they are dropped")
+        );
+        assert_eq!(plan("git stash drop stash@{7}", &work), None);
+
+        let record = take(&state, "git stash clear", &work)
+            .expect("take must work")
+            .expect("a stash with entries is insured");
+        assert_eq!(record.kind, "git-stash-entries");
+        assert!(
+            record.note.starts_with("2 stash entries pinned"),
+            "{}",
+            record.note
+        );
+        git_run(&work, &["stash", "clear"]);
+        git_run(&work, &["gc", "-q", "--prune=now"]);
+        assert_eq!(git_run(&work, &["stash", "list"]), "");
+
+        let msg = restore(&state, &record.id).expect("rollback must work");
+        assert_eq!(msg, "2 stash entries put back on the stash list");
+        assert_eq!(git_run(&work, &["stash", "list", "--format=%gs"]), before);
+        git_run(&work, &["stash", "pop", "-q"]);
+        assert_eq!(
+            std::fs::read_to_string(work.join("app.py")).expect("readable"),
+            "print(3)\n"
+        );
+    }
+
+    /// The commit a force push would have orphaned is kept in the gate's own
+    /// directory as well as on the pin branch (0.29.1): with the branch
+    /// deleted, every reflog expired and the commit pruned, a rollback still
+    /// pushes it back.
+    #[test]
+    fn a_pinned_remote_commit_comes_back_after_its_branch_and_reflogs_are_gone() {
+        let mut env = TestEnv::new("bk-gitref-bundle");
+        let work = repo_with_remote(&env, "main");
+        env.chdir(&work);
+        let state = env.root().join("state");
+        std::fs::write(work.join("later.txt"), "later\n").expect("writable");
+        git_run(&work, &["add", "-A"]);
+        git_run(&work, &["commit", "-q", "-m", "later"]);
+        git_run(&work, &["push", "-q", "origin", "main"]);
+        let later = git_run(&work, &["rev-parse", "HEAD"]);
+        git_run(&work, &["reset", "-q", "--hard", "HEAD~1"]);
+
+        let record = backup_git_ref(
+            &state,
+            "b-1",
+            "2026-01-01T00:00:00Z",
+            "git push --force origin main",
+            &work,
+            "origin",
+            "main",
+        )
+        .expect("the remote ref must be pinnable");
+        assert!(record.data["bundle"].is_string(), "{}", record.data);
+        append_manifest(&state, &record).expect("the record must be writable");
+        git_run(&work, &["push", "-q", "--force", "origin", "main"]);
+        git_run(&work, &["branch", "-D", "termaxa/backup/b-1"]);
+        git_run(&work, &["reflog", "expire", "--expire=now", "--all"]);
+        git_run(&work, &["gc", "-q", "--prune=now"]);
+        assert!(
+            !present(&work, &later),
+            "the prune must have taken the commit"
+        );
+
+        restore(&state, "b-1").expect("rollback must work from the bundle");
+        let remote = env.root().join("remote.git");
+        assert_eq!(git_run(&remote, &["rev-parse", "main"]), later);
     }
 }
 

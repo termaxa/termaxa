@@ -1192,6 +1192,7 @@ fn tree_contents(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
                     None => {
                         undone_by_git(&tokens[at..], &ctx, &mut budget, &mut out);
                         brought_by_git(&seg, &tokens[at..], &ctx, &mut out);
+                        pins_moved_by_git(&tokens[at..], &ctx, &mut out);
                     }
                 }
             }
@@ -2204,6 +2205,292 @@ fn brought_by_git(
             appends: false,
             shown_as: None,
         });
+    }
+}
+
+/// The gate's own backups in git that a git command removes or writes over
+/// (0.29.1), each as the file git keeps it in below the repository's git
+/// directory: `refs/termaxa/backup/<id>`, the uncommitted changes a discard
+/// would have thrown away (`backup::backup_git_stash`), and the branch
+/// `termaxa/backup/<id>`, the commit a force push or a deleted remote
+/// branch would have left (`backup::backup_git_ref`). The floor's path
+/// rules name both files, so `git update-ref -d refs/termaxa/backup/b-1`
+/// meets the rule that `rm .git/refs/termaxa/backup/b-1` meets. Through
+/// 0.29.0 none of these was read: each was asked by the default and ran in
+/// observe mode (measured Dec 20, 2026, on the released 0.29.0).
+///
+/// Only a ref that is one of the backups is reported; deleting or moving
+/// any other ref is judged as before. A ref the line names on standard
+/// input (`git update-ref --stdin`) or through a word the gate cannot read
+/// is not reported: what the backup holds is kept in the gate's own
+/// directory too (`backup::write_bundle`), so such a spelling loses the ref
+/// and nothing it held.
+fn pins_moved_by_git(tokens: &[String], ctx: &EvalContext, out: &mut Vec<ResolvedTarget>) {
+    let plain = delete::git_without_global_options(tokens).unwrap_or_else(|| tokens.to_vec());
+    let Some(verb) = plain.get(1).map(|v| v.to_ascii_lowercase()) else {
+        return;
+    };
+    let args = plain.get(2..).unwrap_or(&[]);
+    let moved: Vec<(String, TargetRole)> = git_ref_moves(&verb, args)
+        .into_iter()
+        .filter(|(r, _)| is_gate_pin(r))
+        .collect();
+    if moved.is_empty() {
+        return;
+    }
+    let dir = ctx
+        .cwd_known
+        .then(|| crate::gitread::refs_dir(&ctx.cwd))
+        .flatten();
+    for (refname, role) in moved {
+        match &dir {
+            Some(d) => out.push(inside(below(d, &refname), role)),
+            // Where the repository is cannot be read: the ref's file is
+            // still `.git/<ref>` below it, an end the floor's patterns name.
+            None => out.push(target(&format!(".git/{refname}"), role, ctx)),
+        }
+    }
+}
+
+/// Is `refname` one of the gate's own backups, or the directory that holds
+/// them? Without regard to case: on a file system that ignores it, as
+/// macOS's and Windows' do by default, `refs/Termaxa/backup/b-1` is the
+/// same file.
+fn is_gate_pin(refname: &str) -> bool {
+    let r = refname.to_ascii_lowercase();
+    ["refs/termaxa", "refs/heads/termaxa/backup"]
+        .iter()
+        .any(|p| r == *p || r.starts_with(&format!("{p}/")))
+}
+
+/// The refs a git command removes (`Removed`) or writes over
+/// (`Destination`), by their full names, as its words name them. Creating
+/// a ref that does not exist yet is left out: git refuses to create one
+/// that does, unless it is told to force.
+///
+/// HAND-WALKED (#56) from git 2.52's manuals: `update-ref` (`-d` and a ref,
+/// or a ref and a value; `-m` takes a word; `--stdin` reads its refs from
+/// standard input, which is not read); `branch` (`-d`, `-D`, `--delete`;
+/// `-f` and `--force` with a name; `-m`, `-M`, `--move`, `-c`, `-C`,
+/// `--copy` with one name or two; alone or in a cluster; `-r` names
+/// remote-tracking branches; `-u`, `--set-upstream-to`, `--format`,
+/// `--sort`, `--points-at`, `--contains`, `--no-contains`, `--merged` and
+/// `--no-merged` take a word); `checkout -B`, `switch -C` and
+/// `--force-create`, `worktree add -B`; `symbolic-ref` (a name and a ref,
+/// or `-d` and a name; `-m` takes a word); `push .` (`:dst`, `--delete`,
+/// `src:dst`, `+src:dst`); and `fetch` into a ref (`src:dst`), with a
+/// pattern on the destination side under `--prune` or `-p` removing the
+/// refs the pattern covers. A destination without `refs/` is a branch.
+fn git_ref_moves(verb: &str, args: &[String]) -> Vec<(String, TargetRole)> {
+    let full = |name: &str| -> String {
+        if name.starts_with("refs/") {
+            name.to_string()
+        } else {
+            format!("refs/heads/{name}")
+        }
+    };
+    // The word after the option `flags` names, as `-B name` or `-Bname`,
+    // or `--force-create=name`.
+    let named_by = |flags: &[&str], long: &[&str]| -> Option<String> {
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i].as_str();
+            if let Some(v) = long.iter().find_map(|l| a.strip_prefix(&format!("{l}="))) {
+                return Some(v.to_string());
+            }
+            if flags.contains(&a) || long.contains(&a) {
+                return args.get(i + 1).cloned();
+            }
+            if let Some(f) = flags
+                .iter()
+                .find(|f| f.len() == 2 && a.len() > 2 && a.starts_with('-') && !a.starts_with("--"))
+            {
+                let c = f.chars().nth(1).unwrap_or('-');
+                if let Some(at) = a[1..].find(c) {
+                    let rest = &a[at + 2..];
+                    return if rest.is_empty() {
+                        args.get(i + 1).cloned()
+                    } else {
+                        Some(rest.to_string())
+                    };
+                }
+            }
+            i += 1;
+        }
+        None
+    };
+    match verb {
+        "update-ref" => {
+            let mut delete = false;
+            let mut names: Vec<&str> = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i].as_str();
+                match a {
+                    "-m" => i += 1,
+                    "-d" | "--delete" => delete = true,
+                    "--stdin" => return Vec::new(),
+                    "--" => {
+                        names.extend(args[i + 1..].iter().map(String::as_str));
+                        break;
+                    }
+                    _ if a.starts_with('-') => {}
+                    _ => names.push(a),
+                }
+                i += 1;
+            }
+            match (names.first(), delete) {
+                (Some(r), true) => vec![(r.to_string(), TargetRole::Removed)],
+                (Some(r), false) if names.len() >= 2 => {
+                    vec![(r.to_string(), TargetRole::Destination)]
+                }
+                _ => Vec::new(),
+            }
+        }
+        "branch" => {
+            let (mut delete, mut force, mut moving, mut copying, mut remote) =
+                (false, false, false, false, false);
+            let mut names: Vec<&str> = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i].as_str();
+                match a {
+                    "--delete" => delete = true,
+                    "--force" => force = true,
+                    "--move" => moving = true,
+                    "--copy" => copying = true,
+                    "--remotes" => remote = true,
+                    "-u" | "--set-upstream-to" | "--format" | "--sort" | "--points-at"
+                    | "--contains" | "--no-contains" | "--merged" | "--no-merged" => i += 1,
+                    "--" => {
+                        names.extend(args[i + 1..].iter().map(String::as_str));
+                        break;
+                    }
+                    _ if a.starts_with("--") => {}
+                    _ if a.starts_with('-') && a.len() > 1 => {
+                        for c in a[1..].chars() {
+                            match c {
+                                'd' => delete = true,
+                                'D' => (delete, force) = (true, true),
+                                'f' => force = true,
+                                'm' => moving = true,
+                                'M' => (moving, force) = (true, true),
+                                'c' => copying = true,
+                                'C' => (copying, force) = (true, true),
+                                'r' => remote = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => names.push(a),
+                }
+                i += 1;
+            }
+            if remote {
+                return Vec::new();
+            }
+            if delete {
+                return names
+                    .iter()
+                    .map(|n| (full(n), TargetRole::Removed))
+                    .collect();
+            }
+            match (moving, copying, names.as_slice()) {
+                (true, _, [old, new]) => vec![
+                    (full(old), TargetRole::Removed),
+                    (full(new), TargetRole::Destination),
+                ],
+                (_, true, [_, new]) | (true, _, [new]) | (_, true, [new]) => {
+                    vec![(full(new), TargetRole::Destination)]
+                }
+                (false, false, [name, ..]) if force => {
+                    vec![(full(name), TargetRole::Destination)]
+                }
+                _ => Vec::new(),
+            }
+        }
+        "checkout" => named_by(&["-B"], &[])
+            .map(|n| vec![(full(&n), TargetRole::Destination)])
+            .unwrap_or_default(),
+        "switch" => named_by(&["-C"], &["--force-create"])
+            .map(|n| vec![(full(&n), TargetRole::Destination)])
+            .unwrap_or_default(),
+        "worktree" if args.first().map(String::as_str) == Some("add") => named_by(&["-B"], &[])
+            .map(|n| vec![(full(&n), TargetRole::Destination)])
+            .unwrap_or_default(),
+        "symbolic-ref" => {
+            let mut delete = false;
+            let mut names: Vec<&str> = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i].as_str();
+                match a {
+                    "-m" => i += 1,
+                    "-d" | "--delete" => delete = true,
+                    _ if a.starts_with('-') => {}
+                    _ => names.push(a),
+                }
+                i += 1;
+            }
+            match (names.as_slice(), delete) {
+                ([name, ..], true) => vec![(name.to_string(), TargetRole::Removed)],
+                ([name, _, ..], false) => vec![(name.to_string(), TargetRole::Destination)],
+                _ => Vec::new(),
+            }
+        }
+        "push" | "fetch" => {
+            let (mut delete, mut prune) = (false, false);
+            let mut words: Vec<&str> = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i].as_str();
+                match a {
+                    "--delete" | "-d" if verb == "push" => delete = true,
+                    "--prune" | "-p" if verb == "fetch" => prune = true,
+                    "-o" | "--push-option" | "--server-option" | "--repo" | "--receive-pack"
+                    | "--exec" | "--upload-pack" | "--depth" | "--deepen" | "--shallow-since"
+                    | "--shallow-exclude" | "--refmap" | "-j" | "--jobs" | "--negotiation-tip"
+                    | "--filter" => i += 1,
+                    _ if a.starts_with('-') => {}
+                    _ => words.push(a),
+                }
+                i += 1;
+            }
+            let Some((remote, specs)) = words.split_first() else {
+                return Vec::new();
+            };
+            // A push changes this repository's refs only when it pushes to
+            // this repository; a fetch writes them from wherever it fetches.
+            if verb == "push" && !matches!(*remote, "." | "./") {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            for spec in specs {
+                let spec = spec.trim_start_matches('+');
+                match spec.split_once(':') {
+                    Some((_, "")) => {}
+                    Some(("", dst)) if verb == "push" => out.push((full(dst), TargetRole::Removed)),
+                    Some((_, dst)) => match dst.strip_suffix('*') {
+                        // A pattern takes, under a prune, every ref below
+                        // it that the other side does not have: the
+                        // backups, which are this repository's alone.
+                        Some(stem) if prune => {
+                            for held in ["refs/termaxa", "refs/heads/termaxa/backup"] {
+                                if held.starts_with(stem) || stem.starts_with(&format!("{held}/")) {
+                                    out.push((held.to_string(), TargetRole::Removed));
+                                }
+                            }
+                        }
+                        Some(_) => {}
+                        None => out.push((full(dst), TargetRole::Destination)),
+                    },
+                    None if delete => out.push((full(spec), TargetRole::Removed)),
+                    None => {}
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -9092,5 +9379,192 @@ mod through_directory_tests {
                 "{line}: {found:?}"
             );
         }
+    }
+}
+
+/// The gate's own backups in git, as the git commands that remove or write
+/// over them name them (0.29.1).
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+    use crate::testutil::TempTree;
+
+    fn moves(line: &str) -> Vec<(String, TargetRole)> {
+        let words: Vec<String> = line.split_whitespace().map(String::from).collect();
+        let plain = delete::git_without_global_options(&words).unwrap_or(words);
+        git_ref_moves(&plain[1].to_ascii_lowercase(), &plain[2..])
+    }
+
+    #[test]
+    fn the_refs_a_git_command_removes_or_writes_over_are_read_from_its_words() {
+        use TargetRole::{Destination as W, Removed as R};
+        let pin = "refs/termaxa/backup/b-1".to_string();
+        let branch = "refs/heads/termaxa/backup/b-2".to_string();
+        for (line, want) in [
+            (
+                "git update-ref -d refs/termaxa/backup/b-1",
+                vec![(pin.clone(), R)],
+            ),
+            (
+                "git update-ref --delete refs/termaxa/backup/b-1 abc",
+                vec![(pin.clone(), R)],
+            ),
+            (
+                "git update-ref -m why refs/termaxa/backup/b-1 HEAD",
+                vec![(pin.clone(), W)],
+            ),
+            ("git update-ref --stdin", vec![]),
+            ("git update-ref refs/termaxa/backup/b-1", vec![]),
+            (
+                "git branch -D termaxa/backup/b-2",
+                vec![(branch.clone(), R)],
+            ),
+            (
+                "git branch -qd termaxa/backup/b-2 x",
+                vec![(branch.clone(), R), ("refs/heads/x".into(), R)],
+            ),
+            ("git branch -rd origin/termaxa/backup/b-2", vec![]),
+            (
+                "git branch -f termaxa/backup/b-2 HEAD~1",
+                vec![(branch.clone(), W)],
+            ),
+            ("git branch termaxa/backup/b-2 HEAD~1", vec![]),
+            (
+                "git branch -m termaxa/backup/b-2 kept",
+                vec![(branch.clone(), R), ("refs/heads/kept".into(), W)],
+            ),
+            (
+                "git branch -c main termaxa/backup/b-2",
+                vec![(branch.clone(), W)],
+            ),
+            ("git branch --list termaxa/*", vec![]),
+            ("git branch --contains HEAD", vec![]),
+            (
+                "git checkout -B termaxa/backup/b-2 HEAD~1",
+                vec![(branch.clone(), W)],
+            ),
+            (
+                "git checkout -qB termaxa/backup/b-2",
+                vec![(branch.clone(), W)],
+            ),
+            ("git checkout -b termaxa/backup/b-2", vec![]),
+            (
+                "git switch -C termaxa/backup/b-2",
+                vec![(branch.clone(), W)],
+            ),
+            (
+                "git switch --force-create=termaxa/backup/b-2",
+                vec![(branch.clone(), W)],
+            ),
+            (
+                "git worktree add -B termaxa/backup/b-2 ../wt",
+                vec![(branch.clone(), W)],
+            ),
+            (
+                "git symbolic-ref refs/termaxa/backup/b-1 refs/heads/main",
+                vec![(pin.clone(), W)],
+            ),
+            (
+                "git symbolic-ref -d refs/termaxa/backup/b-1",
+                vec![(pin.clone(), R)],
+            ),
+            ("git symbolic-ref HEAD", vec![]),
+            (
+                "git push . :refs/termaxa/backup/b-1",
+                vec![(pin.clone(), R)],
+            ),
+            (
+                "git push . --delete termaxa/backup/b-2",
+                vec![(branch.clone(), R)],
+            ),
+            (
+                "git push . +HEAD:refs/termaxa/backup/b-1",
+                vec![(pin.clone(), W)],
+            ),
+            ("git push origin :refs/termaxa/backup/b-1", vec![]),
+            (
+                "git fetch . +HEAD:refs/termaxa/backup/b-1",
+                vec![(pin.clone(), W)],
+            ),
+            (
+                "git fetch origin main:termaxa/backup/b-2",
+                vec![(branch.clone(), W)],
+            ),
+            (
+                "git fetch --prune origin +refs/*:refs/*",
+                vec![
+                    ("refs/termaxa".into(), R),
+                    ("refs/heads/termaxa/backup".into(), R),
+                ],
+            ),
+            (
+                "git fetch --prune origin +refs/heads/*:refs/remotes/origin/*",
+                vec![],
+            ),
+            ("git fetch origin +refs/*:refs/*", vec![]),
+        ] {
+            assert_eq!(moves(line), want, "{line}");
+        }
+    }
+
+    #[test]
+    fn only_the_gates_own_backups_are_pins() {
+        for r in [
+            "refs/termaxa/backup/b-1",
+            "refs/termaxa",
+            "refs/heads/termaxa/backup/b-2",
+            "refs/Termaxa/backup/b-1",
+        ] {
+            assert!(is_gate_pin(r), "{r}");
+        }
+        for r in [
+            "refs/heads/termaxa",
+            "refs/heads/termaxa/notes",
+            "refs/heads/main",
+            "refs/stash",
+            "refs/termaxax",
+        ] {
+            assert!(!is_gate_pin(r), "{r}");
+        }
+    }
+
+    /// The ref is read as its file below the repository's git directory,
+    /// where the floor's path rules name it: the `.git` directory, or the
+    /// common directory a worktree's `.git` file leads to.
+    #[test]
+    fn a_pin_is_read_as_its_file_in_the_repositorys_git_directory() {
+        let tmp = TempTree::new("pins-dir");
+        let repo = tmp.dir("repo");
+        tmp.dir("repo/.git/refs");
+        let sub = tmp.dir("repo/src");
+        let wt = tmp.dir("wt");
+        tmp.dir("repo/.git/worktrees/wt");
+        tmp.file(
+            "wt/.git",
+            &format!("gitdir: {}\n", repo.join(".git/worktrees/wt").display()),
+        );
+        tmp.file("repo/.git/worktrees/wt/commondir", "../..\n");
+        for (dir, line) in [
+            (&sub, "git update-ref -d refs/termaxa/backup/b-1"),
+            (&wt, "git branch -D termaxa/backup/b-2"),
+        ] {
+            let mut out = Vec::new();
+            let words: Vec<String> = line.split_whitespace().map(String::from).collect();
+            pins_moved_by_git(&words, &EvalContext::at(dir.clone()), &mut out);
+            assert_eq!(out.len(), 1, "{line}: {out:?}");
+            let p = out[0].resolved.clone().expect("resolved");
+            assert!(
+                p.starts_with(repo.join(".git").join("refs")),
+                "{line}: {}",
+                p.display()
+            );
+        }
+        let mut out = Vec::new();
+        let words: Vec<String> = "git branch -D feature"
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        pins_moved_by_git(&words, &EvalContext::at(sub.clone()), &mut out);
+        assert!(out.is_empty(), "{out:?}");
     }
 }
