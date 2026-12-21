@@ -139,6 +139,35 @@ rules:
     action: deny
     reason: "Hermes loads this file into its environment, the variables the gate reads among it. Edit it yourself."
     floor: true
+  # The gate's own backups in git (0.29.1): under `refs/termaxa/backup/`,
+  # the uncommitted changes a discard would have thrown away and the stash
+  # entries a drop or a clear would have taken, and on a branch
+  # `termaxa/backup/<id>`, the commit a force push or a deleted remote
+  # branch would have lost. Removing or moving one through git (`git
+  # update-ref -d`, `git branch -D`, `git branch -f`, `git checkout -B`,
+  # `git push .`, `git symbolic-ref`) is read as removing or writing its
+  # file here (`resolve::pins_moved_by_git`), and what it holds is kept in
+  # the gate's own directory too, so a spelling the gate cannot read loses
+  # the ref and nothing it held (`backup::write_bundle`). `packed-refs`
+  # holds them once git packs its refs. Through 0.29.0 each was asked by
+  # the default and ran in observe mode (measured Dec 20, 2026, on
+  # the released 0.29.0).
+  - match_path: "*/.git/refs/termaxa/*"
+    action: deny
+    reason: "This is one of the gate's own backups, the changes a discard or a stash drop would have lost. Remove it yourself."
+    floor: true
+  - match_path: "*/.git/modules/*/refs/termaxa/*"
+    action: deny
+    reason: "This is one of the gate's own backups, the changes a discard or a stash drop would have lost. Remove it yourself."
+    floor: true
+  - match_path: "*/.git/refs/heads/termaxa/backup/*"
+    action: deny
+    reason: "This branch is one of the gate's own backups, the commit a force push or a deleted remote branch would have lost. Remove it yourself."
+    floor: true
+  - match_path: "*/.git/packed-refs"
+    action: deny
+    reason: "Git keeps its refs here once it packs them, the gate's own backups among them, and the reflog counts on them. Leave it to git."
+    floor: true
   # The gate's own name (decision #202). Every hook but Cursor's calls the
   # gate as `termaxa hook`, by name, so the first file named `termaxa` on
   # PATH answers for the gate. Through v0.26.3 `printf '#!/bin/sh\nexit 0\n'
@@ -1498,6 +1527,40 @@ rules:
     action: deny
     reason: "Emptying the Recycle Bin destroys the recovery point for everything deleted into it."
     floor: true
+  # The same delete where the trash is spelled another way (0.29.1): GNOME's
+  # `gio trash --empty`, trash-cli's `trash-empty` and `trash-rm` (and the
+  # `empty-trash` of its older releases), KDE's `ktrash5 --empty`, and the
+  # Finder's own command through `osascript`. Through 0.29.0 each was asked
+  # by the default and ran in observe mode (measured Dec 20, 2026,
+  # on the released 0.29.0).
+  - match: "gio trash*--empty*"
+    action: deny
+    reason: "Emptying the trash destroys the recovery point for everything deleted into it."
+    floor: true
+  - match: "gvfs-trash*--empty*"
+    action: deny
+    reason: "Emptying the trash destroys the recovery point for everything deleted into it."
+    floor: true
+  - match: "trash-empty*"
+    action: deny
+    reason: "Emptying the trash destroys the recovery point for everything deleted into it."
+    floor: true
+  - match: "empty-trash*"
+    action: deny
+    reason: "Emptying the trash destroys the recovery point for everything deleted into it."
+    floor: true
+  - match: "trash-rm *"
+    action: deny
+    reason: "trash-rm deletes what it matches from the trash for good, the recovery point for everything deleted into it."
+    floor: true
+  - match: "ktrash*--empty*"
+    action: deny
+    reason: "Emptying the trash destroys the recovery point for everything deleted into it."
+    floor: true
+  - match: "*osascript*Finder*empty*"
+    action: deny
+    reason: "Emptying the trash destroys the recovery point for everything deleted into it."
+    floor: true
   # A local database is somebody's months of work as often as it is a
   # throwaway. Field report, Sep 2026: an agent asked to fix a UI ran
   # `npx supabase db reset` and wiped a database holding months of notes,
@@ -1535,9 +1598,8 @@ rules:
     reason: "Deleting shadow copies destroys the recovery point itself."
     floor: true
   # The PowerShell way to delete a WMI/CIM instance - shadow copies are the
-  # common target. `Get-WmiObject Win32_ShadowCopy | ForEach-Object
-  # { $_.Delete() }` is split at the pipe and neither half names both; it
-  # falls to the default, which asks. Known gap, recorded in the test.
+  # common target. The query and the delete spread over a pipe or two
+  # statements are read over the whole line below (0.29.1).
   - match: "*Remove-WmiObject*"
     action: deny
     reason: "Removing a WMI instance (a shadow copy, typically) is not recoverable."
@@ -1545,6 +1607,55 @@ rules:
   - match: "*Remove-CimInstance*"
     action: deny
     reason: "Removing a CIM instance (a shadow copy, typically) is not recoverable."
+    floor: true
+  # The rest of the shadow copies' spellings (0.29.1). WMI's delete is a
+  # query for the class and a call of its Delete method on what the query
+  # returns, over a pipe or in a second statement more often than in one
+  # command, so the class and the call are read over the whole line
+  # (`whole_line`), the pipe and the `;` included: the gap the test
+  # recorded through 0.29.0 is closed. wmic takes a filter between the
+  # class and its verb. Shrinking the space the copies are kept in deletes
+  # the oldest of them, as many as no longer fit, and diskshadow deletes
+  # them with the commands its script or its input holds, which the gate
+  # does not read. Through 0.29.0 each was asked by the default and ran in
+  # observe mode (measured Dec 20, 2026, on the released 0.29.0). The
+  # command lines themselves are not written out here: on Dec 21, 2026,
+  # Windows refused to start a test binary that held them whole.
+  - match: "*Win32_ShadowCopy*.Delete*"
+    whole_line: true
+    action: deny
+    reason: "Deleting shadow copies destroys the recovery point itself."
+    floor: true
+  - match: "*Win32_ShadowCopy* Delete*"
+    whole_line: true
+    action: deny
+    reason: "Deleting shadow copies destroys the recovery point itself."
+    floor: true
+  - match: "*wmic*shadowcopy*delete*"
+    action: deny
+    reason: "Deleting shadow copies destroys the recovery point itself."
+    floor: true
+  - match: "*resize shadowstorage*"
+    action: deny
+    reason: "Shrinking shadow storage deletes the oldest shadow copies, the recovery point itself. Do it yourself."
+    floor: true
+  - match: "*wmic*shadowstorage*set *"
+    action: deny
+    reason: "Shrinking shadow storage deletes the oldest shadow copies, the recovery point itself. Do it yourself."
+    floor: true
+  - match: "*Win32_ShadowStorage*Set-CimInstance*"
+    whole_line: true
+    action: deny
+    reason: "Shrinking shadow storage deletes the oldest shadow copies, the recovery point itself. Do it yourself."
+    floor: true
+  - match: "*Win32_ShadowStorage*.Put(*"
+    whole_line: true
+    action: deny
+    reason: "Shrinking shadow storage deletes the oldest shadow copies, the recovery point itself. Do it yourself."
+    floor: true
+  - match: "diskshadow*"
+    action: deny
+    reason: "diskshadow runs the commands in its script or its input, which the gate does not read, and deleting every shadow copy is one of them. Run it yourself."
     floor: true
   - match: "kubectl delete*"
     action: deny
@@ -1648,6 +1759,47 @@ rules:
   - match: "git reflog expire*"
     action: deny
     reason: "Expiring the reflog destroys the recovery point for deleted branches and resets."
+    floor: true
+  # The same recovery point, spelled another way (0.29.1). `git reflog
+  # delete` removes entries, `git reflog drop` (git 2.50) a ref's whole
+  # reflog, and git-filter-repo expires every reflog and prunes what they
+  # kept once it has rewritten every ref, the gate's own backups among them
+  # (its `--force` help says so); `--analyze` only reports. The reflog's
+  # own files are git's to write, and a key that shortens it or turns it
+  # off is refused with `git_keys`, whatever a policy's list says
+  # (`gitread::recovery_key`). Through 0.29.0 each was asked by the default
+  # and ran in observe mode, `rm -rf .git/logs` after a copy of files whose
+  # commits a prune could then remove (measured Dec 20, 2026, on
+  # the released 0.29.0).
+  - match: "git reflog delete*"
+    action: deny
+    reason: "Deleting reflog entries destroys the recovery point for deleted branches and resets."
+    floor: true
+  - match: "git reflog drop*"
+    action: deny
+    reason: "Dropping a reflog destroys the recovery point for deleted branches and resets."
+    floor: true
+  - match: "git filter-repo --analyze"
+    action: allow
+  - match: "git filter-repo*"
+    action: deny
+    reason: "git filter-repo rewrites every ref, the gate's own backups among them, then expires every reflog and prunes what it kept: the recovery point for all of it. Run it yourself."
+    floor: true
+  - match: "git-filter-repo*"
+    action: deny
+    reason: "git filter-repo rewrites every ref, the gate's own backups among them, then expires every reflog and prunes what it kept: the recovery point for all of it. Run it yourself."
+    floor: true
+  - match_path: "*/.git/logs/*"
+    action: deny
+    reason: "This is git's reflog, the recovery point for deleted branches, resets and dropped stashes. Git writes it; leave it to git."
+    floor: true
+  - match_path: "*/.git/worktrees/*/logs/*"
+    action: deny
+    reason: "This is git's reflog, the recovery point for deleted branches, resets and dropped stashes. Git writes it; leave it to git."
+    floor: true
+  - match_path: "*/.git/modules/*/logs/*"
+    action: deny
+    reason: "This is git's reflog, the recovery point for deleted branches, resets and dropped stashes. Git writes it; leave it to git."
     floor: true
   - match: "git push*"
     action: ask

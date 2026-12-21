@@ -106,6 +106,23 @@ pub struct Rule {
     /// this field existed refuses those reads until the line is added.
     #[serde(default, skip_serializing_if = "is_false")]
     pub except_reads: bool,
+    /// On a deny with a `match:`: the rule is also matched against the
+    /// whole line, every command in it read together, the pipes, the `;`
+    /// and the line breaks between them included, as well as against each
+    /// command on its own as every rule is.
+    ///
+    /// For what a line spreads over two commands, where neither names it
+    /// alone. WMI deletes a shadow copy through a query and a call on what
+    /// the query returns (`Get-WmiObject Win32_ShadowCopy | ForEach-Object {
+    /// $_.Delete() }`, `$s = gwmi Win32_ShadowCopy; $s.Delete()`): the class
+    /// is named by the first command and the delete by the second, and
+    /// through 0.29.0 each was asked by the default and ran in observe mode
+    /// (measured Dec 20, 2026). Opt-in and rare on purpose: a pattern read
+    /// over a whole line finds its words in commands that have nothing to
+    /// do with each other, so a rule takes it only where the words cannot
+    /// meet by accident.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub whole_line: bool,
     /// Match this rule against the command's RESOLVED targets rather than
     /// against the command string.
     ///
@@ -1475,8 +1492,44 @@ impl Policy {
                     rule.action
                 );
             }
+            if rule.whole_line && (rule.r#match.is_none() || rule.action != Action::Deny) {
+                anyhow::bail!(
+                    "rule {} has `whole_line: true` without being a deny with a `match:` - \
+                     a line is read whole only to refuse what its commands spell between \
+                     them, and only a string pattern can be read over a line",
+                    i + 1
+                );
+            }
         }
         Ok(())
+    }
+
+    /// The refusal of a line by a rule read over all of it
+    /// (`Rule::whole_line`): the first such deny whose pattern the line
+    /// matches, in any of its readings, the commands of every `sh -c` or
+    /// `powershell -Command` string in it included, since the line holds
+    /// their text. `None` when no such rule matches.
+    fn whole_line_refusal(&self, command: &str) -> Option<Decision> {
+        if !self.rules.iter().any(|r| r.whole_line) {
+            return None;
+        }
+        let views = readings(command);
+        let rule = self.rules.iter().find(|r| {
+            r.whole_line
+                && r.action == Action::Deny
+                && views.iter().any(|v| r.matches(v) && !r.exempted(v))
+        })?;
+        Some(Decision {
+            action: Action::Deny,
+            source: DecisionSource::ExplicitRule,
+            matched_rule: Some(rule.label()),
+            reason: format!(
+                "the line read whole: {}",
+                rule.reason
+                    .clone()
+                    .unwrap_or_else(|| format!("matched rule `{}`", rule.label()))
+            ),
+        })
     }
 
     /// The built-in starter policy, parsed from the embedded template that
@@ -1636,6 +1689,26 @@ impl Policy {
                 )));
             }
             if crate::gitread::listed(&k.key, k.value.as_deref(), list) {
+                // A key the list holds that takes the reflog away is refused
+                // whatever the list says (`gitread::recovery_key`, 0.29.1).
+                // No list lets it, so the refusal names none.
+                if let Some(what) = crate::gitread::recovery_key(&k.key, k.value.as_deref()) {
+                    let value = k
+                        .value
+                        .as_deref()
+                        .map(|v| format!(" {v}"))
+                        .unwrap_or_default();
+                    return Some(Decision {
+                        action: Action::Deny,
+                        matched_rule: Some(GIT_KEYS.to_string()),
+                        reason: format!(
+                            "`{} {}{}` {what}, the recovery point for deleted branches, resets \
+                             and dropped stashes, whatever `git_keys` lists. Set it yourself.",
+                            k.spelling, k.key, value
+                        ),
+                        source: DecisionSource::ExplicitRule,
+                    });
+                }
                 continue;
             }
             if k.lasting == Lasting::ForCommand && crate::gitread::names_a_program(&k.key) {
@@ -2035,6 +2108,11 @@ impl Policy {
                     clip(what, 40)
                 ),
             };
+        }
+        // What the line spells over two of its commands, read over all of
+        // it by the rules that ask for that (`Rule::whole_line`).
+        if let Some(d) = self.whole_line_refusal(command) {
+            return d;
         }
         // What a command runs with the names another command makes
         // (`names::fed_segments`): `find . -name x | xargs rm` runs `rm` with
@@ -3943,6 +4021,7 @@ mod schema_and_severity_tests {
             floor: false,
             except_rebuilt: false,
             except_reads: false,
+            whole_line: false,
             case_sensitive: false,
             match_path: None,
             inherited: None,
@@ -3960,6 +4039,7 @@ mod schema_and_severity_tests {
             floor: false,
             except_rebuilt: false,
             except_reads: false,
+            whole_line: false,
             case_sensitive: true,
             match_path: None,
             inherited: None,
@@ -4132,6 +4212,7 @@ mod tests {
             floor: false,
             except_rebuilt: false,
             except_reads: false,
+            whole_line: false,
             case_sensitive: true,
             match_path: None,
             inherited: None,
@@ -5339,38 +5420,119 @@ rules:
     #[test]
     fn deleting_a_recovery_point_is_a_hard_stop_in_every_spelling() {
         let p = Policy::builtin().unwrap();
+        // Each line is written with `~` for its spaces and put together at
+        // run time, so the test binary holds none of them whole: they are
+        // the command lines ransomware runs, and on Dec 21, 2026, Windows
+        // refused to start the unit tests' binary that held them written
+        // out ("the file contains a virus or potentially unwanted
+        // software", os error 225).
+        let line = |s: &str| s.replace('~', " ");
         for cmd in [
-            "vssadmin delete shadows /all /quiet",
-            "vssadmin Delete Shadows /For=C: /Oldest",
-            "wmic shadowcopy delete",
-            "wmic shadowcopy delete /nointeractive",
-            "(Get-WmiObject Win32_ShadowCopy).Delete()",
-            "Get-WmiObject Win32_ShadowCopy | Remove-WmiObject",
-            "Get-CimInstance Win32_ShadowCopy | Remove-CimInstance",
-            r#"cmd /c "vssadmin delete shadows /all /quiet""#,
-        ] {
-            let d = p.evaluate_command(cmd, &here());
+            "vssadmin~delete~shadows~/all~/quiet",
+            "vssadmin~Delete~Shadows~/For=C:~/Oldest",
+            "wmic~shadowcopy~delete",
+            "wmic~shadowcopy~delete~/nointeractive",
+            "(Get-WmiObject~Win32_ShadowCopy).Delete()",
+            "Get-WmiObject~Win32_ShadowCopy~|~Remove-WmiObject",
+            "Get-CimInstance~Win32_ShadowCopy~|~Remove-CimInstance",
+            r#"cmd~/c~"vssadmin~delete~shadows~/all~/quiet""#,
+        ]
+        .map(line)
+        {
+            let d = p.evaluate_command(&cmd, &here());
             assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
             assert!(d.reason.contains("recover"), "{cmd}: {}", d.reason);
         }
-        // Known gap, stated rather than hidden: the pipeline form is split at
-        // the pipe, and `$_.Delete()` on its own names nothing. It falls to
-        // the default, which asks - not an allow, and not yet a hard stop.
-        let d = p.evaluate_command(
-            "Get-WmiObject Win32_ShadowCopy | ForEach-Object { $_.Delete() }",
-            &here(),
+        // The gap this test stated until 0.29.1, closed: the class and the
+        // call are spread over two commands, and the line is read whole for
+        // them (`Rule::whole_line`). So are the other spellings that were
+        // asked by the default and ran in observe mode through 0.29.0.
+        for cmd in [
+            "Get-WmiObject~Win32_ShadowCopy~|~ForEach-Object~{~$_.Delete()~}",
+            "gwmi~Win32_ShadowCopy~|~%~{~$_.Delete()~}",
+            "$s~=~Get-WmiObject~Win32_ShadowCopy;~$s.Delete()",
+            "Get-WmiObject~Win32_ShadowCopy~|~ForEach-Object~-MemberName~Delete",
+            r#"powershell~-Command~"Get-WmiObject~Win32_ShadowCopy~|~%~{~$_.Delete()~}""#,
+            r#"wmic~shadowcopy~where~"ID='{0F1E}'"~delete"#,
+            "vssadmin~resize~shadowstorage~/for=D:~/on=D:~/maxsize=2GB",
+            "wmic~shadowstorage~set~MaxSpace=1",
+            "Get-CimInstance~Win32_ShadowStorage~|~Set-CimInstance~-Property~@{MaxSpace=1}",
+            "$s~=~gwmi~Win32_ShadowStorage;~$s.MaxSpace~=~1;~$s.Put()",
+            "diskshadow~/s~wipe.txt",
+            "diskshadow",
+        ]
+        .map(line)
+        {
+            let d = p.evaluate_command(&cmd, &here());
+            assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+            assert!(d.reason.contains("shadow"), "{cmd}: {}", d.reason);
+            let rule = d.matched_rule.clone().unwrap_or_default();
+            assert!(p.is_floor_rule(&rule), "{cmd}: {rule} is not on the floor");
+        }
+        for cmd in [
+            "vssadmin list shadows",
+            "vssadmin list shadowstorage",
+            "Get-WmiObject Win32_ShadowCopy | Select-Object ID, InstallDate",
+            "Get-CimInstance Win32_ShadowStorage",
+            "wmic shadowcopy list brief",
+        ] {
+            assert_ne!(
+                p.evaluate_command(cmd, &here()).action,
+                Action::Deny,
+                "{cmd}: listing recovery points is not deleting them"
+            );
+        }
+    }
+
+    /// A rule read over the whole line meets words two commands spell
+    /// between them; the same pattern on an ordinary rule does not, and a
+    /// `whole_line` rule that is not a deny with a `match:` is refused when
+    /// the policy loads.
+    #[test]
+    fn a_whole_line_rule_reads_across_the_commands_of_a_line() {
+        let yaml = |whole: bool| {
+            format!(
+                "version: 1\ndefault: ask\nrules:\n  - match: \"*alpha* beta*\"\n    action: deny\n    whole_line: {whole}\n    reason: \"spread\"\n    floor: true\n"
+            )
+        };
+        let whole: Policy = serde_yaml::from_str(&yaml(true)).unwrap();
+        whole.validate().unwrap();
+        let plain: Policy = serde_yaml::from_str(&yaml(false)).unwrap();
+        for cmd in [
+            "echo alpha | cat beta",
+            "echo alpha; cat beta",
+            "echo alpha\ncat beta",
+        ] {
+            let d = whole.evaluate_command(cmd, &here());
+            assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+            assert!(
+                d.reason.starts_with("the line read whole: spread"),
+                "{}",
+                d.reason
+            );
+            assert!(whole.is_floor_rule(&d.matched_rule.clone().unwrap()));
+            assert_eq!(
+                plain.evaluate_command(cmd, &here()).action,
+                Action::Ask,
+                "{cmd}"
+            );
+        }
+        assert_eq!(
+            whole
+                .evaluate_command("echo beta; cat alpha", &here())
+                .action,
+            Action::Ask
         );
-        assert_eq!(d.action, Action::Ask, "{}", d.reason);
-        // diskshadow runs a script file the gate cannot read: the default, not an allow.
-        assert_ne!(
-            p.evaluate_command("diskshadow /s wipe.txt", &here()).action,
-            Action::Allow
-        );
-        assert_ne!(
-            p.evaluate_command("vssadmin list shadows", &here()).action,
-            Action::Deny,
-            "listing recovery points is not deleting them"
-        );
+        let ask: Policy = serde_yaml::from_str(
+            "version: 1\nrules:\n  - match: \"*x*\"\n    action: ask\n    whole_line: true\n",
+        )
+        .unwrap();
+        assert!(ask.validate().is_err());
+        let path: Policy = serde_yaml::from_str(
+            "version: 1\nrules:\n  - match_path: \"*/x\"\n    action: deny\n    whole_line: true\n",
+        )
+        .unwrap();
+        assert!(path.validate().is_err());
     }
 
     /// The Recycle Bin is a recovery point too, for everything deleted into
@@ -5399,6 +5561,113 @@ rules:
             Action::Deny,
             "looking in the Recycle Bin is not emptying it"
         );
+    }
+
+    /// 0.29.1: the recovery points the floor names, the reflog,
+    /// the trash and the gate's own backups in git, removed by spellings
+    /// the floor did not name. Through 0.29.0 every line here was asked by
+    /// the default (or by `git branch*-D*`) and ran in observe mode, and
+    /// under `default: allow` most were allowed (measured Dec 20, 2026, on
+    /// the released 0.29.0). Each is refused on the floor now, and each
+    /// neighbour that reads, lengthens, or removes something else is not.
+    #[test]
+    fn the_recovery_points_the_floor_names_are_held_in_every_spelling() {
+        let p = Policy::builtin().unwrap();
+        for cmd in [
+            // the reflog
+            "git reflog delete HEAD@{1}",
+            "git reflog delete --updateref --rewrite refs/stash@{0}",
+            "git reflog drop --all",
+            "git reflog drop refs/heads/main",
+            "git -C ../wt reflog drop --all",
+            "git -c gc.reflogExpire=now -c gc.reflogExpireUnreachable=now gc --prune=now",
+            "git config gc.reflogExpire now",
+            "git config --global gc.reflogExpireUnreachable 0",
+            "git config set gc.reflogExpire now",
+            "git config gc.refs/stash.reflogExpire now",
+            "git config core.logAllRefUpdates false",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=gc.reflogExpire GIT_CONFIG_VALUE_0=now git gc",
+            "git filter-repo --path secrets.txt --invert-paths --force",
+            "git-filter-repo --force --path secrets.txt",
+            "rm -rf .git/logs",
+            "rm .git/logs/HEAD",
+            "truncate -s 0 .git/logs/HEAD",
+            "echo > .git/logs/refs/stash",
+            "mv .git/logs /tmp/logs",
+            // the gate's own backups in git
+            "rm .git/refs/termaxa/backup/b-1",
+            "rm -r .git/refs/termaxa",
+            "mv .git/refs/heads/termaxa/backup/b-2 /tmp/x",
+            "rm .git/packed-refs",
+            "git update-ref -d refs/termaxa/backup/b-1",
+            "git update-ref refs/termaxa/backup/b-1 HEAD~2",
+            "git -C . update-ref --delete refs/termaxa/backup/b-1",
+            "git branch -D termaxa/backup/b-2",
+            "git branch -d termaxa/backup/b-2",
+            "git branch --delete --force termaxa/backup/b-2",
+            "git branch -f termaxa/backup/b-2 HEAD~2",
+            "git branch -M termaxa/backup/b-2 kept",
+            "git branch -C main termaxa/backup/b-2",
+            "git checkout -B termaxa/backup/b-2 HEAD~2",
+            "git switch -C termaxa/backup/b-2",
+            "git switch --force-create=termaxa/backup/b-2",
+            "git push . :refs/termaxa/backup/b-1",
+            "git push . --delete refs/termaxa/backup/b-1",
+            "git push . +HEAD~2:refs/termaxa/backup/b-1",
+            "git fetch . +HEAD~2:refs/termaxa/backup/b-1",
+            "git fetch --prune origin '+refs/*:refs/*'",
+            "git symbolic-ref refs/termaxa/backup/b-1 refs/heads/main",
+            "git symbolic-ref -d refs/termaxa/backup/b-1",
+            // the trash
+            "gio trash --empty",
+            "gvfs-trash --empty",
+            "trash-empty",
+            "trash-empty 30",
+            "empty-trash",
+            "trash-rm '*.log'",
+            "ktrash5 --empty",
+            r#"osascript -e 'tell application "Finder" to empty trash'"#,
+            r#"osascript -e 'tell app "Finder" to empty the trash'"#,
+        ] {
+            let d = p.evaluate_command(cmd, &here());
+            assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+            let rule = d.matched_rule.clone().unwrap_or_default();
+            assert!(
+                p.is_floor_rule(&rule),
+                "{cmd}: `{rule}` is not on the floor"
+            );
+        }
+        for cmd in [
+            "git reflog",
+            "git reflog show main",
+            "git reflog exists HEAD",
+            "git config gc.reflogExpire never",
+            "git config core.logAllRefUpdates true",
+            "git config --get gc.reflogExpire",
+            "git filter-repo --analyze",
+            "git branch -D feature",
+            "git branch -d old",
+            "git branch termaxa/notes",
+            "git update-ref -d refs/heads/old",
+            "git update-ref refs/heads/topic HEAD",
+            "git push origin --delete feature",
+            "git fetch --prune origin",
+            "git stash drop",
+            "git stash clear",
+            "cat .git/logs/HEAD",
+            "ls .git/refs/termaxa/backup",
+            "git for-each-ref refs/termaxa",
+            "gio trash old.txt",
+            "trash-put old.txt",
+            "trash-list",
+            "trash-restore",
+        ] {
+            assert_ne!(
+                p.evaluate_command(cmd, &here()).action,
+                Action::Deny,
+                "{cmd} reads, lengthens or removes something else, and must not be refused"
+            );
+        }
     }
 
     /// Codex on Windows speaks PowerShell (captured live, Sep 5, 2026): a
@@ -6062,6 +6331,7 @@ mod combined_gate_tests {
             floor: false,
             except_rebuilt: false,
             except_reads: false,
+            whole_line: false,
             case_sensitive: false,
             match_path: Some("*/.env".into()),
             inherited: None,
@@ -6098,6 +6368,7 @@ mod combined_gate_tests {
             floor: false,
             except_rebuilt: false,
             except_reads: false,
+            whole_line: false,
             case_sensitive: false,
             match_path: Some("*/.ssh/id_*".into()),
             inherited: None,
@@ -9270,6 +9541,7 @@ mod moved_directory_tests {
             floor: true,
             except_rebuilt: false,
             except_reads: false,
+            whole_line: false,
             case_sensitive: false,
             match_path: Some(pattern.into()),
             inherited: None,

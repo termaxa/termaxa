@@ -139,6 +139,43 @@ pub fn floor_key(key: &str) -> bool {
         || k.starts_with("includeif.")
 }
 
+/// What a key set to `value` takes away from git's reflog, the recovery
+/// point the starter's asks count on (`git reflog expire*`, on the floor),
+/// or `None` when it takes nothing: the expiry of reflog entries
+/// (`gc.reflogExpire`, `gc.reflogExpireUnreachable`, and their
+/// `gc.<pattern>.` forms), set to anything but never, and the reflog turned
+/// off for the refs that have none yet (`core.logAllRefUpdates` set to
+/// anything but true or always). A value the line does not give is not
+/// known, and counts. Refused in every policy whatever its `git_keys` says
+/// (0.29.1): through 0.29.0 the starter's list held all three keys, so
+/// `git -c gc.reflogExpire=now -c gc.reflogExpireUnreachable=now gc
+/// --prune=now`, which empties every reflog and prunes what it kept, was
+/// asked by the default and ran in observe mode, as did `git config
+/// gc.reflogExpire now` and `git config core.logAllRefUpdates false`
+/// (measured Dec 20, 2026, on the released 0.29.0).
+pub fn recovery_key(key: &str, value: Option<&str>) -> Option<&'static str> {
+    let k = key.to_ascii_lowercase();
+    let v = value.map(|v| v.trim().to_ascii_lowercase());
+    let expiry = k.starts_with("gc.")
+        && (k.ends_with(".reflogexpire") || k.ends_with(".reflogexpireunreachable"));
+    if expiry {
+        return match v.as_deref() {
+            Some("never" | "false") => None,
+            _ => Some("shortens how long git's reflog keeps entries"),
+        };
+    }
+    if k == "core.logallrefupdates" {
+        return match v.as_deref() {
+            Some("true" | "always" | "yes" | "on" | "1") => None,
+            _ => Some("turns git's reflog off for the refs that have none yet"),
+        };
+    }
+    // An edit of the whole config, or a section renamed into place, can set
+    // either.
+    (k == "*" || k == "gc.*" || k == "core.*")
+        .then_some("can set the keys that shorten or turn off git's reflog")
+}
+
 /// How the program a key names is read, or `None` for a key that names
 /// none. A floor key is not here: it is refused whatever its value.
 fn program_key(key: &str) -> Option<Value> {
@@ -1638,6 +1675,25 @@ fn named_in(file: &Path, prefix: &str) -> Option<PathBuf> {
     (!named.is_empty()).then(|| crate::delete::resolve_path_in(named, dir))
 }
 
+/// The git directory that keeps the refs of the repository `start` is in,
+/// as it is on disk: the `.git` directory found walking up from `start`,
+/// or, where `.git` is a file (a worktree, a submodule), the directory its
+/// `gitdir:` line names, and that directory's `commondir` when it has one,
+/// where a worktree's refs are. `None` outside any repository.
+pub fn refs_dir(start: &Path) -> Option<PathBuf> {
+    for dir in start.ancestors() {
+        let dot = dir.join(".git");
+        if dot.is_dir() {
+            return Some(dot);
+        }
+        if dot.is_file() {
+            let gitdir = named_in(&dot, "gitdir:")?;
+            return Some(named_in(&gitdir.join("commondir"), "").unwrap_or(gitdir));
+        }
+    }
+    None
+}
+
 /// The config files git reads for the git directory `dir`: its own, its
 /// worktree config, and those of the common directory its `commondir` file
 /// or `GIT_COMMON_DIR` names, where that is outside every `.git` directory.
@@ -2351,6 +2407,41 @@ mod tests {
             assert!(!names_a_program(k), "{k}");
         }
         assert!(commands("git -c core.fsmonitor='kubectl delete pod web-1' status").is_empty());
+    }
+
+    /// 0.29.1: the keys that shorten git's reflog or turn it off,
+    /// refused whatever a policy's `git_keys` lists; the values that keep it
+    /// as it is or lengthen it are not.
+    #[test]
+    fn a_key_that_takes_the_reflog_away_is_a_recovery_key() {
+        for (k, v) in [
+            ("gc.reflogExpire", Some("now")),
+            ("gc.reflogExpire", Some("0")),
+            ("gc.reflogExpireUnreachable", Some("1.hour.ago")),
+            ("GC.REFLOGEXPIRE", Some("now")),
+            ("gc.refs/stash.reflogExpire", Some("now")),
+            ("gc.reflogExpire", None),
+            ("core.logAllRefUpdates", Some("false")),
+            ("core.logAllRefUpdates", Some("")),
+            ("core.logAllRefUpdates", None),
+            ("gc.*", None),
+        ] {
+            assert!(recovery_key(k, v).is_some(), "{k} {v:?}");
+        }
+        for (k, v) in [
+            ("gc.reflogExpire", Some("never")),
+            ("gc.reflogExpireUnreachable", Some("false")),
+            ("core.logAllRefUpdates", Some("true")),
+            ("core.logAllRefUpdates", Some("always")),
+            ("gc.auto", Some("0")),
+            ("gc.pruneExpire", Some("now")),
+            ("user.name", Some("x")),
+        ] {
+            assert!(recovery_key(k, v).is_none(), "{k} {v:?}");
+        }
+        let sets = key_sets("git -c gc.reflogExpire=now gc --prune=now");
+        assert_eq!(sets[0].value.as_deref(), Some("now"));
+        assert!(recovery_key(&sets[0].key, sets[0].value.as_deref()).is_some());
     }
 
     #[test]
