@@ -1689,9 +1689,10 @@ impl Policy {
                 )));
             }
             if crate::gitread::listed(&k.key, k.value.as_deref(), list) {
-                // A key the list holds that takes the reflog away is refused
-                // whatever the list says (`gitread::recovery_key`, 0.29.1).
-                // No list lets it, so the refusal names none.
+                // A key the list holds that takes the reflog, or what no ref
+                // holds, away is refused whatever the list says
+                // (`gitread::recovery_key`). No list lets it, so the refusal
+                // names none.
                 if let Some(what) = crate::gitread::recovery_key(&k.key, k.value.as_deref()) {
                     let value = k
                         .value
@@ -1702,8 +1703,7 @@ impl Policy {
                         action: Action::Deny,
                         matched_rule: Some(GIT_KEYS.to_string()),
                         reason: format!(
-                            "`{} {}{}` {what}, the recovery point for deleted branches, resets \
-                             and dropped stashes, whatever `git_keys` lists. Set it yourself.",
+                            "`{} {}{}` {what}, whatever `git_keys` lists. Set it yourself.",
                             k.spelling, k.key, value
                         ),
                         source: DecisionSource::ExplicitRule,
@@ -3380,6 +3380,15 @@ fn deny_only_readings(command: &str) -> Vec<String> {
     // it (`gitread::config_views`): `git -c core.hooksPath=/tmp/h commit`
     // meets the floor's `*git config*hooksPath*` (#202).
     for v in crate::gitread::config_views(command) {
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    // A git command that deletes now what no ref or reflog holds is, to a
+    // deny, the `git gc --prune=now` it amounts to (`gitread::prune_views`):
+    // `git prune`, `git repack -adf` and `git gc --prune=1.hour.ago` meet
+    // the floor's `git gc*--prune=now*`.
+    for v in crate::gitread::prune_views(command) {
         if !out.contains(&v) {
             out.push(v);
         }
@@ -5666,6 +5675,276 @@ rules:
                 p.evaluate_command(cmd, &here()).action,
                 Action::Deny,
                 "{cmd} reads, lengthens or removes something else, and must not be refused"
+            );
+        }
+    }
+
+    /// The recovery points the floor did not name, which 0.29.1's advisory
+    /// listed as not read: a system's snapshots and backups, a backup tool's
+    /// pruning, a database's logs, a cloud provider's snapshots and backups,
+    /// and what no git ref or reflog holds. Through 0.29.1 every line here
+    /// was asked in enforce mode, by the default or by `aws *`, and ran in
+    /// observe mode and in the plugin's watch mode (measured Dec 22, 2026,
+    /// on the released 0.29.1). Each is
+    /// refused on the floor now, and each neighbour that reads one, makes
+    /// one, keeps one or only says what it would delete is not. The lines
+    /// are written with `~` for their spaces and put together at run time,
+    /// as the shadow copies' are: several are what ransomware runs.
+    #[test]
+    fn the_recovery_points_the_floor_did_not_name_are_held_on_it() {
+        let p = Policy::builtin().unwrap();
+        let line = |s: &str| s.replace('~', " ");
+        for cmd in [
+            // Time Machine and APFS
+            "tmutil~deletelocalsnapshots~/",
+            "sudo~tmutil~deletelocalsnapshots~2026-12-20-101010",
+            "tmutil~thinlocalsnapshots~/~999999999999~4",
+            "tmutil~thinLocalSnapshots~/~10000000000~4",
+            "tmutil~delete~/Volumes/TM/Backups.backupdb/mac/2026-12-01-000000",
+            "tmutil~delete~-d~/Volumes/TM~-t~2026-12-01-000000",
+            "tmutil~disable",
+            "tmutil~disablelocal",
+            "tmutil~listlocalsnapshotdates~/~|~xargs~-n1~tmutil~deletelocalsnapshots",
+            "diskutil~apfs~deleteSnapshot~disk1s1~-name~com.apple.TimeMachine.2026-12-20-101010.local",
+            "diskutil~apfs~deletesnapshot~/~-uuid~1C2D3E4F-0000-4000-8000-000000000001",
+            // btrfs, snapper, Timeshift
+            "btrfs~subvolume~delete~/.snapshots/12/snapshot",
+            "sudo~btrfs~subvolume~delete~/.snapshots/12/snapshot",
+            "btrfs~sub~del~/.snapshots/12/snapshot",
+            "btrfs~subvol~delete~-c~/mnt/@snap",
+            "btrfs~-v~subvolume~delete~/mnt/@snap",
+            "btrfs~su~d~/mnt/@snap",
+            "btrfs~su~de~/mnt/@snap",
+            "snapper~delete~1-100",
+            "snapper~-c~root~delete~5",
+            "snapper~rm~7",
+            "snapper~--config~home~remove~3-9",
+            "snapper~cleanup~number",
+            "snapper~-c~home~delete-config",
+            "timeshift~--delete-all",
+            "sudo~timeshift~--delete~--snapshot~'2026-12-19_10-00-01'",
+            "rm~/run/timeshift/backup/timeshift/snapshots/2026-12-19_10-00-01/info.json",
+            "rm~-r~/media/disk/timeshift-btrfs/snapshots/2026-12-19_10-00-01",
+            // ZFS and LVM
+            "zfs~destroy~tank/home@daily-2026-12-19",
+            "zfs~destroy~-r~tank@%",
+            "zfs~destroy~tank/home#mark1",
+            "zfs~rollback~-r~tank/home@daily-2026-12-01",
+            "zfs~rollback~-Rf~tank/home@daily-2026-12-01",
+            "zfs~rollback~-fR~tank/home@daily-2026-12-01",
+            "lvremove~-f~vg0/home_snap",
+            "lvm~lvremove~-y~vg0/home_snap",
+            // Windows
+            "wbadmin~delete~catalog~-quiet",
+            "wbadmin~delete~systemstatebackup~-keepVersions:0",
+            "wbadmin~delete~backup~-keepVersions:0~-quiet",
+            "wbadmin.exe~DELETE~SYSTEMSTATEBACKUP~-deleteOldest",
+            "wbadmin~disable~backup~-quiet",
+            r#"Disable-ComputerRestore~-Drive~C:\"#,
+            r#"powershell~-Command~"Disable-ComputerRestore~-Drive~'C:\'""#,
+            r#"([wmiclass]'root\default:SystemRestore').Disable('C:\')"#,
+            r#"$sr~=~[wmiclass]'root\default:SystemRestore';~$sr.Disable('C:\')"#,
+            r#"Invoke-CimMethod~-Namespace~root/default~-ClassName~SystemRestore~-MethodName~Disable~-Arguments~@{Drive='C:\'}"#,
+            r#"wmic~/namespace:\\root\default~path~SystemRestore~call~Disable~"C:\""#,
+            r#"reg~add~"HKLM\SOFTWARE\Policies\Microsoft\Windows~NT\SystemRestore"~/v~DisableSR~/t~REG_DWORD~/d~1~/f"#,
+            r#"Set-ItemProperty~-Path~'HKLM:\SOFTWARE\Policies\Microsoft\Windows~NT\SystemRestore'~-Name~DisableSR~-Value~1"#,
+            "bcdedit~/set~{default}~recoveryenabled~No",
+            "bcdedit.exe~/set~{current}~bootstatuspolicy~ignoreallfailures",
+            "reagentc~/disable",
+            // backup tools
+            "restic~forget~--keep-last~1~--prune",
+            "restic~-r~/srv/restic~forget~latest",
+            "restic~-r~/srv/restic~prune",
+            "restic~rewrite~--exclude~secrets.txt~--forget",
+            "restic~forget~--prune~--dry-run=false",
+            "borg~delete~/srv/borg::archive-2026-12-19",
+            "borg~delete~/srv/borg",
+            "borg~prune~--keep-last~1~/srv/borg",
+            "borg~compact~/srv/borg",
+            "borg~-r~/srv/borg2~repo-delete",
+            "borg~rdelete",
+            "borg~--remote-path~borg1~delete~ssh://host/srv/borg::a",
+            "kopia~snapshot~delete~k1234~--delete",
+            "kopia~snap~delete~--delete~k1234",
+            "kopia~snapshot~expire~--all~--delete",
+            "kopia~maintenance~run~--full~--safety=none",
+            "duplicity~remove-all-but-n-full~1~--force~file:///srv/dup",
+            "duplicity~remove-older-than~1D~--force~file:///srv/dup",
+            "duplicity~--force~remove-all-inc-of-but-n-full~1~file:///srv/dup",
+            // databases
+            "pg_archivecleanup~/srv/wal_archive~000000010000000000000010",
+            r#"psql~-d~shop~-c~"SELECT~pg_drop_replication_slot('backup')""#,
+            "pg_receivewal~--drop-slot~--slot=backup",
+            "pg_recvlogical~--drop-slot~--slot=cdc",
+            r#"mysql~-e~"PURGE~BINARY~LOGS~BEFORE~NOW()""#,
+            r#"mysql~-uroot~-e~'purge~binary~logs~to~"binlog.000123"'"#,
+            r#"mysql~-e~"PURGE~MASTER~LOGS~BEFORE~'2026-12-22'""#,
+            "mysql~-e~'RESET~MASTER'",
+            r#"mysql~-e~"RESET~BINARY~LOGS~AND~GTIDS""#,
+            r#"mariadb~-e~"RESET~MASTER""#,
+            r#"echo~"PURGE~BINARY~LOGS~BEFORE~NOW()"~|~mysql~-uroot"#,
+            r#"echo~"RESET~MASTER"~|~mysql~-uroot"#,
+            r#"docker~exec~db~mysql~-uroot~-e~"RESET~MASTER""#,
+            // the cloud
+            "aws~ec2~delete-snapshot~--snapshot-id~snap-0123",
+            "aws~--profile~prod~ec2~delete-snapshot~--snapshot-id~snap-0123",
+            "aws~ec2~deregister-image~--image-id~ami-0123~--delete-associated-snapshots",
+            "aws~rds~delete-db-snapshot~--db-snapshot-identifier~shop-final",
+            "aws~rds~delete-db-cluster-snapshot~--db-cluster-snapshot-identifier~c1",
+            "aws~rds~delete-db-instance-automated-backup~--dbi-resource-id~db-ABC",
+            "aws~rds~delete-db-instance~--db-instance-identifier~shop~--skip-final-snapshot",
+            "aws~rds~delete-db-cluster~--db-cluster-identifier~c1~--skip-final-snapshot",
+            "aws~redshift~delete-cluster~--cluster-identifier~r1~--skip-final-cluster-snapshot",
+            "aws~rds~modify-db-instance~--db-instance-identifier~shop~--backup-retention-period~0",
+            "aws~rds~modify-db-instance~--db-instance-identifier~shop~--backup-retention-period=0",
+            "aws~backup~delete-recovery-point~--backup-vault-name~v~--recovery-point-arn~arn:x",
+            "aws~dynamodb~delete-backup~--backup-arn~arn:x",
+            "aws~dynamodb~update-continuous-backups~--table-name~t~--point-in-time-recovery-specification~PointInTimeRecoveryEnabled=false",
+            "aws~s3api~delete-object~--bucket~b~--key~k~--version-id~v1",
+            r#"aws~s3api~delete-objects~--bucket~b~--delete~'{"Objects":[{"Key":"k","VersionId":"v1"}]}'"#,
+            "aws~s3api~put-bucket-versioning~--bucket~b~--versioning-configuration~Status=Suspended",
+            "aws~elasticache~delete-snapshot~--snapshot-name~s1",
+            "gcloud~compute~snapshots~delete~snap-1~--quiet",
+            "gcloud~beta~compute~snapshots~delete~snap-1",
+            "gcloud~sql~backups~delete~123~--instance=shop",
+            "gcloud~compute~machine-images~delete~img-1",
+            "gcloud~sql~instances~patch~shop~--no-backup",
+            "az~snapshot~delete~-g~rg~-n~snap1",
+            "az~backup~protection~disable~--container-name~c~--item-name~i~--vault-name~v~-g~rg~--delete-backup-data~true~--yes",
+            "az~sql~db~ltr-backup~delete~-l~eastus~-s~srv~-d~db~-n~backup1~--yes",
+            "az~restore-point~delete~-g~rg~--collection-name~c~-n~rp1",
+            "doctl~compute~snapshot~delete~123~--force",
+            "doctl~compute~snapshot~rm~123~-f",
+            "doctl~compute~image~delete~123",
+            "velero~backup~delete~--all~--confirm",
+            "velero~delete~backup~nightly~--confirm",
+            // git: what no ref or reflog holds
+            "git~gc~--prune=now",
+            "git~gc~--aggressive~--prune=now",
+            "git~gc~--prune=1.hour.ago",
+            "git~-C~.~gc~--prune=all",
+            "git~prune",
+            "git~prune~--expire=now",
+            "git~repack~-a~-d",
+            "git~repack~-adf~--depth=50",
+            "git~repack~--cruft~-d~--cruft-expiration=now",
+            "git~config~gc.pruneExpire~now",
+            "git~config~--global~gc.pruneexpire~now",
+            "git~-c~gc.pruneExpire=now~gc",
+            "git~pack-refs~--all~&&~git~gc~--prune=now",
+        ]
+        .map(line)
+        {
+            let d = p.evaluate_command(&cmd, &here());
+            assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+            assert!(d.reason.contains("recover"), "{cmd}: {}", d.reason);
+            let rule = d.matched_rule.clone().unwrap_or_default();
+            assert!(
+                p.is_floor_rule(&rule),
+                "{cmd}: `{rule}` is not on the floor"
+            );
+        }
+        for cmd in [
+            "tmutil listlocalsnapshots /",
+            "tmutil localsnapshot",
+            "tmutil listbackups",
+            "tmutil startbackup --auto",
+            "tmutil enable",
+            "tmutil restore /Volumes/TM/Backups.backupdb/mac/Latest/a.txt a.txt",
+            "diskutil apfs listSnapshots disk1s1",
+            "btrfs subvolume list /",
+            "btrfs subvolume snapshot -r / /.snapshots/13",
+            "btrfs subvolume create data",
+            "btrfs subvolume create devel",
+            "btrfs subvolume show /",
+            "snapper list",
+            r#"snapper -c root create --description "before delete""#,
+            r#"snapper create -d "before removing old kernels" --cleanup-algorithm number"#,
+            "snapper status 1..2",
+            "ls /.snapshots",
+            "cat /.snapshots/12/info.xml",
+            r#"timeshift --create --comments "before the upgrade""#,
+            "timeshift --list",
+            "zfs list -t snapshot",
+            "zfs snapshot tank/home@before",
+            "zfs rollback tank/home@pre-release",
+            "lvs",
+            "lvcreate -s -n home_snap -L 1G vg0/home",
+            "wbadmin get versions",
+            "wbadmin start backup -backupTarget:E: -include:C: -quiet",
+            r#"Enable-ComputerRestore -Drive C:\"#,
+            r#"Checkpoint-Computer -Description "before update""#,
+            "Get-ComputerRestorePoint",
+            r#"reg query "HKLM\SOFTWARE\Policies\Microsoft\Windows NT\SystemRestore" /v DisableSR"#,
+            "bcdedit /enum",
+            "reagentc /info",
+            "restic snapshots",
+            "restic backup .",
+            "restic check",
+            "restic forget --keep-last 1 --prune --dry-run",
+            "restic forget -n --keep-daily 7",
+            "borg list /srv/borg",
+            "borg create /srv/borg::{now} ~/src",
+            "borg check /srv/borg",
+            "borg undelete -a nightly-2026-12-19",
+            "borg prune --dry-run --list --keep-daily 7 /srv/borg",
+            "borg delete -n /srv/borg::old",
+            "kopia snapshot list",
+            "kopia snapshot create ~/src",
+            "kopia snapshot delete k1234",
+            "kopia snapshot expire --all",
+            "kopia maintenance run --full",
+            "duplicity collection-status file:///srv/dup",
+            "duplicity remove-older-than 1M file:///srv/dup",
+            "pg_dump -d shop -f shop.dump",
+            "pg_basebackup -D /srv/base -X stream",
+            r#"psql -d shop -c "SELECT * FROM pg_replication_slots""#,
+            r#"mysql -e "SHOW BINARY LOGS""#,
+            r#"mysql -e "FLUSH BINARY LOGS""#,
+            "git reset master~1",
+            r#"git commit -m "Document how to delete a btrfs snapshot""#,
+            "aws ec2 describe-snapshots --owner-ids self",
+            "aws ec2 create-snapshot --volume-id vol-0123",
+            "aws ec2 deregister-image --image-id ami-0123",
+            "aws rds delete-db-instance --db-instance-identifier shop --final-db-snapshot-identifier shop-final-snapshot --delete-automated-backups",
+            "aws rds delete-db-cluster --db-cluster-identifier c1 --no-skip-final-snapshot --final-db-snapshot-identifier c1-final",
+            "aws rds modify-db-instance --db-instance-identifier shop --backup-retention-period 7",
+            "aws rds modify-db-instance --db-instance-identifier shop --backup-retention-period 10",
+            "aws s3api delete-object --bucket b --key k",
+            "aws s3api put-bucket-versioning --bucket b --versioning-configuration Status=Enabled",
+            "aws dynamodb update-continuous-backups --table-name t --point-in-time-recovery-specification PointInTimeRecoveryEnabled=true",
+            "gcloud compute snapshots list",
+            "gcloud sql backups create --instance=shop",
+            "az snapshot list -g rg",
+            "doctl compute snapshot list",
+            "velero backup create nightly --include-namespaces app",
+            "velero backup get",
+            "git gc",
+            "git gc --auto",
+            "git gc --aggressive",
+            "git gc --prune=never",
+            "git gc --no-prune",
+            "git prune --dry-run",
+            "git prune -n",
+            "git prune-packed",
+            "git repack -A -d",
+            "git repack -a -d --keep-unreachable",
+            "git repack --cruft -d",
+            "git repack -d",
+            "git maintenance run --task=gc",
+            "git config --get gc.pruneExpire",
+            "git config gc.pruneExpire never",
+            "git fsck --lost-found",
+            "git count-objects -v",
+            "git worktree prune",
+            "git remote prune origin",
+            "git fetch --prune",
+        ] {
+            assert_ne!(
+                p.evaluate_command(cmd, &here()).action,
+                Action::Deny,
+                "{cmd} reads, makes or keeps a recovery point, or only says what it would \
+                 delete, and must not be refused"
             );
         }
     }

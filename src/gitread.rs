@@ -139,20 +139,25 @@ pub fn floor_key(key: &str) -> bool {
         || k.starts_with("includeif.")
 }
 
-/// What a key set to `value` takes away from git's reflog, the recovery
-/// point the starter's asks count on (`git reflog expire*`, on the floor),
-/// or `None` when it takes nothing: the expiry of reflog entries
-/// (`gc.reflogExpire`, `gc.reflogExpireUnreachable`, and their
-/// `gc.<pattern>.` forms), set to anything but never, and the reflog turned
-/// off for the refs that have none yet (`core.logAllRefUpdates` set to
-/// anything but true or always). A value the line does not give is not
-/// known, and counts. Refused in every policy whatever its `git_keys` says
-/// (0.29.1): through 0.29.0 the starter's list held all three keys, so
-/// `git -c gc.reflogExpire=now -c gc.reflogExpireUnreachable=now gc
-/// --prune=now`, which empties every reflog and prunes what it kept, was
-/// asked by the default and ran in observe mode, as did `git config
-/// gc.reflogExpire now` and `git config core.logAllRefUpdates false`
-/// (measured Dec 20, 2026, on the released 0.29.0).
+/// What a key set to `value` takes away from a recovery point git keeps,
+/// said whole, or `None` when it takes nothing. Git's reflog, which the
+/// starter's asks count on (`git reflog expire*`, on the floor): the expiry
+/// of reflog entries (`gc.reflogExpire`, `gc.reflogExpireUnreachable`, and
+/// their `gc.<pattern>.` forms), set to anything but never, and the reflog
+/// turned off for the refs that have none yet (`core.logAllRefUpdates` set
+/// to anything but true or always). And the objects no ref or reflog holds,
+/// which git keeps two weeks before a prune deletes them: their expiry
+/// (`gc.pruneExpire`) set to anything but never. A value the line
+/// does not give is not known, and counts. Refused in every policy whatever
+/// its `git_keys` says (0.29.1): through 0.29.0 the starter's list held the
+/// reflog's three keys, so `git -c gc.reflogExpire=now -c
+/// gc.reflogExpireUnreachable=now gc --prune=now`, which empties every
+/// reflog and prunes what it kept, was asked by the default and ran in
+/// observe mode, as did `git config gc.reflogExpire now` and `git config
+/// core.logAllRefUpdates false` (measured Dec 20, 2026, on the released
+/// 0.29.0); through 0.29.1 so did `git config gc.pruneExpire now` and `git
+/// -c gc.pruneExpire=now gc` (measured Dec 22, 2026, on the released
+/// 0.29.1).
 pub fn recovery_key(key: &str, value: Option<&str>) -> Option<&'static str> {
     let k = key.to_ascii_lowercase();
     let v = value.map(|v| v.trim().to_ascii_lowercase());
@@ -161,19 +166,196 @@ pub fn recovery_key(key: &str, value: Option<&str>) -> Option<&'static str> {
     if expiry {
         return match v.as_deref() {
             Some("never" | "false") => None,
-            _ => Some("shortens how long git's reflog keeps entries"),
+            _ => Some(
+                "shortens how long git's reflog keeps entries, the recovery point for deleted \
+                 branches, resets and dropped stashes",
+            ),
         };
     }
     if k == "core.logallrefupdates" {
         return match v.as_deref() {
             Some("true" | "always" | "yes" | "on" | "1") => None,
-            _ => Some("turns git's reflog off for the refs that have none yet"),
+            _ => Some(
+                "turns git's reflog off for the refs that have none yet, the recovery point for \
+                 deleted branches, resets and dropped stashes",
+            ),
+        };
+    }
+    if k == "gc.pruneexpire" {
+        return match v.as_deref() {
+            Some("never" | "false") => None,
+            _ => Some(
+                "shortens how long git keeps the objects no ref or reflog holds, the recovery \
+                 point for a dropped stash or a discarded add",
+            ),
         };
     }
     // An edit of the whole config, or a section renamed into place, can set
-    // either.
-    (k == "*" || k == "gc.*" || k == "core.*")
-        .then_some("can set the keys that shorten or turn off git's reflog")
+    // any of them.
+    (k == "*" || k == "gc.*" || k == "core.*").then_some(
+        "can set the keys that shorten what git keeps: its reflog and the objects no ref holds, \
+         the recovery point for deleted branches, resets and dropped stashes",
+    )
+}
+
+/// An expiry that keeps everything: git reads `never` and `false` so.
+fn keeps_all(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "never" | "false"
+    )
+}
+
+/// `arg` read as git's long option `name`, which git also takes abbreviated
+/// to any prefix that names no other option, here no shorter than `min`:
+/// `Some` with the value after `=`, if there is one.
+fn long_option<'a>(arg: &'a str, name: &str, min: usize) -> Option<Option<&'a str>> {
+    let rest = arg.strip_prefix("--")?;
+    let (key, value) = match rest.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (rest, None),
+    };
+    (key.len() >= min && name.starts_with(key)).then_some(value)
+}
+
+/// The value of a long option that takes one: after its `=`, or the next
+/// word, which `at` is moved past.
+fn long_value(value: Option<&str>, args: &[&str], at: &mut usize) -> Option<String> {
+    match value {
+        Some(v) => Some(v.to_string()),
+        None => {
+            *at += 1;
+            args.get(*at).map(|s| s.to_string())
+        }
+    }
+}
+
+/// Whether git's `sub`, with the options `args` (those before a `--`),
+/// deletes now what no ref or reflog holds. `gc` with a `--prune=<date>`
+/// other than never (the last of its `--prune` and `--no-prune` counts; a
+/// bare `--prune` is the configured two weeks); `prune` but for its dry run
+/// (`-n`, `--dry-run`) or an `--expire` of never, which deletes the loose
+/// ones; and `repack` packing everything into one (`-a`, `-A` or
+/// `--cruft`) with `-d`, which deletes the packs the unreachable objects
+/// were in, unless it keeps them: `-k` (`--keep-unreachable`), `--cruft`
+/// without a `--cruft-expiration` other than never, or `-A` without an
+/// `--unpack-unreachable` other than never. Each was run for real on Dec
+/// 22, 2026, with git 2.43, on an unreachable commit held in a pack and a
+/// blob left loose.
+fn prunes_now(sub: &str, args: &[&str]) -> bool {
+    match sub {
+        "gc" => {
+            let mut now = false;
+            for a in args {
+                if let Some(v) = long_option(a, "prune", 1) {
+                    now = v.is_some_and(|v| !keeps_all(v));
+                } else if long_option(a, "no-prune", 4).is_some() {
+                    now = false;
+                }
+            }
+            now
+        }
+        "prune" => {
+            let (mut dry, mut expire) = (false, None::<String>);
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i];
+                if a.starts_with("--") {
+                    if long_option(a, "dry-run", 1).is_some() {
+                        dry = true;
+                    } else if long_option(a, "no-dry-run", 4).is_some() {
+                        dry = false;
+                    } else if let Some(v) = long_option(a, "expire", 3) {
+                        expire = long_value(v, args, &mut i);
+                    }
+                } else if let Some(short) = a.strip_prefix('-') {
+                    dry |= short.contains('n');
+                }
+                i += 1;
+            }
+            !dry && !expire.is_some_and(|v| keeps_all(&v))
+        }
+        "repack" => {
+            let (mut all, mut loosen, mut delete, mut keep, mut cruft) =
+                (false, false, false, false, false);
+            let (mut cruft_expiry, mut unpack) = (None::<String>, None::<String>);
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i];
+                if a.starts_with("--") {
+                    if long_option(a, "keep-unreachable", 6).is_some() {
+                        keep = true;
+                    } else if long_option(a, "no-keep-unreachable", 9).is_some() {
+                        keep = false;
+                    } else if a == "--cruft" {
+                        cruft = true;
+                    } else if a == "--no-cruft" {
+                        cruft = false;
+                    } else if let Some(v) = long_option(a, "cruft-expiration", 7) {
+                        cruft_expiry = long_value(v, args, &mut i);
+                    } else if let Some(v) = long_option(a, "unpack-unreachable", 2) {
+                        unpack = long_value(v, args, &mut i);
+                    }
+                } else if let Some(short) = a.strip_prefix('-') {
+                    for c in short.chars() {
+                        match c {
+                            'a' => all = true,
+                            'A' => {
+                                all = true;
+                                loosen = true;
+                            }
+                            'd' => delete = true,
+                            'k' => keep = true,
+                            // `-g` takes the rest of the word as its value.
+                            'g' => break,
+                            _ => {}
+                        }
+                    }
+                }
+                i += 1;
+            }
+            // `--cruft` packs everything into one too, the unreachable
+            // objects into a pack of their own.
+            if !((all || cruft) && delete) || keep {
+                false
+            } else if cruft {
+                cruft_expiry.is_some_and(|v| !keeps_all(&v))
+            } else if loosen {
+                unpack.is_some_and(|v| !keeps_all(&v))
+            } else {
+                true
+            }
+        }
+        _ => false,
+    }
+}
+
+/// A git command that deletes now what no ref or reflog holds, read as the
+/// `git gc --prune=now` it amounts to, so the floor's rule of that name
+/// meets every spelling git reads (`prunes_now`): `git gc --prune=1.hour.ago`,
+/// `git -C repo prune`, `git repack -adf`. Empty for every other line.
+/// Through 0.29.1 each was asked in enforce mode and ran in observe mode
+/// (measured Dec 22, 2026, on the released 0.29.1).
+pub fn prune_views(segment: &str) -> Vec<String> {
+    let tokens = tokenize_public(segment);
+    let l = line(&tokens);
+    let Some(words) = &l.git else {
+        return Vec::new();
+    };
+    let g = globals(words, &l.env);
+    let Some(s) = g.sub else {
+        return Vec::new();
+    };
+    let args: Vec<&str> = words[s + 1..]
+        .iter()
+        .map(String::as_str)
+        .take_while(|a| *a != "--")
+        .collect();
+    if prunes_now(&words[s], &args) {
+        vec!["git gc --prune=now".to_string()]
+    } else {
+        Vec::new()
+    }
 }
 
 /// How the program a key names is read, or `None` for a key that names
@@ -2411,7 +2593,9 @@ mod tests {
 
     /// 0.29.1: the keys that shorten git's reflog or turn it off,
     /// refused whatever a policy's `git_keys` lists; the values that keep it
-    /// as it is or lengthen it are not.
+    /// as it is or lengthen it are not. And since Dec 22, 2026, the key
+    /// that shortens how long git keeps what no ref or reflog holds, which
+    /// 0.29.1 left to the list.
     #[test]
     fn a_key_that_takes_the_reflog_away_is_a_recovery_key() {
         for (k, v) in [
@@ -2424,6 +2608,10 @@ mod tests {
             ("core.logAllRefUpdates", Some("false")),
             ("core.logAllRefUpdates", Some("")),
             ("core.logAllRefUpdates", None),
+            ("gc.pruneExpire", Some("now")),
+            ("gc.pruneExpire", Some("all")),
+            ("GC.PRUNEEXPIRE", Some("1.hour.ago")),
+            ("gc.pruneExpire", None),
             ("gc.*", None),
         ] {
             assert!(recovery_key(k, v).is_some(), "{k} {v:?}");
@@ -2433,8 +2621,10 @@ mod tests {
             ("gc.reflogExpireUnreachable", Some("false")),
             ("core.logAllRefUpdates", Some("true")),
             ("core.logAllRefUpdates", Some("always")),
+            ("gc.pruneExpire", Some("never")),
+            ("gc.pruneExpire", Some("false")),
+            ("gc.worktreePruneExpire", Some("now")),
             ("gc.auto", Some("0")),
-            ("gc.pruneExpire", Some("now")),
             ("user.name", Some("x")),
         ] {
             assert!(recovery_key(k, v).is_none(), "{k} {v:?}");
@@ -2442,6 +2632,84 @@ mod tests {
         let sets = key_sets("git -c gc.reflogExpire=now gc --prune=now");
         assert_eq!(sets[0].value.as_deref(), Some("now"));
         assert!(recovery_key(&sets[0].key, sets[0].value.as_deref()).is_some());
+        let sets = key_sets("git -c gc.pruneExpire=now gc");
+        assert!(recovery_key(&sets[0].key, sets[0].value.as_deref())
+            .is_some_and(|what| what.contains("no ref or reflog holds")));
+    }
+
+    /// What deletes now the objects no ref or reflog holds is read as the
+    /// `git gc --prune=now` it amounts to, in the spellings git reads; what
+    /// keeps them, or only says what it would delete, is read as nothing.
+    #[test]
+    fn a_prune_of_what_no_ref_holds_is_read_as_one_in_every_spelling() {
+        for line in [
+            "git gc --prune=now",
+            "git gc --prune=all",
+            "git gc --prune=1.hour.ago",
+            "git gc --aggressive --prune=now",
+            "git gc --pru=now",
+            "git gc --no-prune --prune=now",
+            "git -C ../other gc --prune=now",
+            "git -c core.x=1 gc --prune=yesterday",
+            "git prune",
+            "git prune --expire=now",
+            "git prune --expire now",
+            "git prune --exp=2.days.ago",
+            "git prune -v",
+            "git prune --dry-run --no-dry-run",
+            "git repack -a -d",
+            "git repack -ad",
+            "git repack -adf --depth=50 --window=250",
+            "git repack -d -a",
+            "git repack -fda",
+            "git repack -a -d --no-keep-unreachable",
+            "git repack -a -d --cruft --cruft-expiration=now",
+            "git repack --cruft -d --cruft-expiration=now",
+            "git repack -A -d --unpack-unreachable=now",
+            "git repack -Ad --unpack-unreachable now",
+            "sudo git repack -a -d",
+        ] {
+            assert_eq!(
+                prune_views(line),
+                vec!["git gc --prune=now".to_string()],
+                "{line}"
+            );
+        }
+        for line in [
+            "git gc",
+            "git gc --auto",
+            "git gc --aggressive",
+            "git gc --prune",
+            "git gc --prune=never",
+            "git gc --prune=now --no-prune",
+            "git gc --cruft",
+            "git prune -n",
+            "git prune --dry-run",
+            "git prune -nv",
+            "git prune --expire=never",
+            "git prune-packed",
+            "git repack -d",
+            "git repack -a",
+            "git repack -A -d",
+            "git repack -a -d -k",
+            "git repack -adk",
+            "git repack -a -d --keep-unreachable",
+            "git repack -a -d --keep-u",
+            "git repack --cruft -d -a",
+            "git repack --cruft -d",
+            "git repack --cruft -d --cruft-expiration=never",
+            "git repack -a -d --cruft --cruft-expiration=never",
+            "git repack -A -d --unpack-unreachable=never",
+            "git repack -g2 -d",
+            "git maintenance run --task=gc",
+            "git fetch --prune",
+            "git remote prune origin",
+            "git worktree prune",
+            "git log -- prune",
+            "echo git prune",
+        ] {
+            assert!(prune_views(line).is_empty(), "{line}");
+        }
     }
 
     #[test]

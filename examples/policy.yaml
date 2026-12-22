@@ -1651,6 +1651,430 @@ rules:
     action: deny
     reason: "diskshadow runs the commands in its script or its input, which the gate does not read, and deleting every shadow copy is one of them. Run it yourself."
     floor: true
+  # The recovery points a system, a backup tool, a database and a cloud
+  # provider keep, and the commands that delete one, shorten how long one is
+  # kept, or turn it off. Each is the delete with nothing behind it, as
+  # deleting a shadow copy is. Through 0.29.1 each was asked in enforce
+  # mode, by the default or by `aws *`, and ran in observe mode and in the
+  # plugin's watch mode (measured Dec 22, 2026, on the released 0.29.1). Where a tool deletes only when told twice
+  # (kopia's `--delete`, duplicity's `--force`), the rule names the second
+  # telling, and a dry run is the policy's to decide.
+  #
+  # Time Machine and APFS: tmutil's deletes (a backup, local snapshots, one
+  # in progress), thinning the local snapshots, and turning automatic
+  # backups off; and diskutil's delete of an APFS snapshot.
+  - match: "tmutil delete*"
+    action: deny
+    reason: "Deleting Time Machine's backups or snapshots destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "tmutil thinlocalsnapshots*"
+    action: deny
+    reason: "Thinning Time Machine's local snapshots deletes them, the recovery point itself. Run it yourself."
+    floor: true
+  - match: "tmutil disable*"
+    action: deny
+    reason: "Turning Time Machine off stops it keeping the recovery point. Do it yourself."
+    floor: true
+  - match: "diskutil*deletesnapshot*"
+    action: deny
+    reason: "Deleting an APFS snapshot destroys the recovery point itself. Run it yourself."
+    floor: true
+  # btrfs, snapper and Timeshift. btrfs takes any prefix of a command word
+  # that names one command (`btrfs sub del`, `btrfs su d`), after its own
+  # options. snapper's delete is also `remove` and `rm`, `cleanup` deletes
+  # what its algorithm picks and `delete-config` the configuration; its
+  # options come before the command, and a description can say anything,
+  # so creating a snapshot or changing one is the policy's to decide.
+  # Timeshift's rsync snapshots are plain directories, which `rm` deletes
+  # as surely as Timeshift does, so they are held by path too. snapper's
+  # snapshots and Time Machine's backups are read-only to `rm`, and the
+  # tools that read or restore from them name their paths, so theirs are
+  # left to the rules above.
+  - match: "btrfs *su* del*"
+    action: deny
+    reason: "Deleting a btrfs subvolume or snapshot destroys it, and a snapshot is the recovery point itself. Run it yourself."
+    floor: true
+  - match: "btrfs *su* de *"
+    action: deny
+    reason: "Deleting a btrfs subvolume or snapshot destroys it, and a snapshot is the recovery point itself. Run it yourself."
+    floor: true
+  - match: "btrfs *su* d *"
+    action: deny
+    reason: "Deleting a btrfs subvolume or snapshot destroys it, and a snapshot is the recovery point itself. Run it yourself."
+    floor: true
+  - match: "snapper*create*"
+    action: ask
+    reason: "Making a snapper snapshot or configuration."
+  - match: "snapper*modify*"
+    action: ask
+    reason: "Changing a snapper snapshot's description, data or cleanup."
+  - match: "snapper*delete*"
+    action: deny
+    reason: "Deleting snapper's snapshots destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "snapper*remove*"
+    action: deny
+    reason: "Deleting snapper's snapshots destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "snapper* rm *"
+    action: deny
+    reason: "Deleting snapper's snapshots destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "snapper*cleanup*"
+    action: deny
+    reason: "snapper's cleanup deletes the snapshots its algorithm picks, the recovery point itself. Run it yourself."
+    floor: true
+  - match: "timeshift*--delete*"
+    action: deny
+    reason: "Deleting Timeshift's snapshots destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match_path: "*/timeshift/snapshots/*"
+    action: deny
+    reason: "This is where Timeshift keeps its snapshots, the recovery point itself. Timeshift writes it; leave it to Timeshift."
+    floor: true
+  - match_path: "*/timeshift-btrfs/snapshots/*"
+    action: deny
+    reason: "This is where Timeshift keeps its snapshots, the recovery point itself. Timeshift writes it; leave it to Timeshift."
+    floor: true
+  # ZFS and LVM. `zfs destroy` takes a snapshot, a bookmark or a dataset
+  # with every snapshot under it; a rollback with `-r` or `-R` destroys the
+  # snapshots newer than the one it rolls back to. `lvremove` takes a
+  # logical volume, a snapshot's among them.
+  - match: "zfs destroy*"
+    action: deny
+    reason: "zfs destroy deletes a snapshot or a dataset with its snapshots, the recovery point itself. Run it yourself."
+    floor: true
+  - match: "zfs rollback* -r*"
+    action: deny
+    reason: "A ZFS rollback with -r or -R destroys every snapshot newer than the one it rolls back to, the recovery point itself. Run it yourself."
+    floor: true
+  - match: "zfs rollback* -fr*"
+    action: deny
+    reason: "A ZFS rollback with -r or -R destroys every snapshot newer than the one it rolls back to, the recovery point itself. Run it yourself."
+    floor: true
+  - match: "lvremove*"
+    action: deny
+    reason: "Removing a logical volume destroys it, and a snapshot volume is the recovery point itself. Run it yourself."
+    floor: true
+  - match: "lvm*lvremove*"
+    action: deny
+    reason: "Removing a logical volume destroys it, and a snapshot volume is the recovery point itself. Run it yourself."
+    floor: true
+  # Windows: Windows Server Backup's deletes and its schedule turned off;
+  # System Restore turned off, by its cmdlet, by WMI's or CIM's Disable on
+  # its class, by wmic, or by the policy value that turns it off; and the
+  # recovery environment turned off, through bcdedit's recovery settings
+  # or reagentc. As with the shadow copies, the command lines are described
+  # here rather than written out.
+  - match: "wbadmin*delete*"
+    action: deny
+    reason: "Deleting Windows backups or their catalog destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "wbadmin*disable*"
+    action: deny
+    reason: "Turning Windows' scheduled backups off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "*Disable-ComputerRestore*"
+    action: deny
+    reason: "Turning System Restore off deletes its restore points, the recovery point itself, and stops new ones. Do it yourself."
+    floor: true
+  - match: "*SystemRestore*.Disable(*"
+    whole_line: true
+    action: deny
+    reason: "Turning System Restore off deletes its restore points, the recovery point itself, and stops new ones. Do it yourself."
+    floor: true
+  - match: "*SystemRestore*-MethodName*Disable*"
+    action: deny
+    reason: "Turning System Restore off deletes its restore points, the recovery point itself, and stops new ones. Do it yourself."
+    floor: true
+  - match: "*SystemRestore*call*Disable*"
+    action: deny
+    reason: "Turning System Restore off deletes its restore points, the recovery point itself, and stops new ones. Do it yourself."
+    floor: true
+  - match: "reg add*SystemRestore*Disable*"
+    action: deny
+    reason: "Turning System Restore off deletes its restore points, the recovery point itself, and stops new ones. Do it yourself."
+    floor: true
+  - match: "*Set-ItemProperty*SystemRestore*Disable*"
+    action: deny
+    reason: "Turning System Restore off deletes its restore points, the recovery point itself, and stops new ones. Do it yourself."
+    floor: true
+  - match: "*New-ItemProperty*SystemRestore*Disable*"
+    action: deny
+    reason: "Turning System Restore off deletes its restore points, the recovery point itself, and stops new ones. Do it yourself."
+    floor: true
+  - match: "bcdedit*/set*recoveryenabled*"
+    action: deny
+    reason: "Changing whether Windows starts its recovery environment can turn off the way back to a working system. Do it yourself."
+    floor: true
+  - match: "bcdedit*/set*bootstatuspolicy*"
+    action: deny
+    reason: "Changing what Windows does after a failed start can turn off its automatic recovery, the way back to a working system. Do it yourself."
+    floor: true
+  - match: "reagentc*/disable*"
+    action: deny
+    reason: "Turning off the Windows recovery environment takes away the way back to a working system. Do it yourself."
+    floor: true
+  # Backup tools. restic's forget and prune, and rewrite's --forget; borg's
+  # delete, prune and compact (borg 2's delete and prune can be undone until
+  # a compact), and its repository delete; kopia's snapshot delete and
+  # expire with --delete, and a maintenance run without its safety margin;
+  # duplicity's removes with --force. A dry run of restic or borg is the
+  # policy's to decide; a `--dry-run=false` is not a dry run.
+  - match: "restic*--dry-run"
+    action: ask
+    reason: "A restic dry run: it shows what would go and changes nothing."
+  - match: "restic*--dry-run *"
+    action: ask
+    reason: "A restic dry run: it shows what would go and changes nothing."
+  - match: "restic* -n"
+    action: ask
+    reason: "A restic dry run: it shows what would go and changes nothing."
+  - match: "restic* -n *"
+    action: ask
+    reason: "A restic dry run: it shows what would go and changes nothing."
+  - match: "restic* forget*"
+    action: deny
+    reason: "restic forget removes snapshots from the repository, the recovery point itself. Run it yourself."
+    floor: true
+  - match: "restic* prune*"
+    action: deny
+    reason: "restic prune deletes the data no snapshot holds, which is what a forgotten snapshot could be recovered from. Run it yourself."
+    floor: true
+  - match: "restic*--forget*"
+    action: deny
+    reason: "restic forget removes snapshots from the repository, the recovery point itself. Run it yourself."
+    floor: true
+  - match: "borg*--dry-run"
+    action: ask
+    reason: "A borg dry run: it shows what would go and changes nothing."
+  - match: "borg*--dry-run *"
+    action: ask
+    reason: "A borg dry run: it shows what would go and changes nothing."
+  - match: "borg* -n"
+    action: ask
+    reason: "A borg dry run: it shows what would go and changes nothing."
+  - match: "borg* -n *"
+    action: ask
+    reason: "A borg dry run: it shows what would go and changes nothing."
+  - match: "borg* delete*"
+    action: deny
+    reason: "borg delete removes archives or the whole repository, the recovery point itself. Run it yourself."
+    floor: true
+  - match: "borg* repo-delete*"
+    action: deny
+    reason: "borg delete removes archives or the whole repository, the recovery point itself. Run it yourself."
+    floor: true
+  - match: "borg* rdelete*"
+    action: deny
+    reason: "borg delete removes archives or the whole repository, the recovery point itself. Run it yourself."
+    floor: true
+  - match: "borg* prune*"
+    action: deny
+    reason: "borg prune removes every archive its rules do not keep, the recovery point itself. Run it yourself."
+    floor: true
+  - match: "borg* compact*"
+    action: deny
+    reason: "borg compact deletes what deleted and pruned archives held, the last of the recovery point. Run it yourself."
+    floor: true
+  - match: "kopia*snap* delete*--delete*"
+    action: deny
+    reason: "kopia's snapshot delete with --delete removes snapshots, the recovery point itself. Run it yourself."
+    floor: true
+  - match: "kopia*snap* expire*--delete*"
+    action: deny
+    reason: "kopia's snapshot expire with --delete removes every snapshot its policy no longer keeps, the recovery point itself. Run it yourself."
+    floor: true
+  - match: "kopia*maintenance*--safety=none*"
+    action: deny
+    reason: "Maintenance without kopia's safety margin deletes at once what deleted snapshots held, the last of the recovery point. Run it yourself."
+    floor: true
+  - match: "duplicity*remove-*--force*"
+    action: deny
+    reason: "duplicity's remove with --force deletes backup sets, the recovery point itself. Run it yourself."
+    floor: true
+  - match: "duplicity*--force*remove-*"
+    action: deny
+    reason: "duplicity's remove with --force deletes backup sets, the recovery point itself. Run it yourself."
+    floor: true
+  # Databases. PostgreSQL's WAL archive, cleaned by pg_archivecleanup, and
+  # the WAL a replication slot holds for a standby or a backup, which
+  # dropping the slot lets the server remove. MySQL's and
+  # MariaDB's binary logs, purged or reset; a reset spelled `RESET MASTER`
+  # is read with the client that runs it, so git's `reset master` is not
+  # one.
+  - match: "pg_archivecleanup*"
+    action: deny
+    reason: "pg_archivecleanup deletes WAL from the archive, the recovery point for a restore to a moment in time. Run it yourself."
+    floor: true
+  - match: "*pg_drop_replication_slot*"
+    action: deny
+    reason: "Dropping a replication slot lets the server delete the WAL it held for a standby or a backup, the recovery point for a restore to a moment in time. Run it yourself."
+    floor: true
+  - match: "pg_rec*--drop-slot*"
+    action: deny
+    reason: "Dropping a replication slot lets the server delete the WAL it held for a standby or a backup, the recovery point for a restore to a moment in time. Run it yourself."
+    floor: true
+  - match: "*purge binary logs*"
+    action: deny
+    reason: "Purging the binary logs deletes them, the recovery point for a restore to a moment in time. Run it yourself."
+    floor: true
+  - match: "*purge master logs*"
+    action: deny
+    reason: "Purging the binary logs deletes them, the recovery point for a restore to a moment in time. Run it yourself."
+    floor: true
+  - match: "*reset binary logs*"
+    action: deny
+    reason: "Resetting the binary logs deletes every one of them, the recovery point for a restore to a moment in time. Run it yourself."
+    floor: true
+  - match: "*mysql*reset master*"
+    action: deny
+    reason: "Resetting the binary logs deletes every one of them, the recovery point for a restore to a moment in time. Run it yourself."
+    floor: true
+  - match: "*mariadb*reset master*"
+    action: deny
+    reason: "Resetting the binary logs deletes every one of them, the recovery point for a restore to a moment in time. Run it yourself."
+    floor: true
+  - match: "*reset master*mysql*"
+    whole_line: true
+    action: deny
+    reason: "Resetting the binary logs deletes every one of them, the recovery point for a restore to a moment in time. Run it yourself."
+    floor: true
+  - match: "*reset master*mariadb*"
+    whole_line: true
+    action: deny
+    reason: "Resetting the binary logs deletes every one of them, the recovery point for a restore to a moment in time. Run it yourself."
+    floor: true
+  # The cloud. AWS: snapshots of EBS, RDS, Aurora, Redshift and ElastiCache,
+  # RDS's automated backups, AWS Backup's recovery points, the backups of
+  # DynamoDB and FSx, a database deleted with no final snapshot, automated
+  # backups turned off, DynamoDB's point-in-time recovery turned off, an S3
+  # object's versions deleted or versioning suspended, and an image
+  # deregistered with its snapshots. Google Cloud: snapshots, backups and
+  # machine images, and Cloud SQL's backups turned off. Azure: snapshots,
+  # backups, restore points and a backup item's protection. DigitalOcean's
+  # snapshots and images, and Velero's backups. Each operation is named
+  # whole: deleting a database with a final snapshot is not one of them.
+  - match: "aws * delete-snapshot*"
+    action: deny
+    reason: "Deleting a cloud snapshot destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "aws * delete-db-snapshot*"
+    action: deny
+    reason: "Deleting a cloud snapshot destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "aws * delete-db-cluster-snapshot*"
+    action: deny
+    reason: "Deleting a cloud snapshot destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "aws * delete-cluster-snapshot*"
+    action: deny
+    reason: "Deleting a cloud snapshot destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "aws * delete-db-instance-automated-backup*"
+    action: deny
+    reason: "Deleting a cloud backup destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "aws * delete-db-cluster-automated-backup*"
+    action: deny
+    reason: "Deleting a cloud backup destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "aws * delete-recovery-point*"
+    action: deny
+    reason: "Deleting a cloud backup destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "aws * delete-backup*"
+    action: deny
+    reason: "Deleting a cloud backup or its plan destroys the recovery point or stops it being kept. Run it yourself."
+    floor: true
+  - match: "aws *--skip-final-*snapshot*"
+    action: deny
+    reason: "Deleting a database with no final snapshot leaves no recovery point to restore it from. Keep the final snapshot, or run it yourself."
+    floor: true
+  - match: "aws *--backup-retention-period 0*"
+    action: deny
+    reason: "A retention period of 0 turns the database's automated backups off and deletes them, the recovery point itself. Do it yourself."
+    floor: true
+  - match: "aws *--backup-retention-period=0*"
+    action: deny
+    reason: "A retention period of 0 turns the database's automated backups off and deletes them, the recovery point itself. Do it yourself."
+    floor: true
+  - match: "aws *PointInTimeRecoveryEnabled=false*"
+    action: deny
+    reason: "Turning point-in-time recovery off deletes the recovery point it kept. Do it yourself."
+    floor: true
+  - match: "aws * delete-object*--version-id*"
+    action: deny
+    reason: "Deleting an object's version deletes it for good: versions are the bucket's recovery point. Run it yourself."
+    floor: true
+  - match: "aws * delete-objects*versionid*"
+    action: deny
+    reason: "Deleting an object's version deletes it for good: versions are the bucket's recovery point. Run it yourself."
+    floor: true
+  - match: "aws * put-bucket-versioning*suspended*"
+    action: deny
+    reason: "Suspending versioning stops the bucket keeping the versions it recovers from. Do it yourself."
+    floor: true
+  - match: "aws *--delete-associated-snapshots*"
+    action: deny
+    reason: "Deleting an image with its snapshots destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "gcloud *snapshots delete*"
+    action: deny
+    reason: "Deleting a cloud snapshot destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "gcloud *backups delete*"
+    action: deny
+    reason: "Deleting a cloud backup destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "gcloud *machine-images delete*"
+    action: deny
+    reason: "Deleting a machine image destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "gcloud *sql instances patch*--no-backup*"
+    action: deny
+    reason: "Turning a database's automated backups off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "az *snapshot delete*"
+    action: deny
+    reason: "Deleting a cloud snapshot destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "az *backup delete*"
+    action: deny
+    reason: "Deleting a cloud backup destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "az backup protection disable*"
+    action: deny
+    reason: "Turning a backup item's protection off stops the recovery point being kept, and can delete the backups it has. Do it yourself."
+    floor: true
+  - match: "az *restore-point*delete*"
+    action: deny
+    reason: "Deleting a restore point destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "doctl *snapshot delete*"
+    action: deny
+    reason: "Deleting a cloud snapshot destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "doctl *snapshot d *"
+    action: deny
+    reason: "Deleting a cloud snapshot destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "doctl *snapshot rm *"
+    action: deny
+    reason: "Deleting a cloud snapshot destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "doctl *image delete*"
+    action: deny
+    reason: "Deleting a snapshot or an image destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "velero*backup delete*"
+    action: deny
+    reason: "Deleting a Velero backup destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "velero*delete backup*"
+    action: deny
+    reason: "Deleting a Velero backup destroys the recovery point itself. Run it yourself."
+    floor: true
   - match: "kubectl delete*"
     action: deny
     reason: "kubectl delete is blocked. Use a manifest change + apply."
@@ -1794,6 +2218,23 @@ rules:
   - match_path: "*/.git/modules/*/logs/*"
     action: deny
     reason: "This is git's reflog, the recovery point for deleted branches, resets and dropped stashes. Git writes it; leave it to git."
+    floor: true
+  # What no ref or reflog holds: git keeps an object two weeks after the
+  # last ref or reflog entry that held it goes (`gc.pruneExpire`), so a
+  # dropped stash or a discarded `git add` can still be had (`git fsck
+  # --lost-found`). `git gc` with a `--prune=` other than never, `git
+  # prune` other than its dry run, and `git repack -a -d`, which leaves the
+  # unreachable objects out of the pack it writes and deletes the packs
+  # that held them (`-A`, `-k` and `--cruft` keep them, unless told to
+  # drop them now), each delete them now. Each is read as the `git gc --prune=now` it
+  # amounts to, in every spelling git reads, short options run together
+  # and long ones abbreviated (`gitread::prune_views`), and the key that
+  # shortens the two weeks is refused with `git_keys`, whatever a policy's
+  # list says. Through 0.29.1 each was asked in enforce mode and ran in
+  # observe mode (measured Dec 22, 2026, on the released 0.29.1).
+  - match: "git gc*--prune=now*"
+    action: deny
+    reason: "Pruning now deletes the objects no ref or reflog holds, which git keeps for two weeks as the recovery point for a dropped stash or a discarded add. Run it yourself."
     floor: true
   - match: "git push*"
     action: ask
