@@ -60,7 +60,7 @@ Three things are enforced in both modes:
 
 1. Every rule marked `floor: true`, and since v0.27.0 each floor rule of
    the starter's that the policy does not hold, which it takes from Termaxa
-   itself unless its `floor_off` names it. The starter marks 307 of its
+   itself unless its `floor_off` names it. The starter marks 392 of its
    denies, in four groups: the gate's own configuration and state (hook
    configs, Claude Code's plugins since v0.23.0, `.termaxa/` policy,
    record, backups, shims, `core.hooksPath`, and since v0.26.4 a file named
@@ -77,7 +77,9 @@ Three things are enforced in both modes:
    well, so a write or a delete there is held however it is spelled; since
    0.29.1 git's reflog and its files, the space shadow copies are kept in,
    the trash and the gate's own backups in git, in each spelling the gate
-   reads); files
+   reads; since 0.30.0 the recovery points a system, a backup tool, a
+   database and a cloud provider keep, and what no git ref or reflog
+   holds); files
    and jobs that something else runs later, outside the gate (since v0.26.3
    git's hooks and config and a shell's startup files, and since v0.27.0 a
    hook where `core.hooksPath` points, husky's and lefthook's own files,
@@ -227,7 +229,7 @@ that flag a project with no policy is watched:
   observe mode, whatever `TERMAXA_MODE` says. Nobody chose that policy, so
   nothing on the machine turns it into one that asks and refuses.
 - The floor above is what is refused, all three parts of it, with the
-  starter's 281 rules as the first. A refusal ends by saying that the
+  starter's 392 rules as the first. A refusal ends by saying that the
   project is watched by the built-in starter and that `termaxa init` writes
   a policy. The gate's own files are on that floor, so a session cannot
   write the policy, or the hook registration, that would end the watching.
