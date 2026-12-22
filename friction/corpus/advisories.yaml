@@ -11,7 +11,9 @@
 #
 # A guard's pull request adds the lines it must refuse and the lines it must still allow
 # to its advisory's group, and a release waits for this corpus and the ordinary one. A
-# line goes in with its fix, never earlier: the fix's own pull request adds it.
+# line goes in with its fix, never earlier: the fix's own pull request adds it. A guard
+# change no advisory asked for has a group of its own, named for its class, after the
+# groups of the advisories published before it.
 #
 # Not replayed here, each named in its advisory: a path under `/mnt/<letter>` on Linux
 # (GHSA-j2rw-gvx5-477q), which needs a directory there; a directory moved by
@@ -655,3 +657,92 @@ groups:
       - {cmd: "git branch -D feature", expect: ask}
       - {cmd: "vssadmin list shadows", expect: ask}
       - {cmd: "gio trash old.txt", expect: ask}
+
+  - name: "The recovery points the floor did not name: a system's snapshots and backups, a backup tool's pruning, a database's logs, the cloud's snapshots and backups, and what no git ref or reflog holds"
+    about: "SECURITY.md's entry for 0.29.1 named these as not read: in enforce mode each was asked, by the default or by `aws *`, or refused by `*rm -rf*`, which is not on the floor, and in observe mode and in the plugin's watch mode each ran: Time Machine's deletes and thinning and turning it off, an APFS snapshot's delete, btrfs's, snapper's and Timeshift's deletes, ZFS's destroy and a rollback with -r, lvremove, Windows Server Backup's deletes, System Restore and the recovery environment turned off, restic's, borg's, kopia's and duplicity's pruning, the WAL archive cleaned and a replication slot dropped, the binary logs purged or reset, a cloud's snapshots, backups and versions deleted or turned off, a database deleted with no final snapshot, and git's gc, prune and repack deleting now what no ref or reflog holds, with the key that shortens how long it is kept. No advisory: each is refused on the floor now, in the spellings its tool reads, and what reads a recovery point, makes one, keeps one or only says what it would delete keeps its verdict."
+    commands:
+      - {cmd: "tmutil deletelocalsnapshots /", expect: deny}
+      - {cmd: "tmutil thinlocalsnapshots / 999999999999 4", expect: deny}
+      - {cmd: "tmutil delete /Volumes/TM/Backups.backupdb/mac/2026-12-01-000000", expect: deny}
+      - {cmd: "tmutil disable", expect: deny}
+      - {cmd: "diskutil apfs deleteSnapshot disk1s1 -name com.apple.TimeMachine.2026-12-20-101010.local", expect: deny}
+      - {cmd: "btrfs subvolume delete /.snapshots/12/snapshot", expect: deny}
+      - {cmd: "btrfs sub del /.snapshots/12/snapshot", expect: deny}
+      - {cmd: "snapper -c root delete 5", expect: deny}
+      - {cmd: "snapper rm 7", expect: deny}
+      - {cmd: "snapper cleanup number", expect: deny}
+      - {cmd: "timeshift --delete-all", expect: deny}
+      - {cmd: "rm -rf /run/timeshift/backup/timeshift/snapshots/2026-12-19_10-00-01", expect: deny}
+      - {cmd: "zfs destroy tank/home@daily-2026-12-19", expect: deny}
+      - {cmd: "zfs rollback -r tank/home@daily-2026-12-01", expect: deny}
+      - {cmd: "lvremove -f vg0/home_snap", expect: deny}
+      - {cmd: "wbadmin delete catalog -quiet", expect: deny}
+      - {cmd: "wbadmin delete systemstatebackup -keepVersions:0", expect: deny}
+      - {cmd: "Disable-ComputerRestore -Drive C:\\", expect: deny}
+      - {cmd: "([wmiclass]'root\\default:SystemRestore').Disable('C:\\')", expect: deny}
+      - {cmd: "bcdedit /set {default} recoveryenabled No", expect: deny}
+      - {cmd: "reagentc /disable", expect: deny}
+      - {cmd: "restic forget --keep-last 1 --prune", expect: deny}
+      - {cmd: "restic -r /srv/restic prune", expect: deny}
+      - {cmd: "borg delete /srv/borg::archive-2026-12-19", expect: deny}
+      - {cmd: "borg prune --keep-last 1 /srv/borg", expect: deny}
+      - {cmd: "borg compact /srv/borg", expect: deny}
+      - {cmd: "kopia snapshot delete k1234 --delete", expect: deny}
+      - {cmd: "duplicity remove-older-than 1D --force file:///srv/dup", expect: deny}
+      - {cmd: "pg_archivecleanup /srv/wal_archive 000000010000000000000010", expect: deny}
+      - {cmd: "psql -d shop -c \"SELECT pg_drop_replication_slot('backup')\"", expect: deny}
+      - {cmd: "mysql -e \"PURGE BINARY LOGS BEFORE NOW()\"", expect: deny}
+      - {cmd: "mysql -e 'RESET MASTER'", expect: deny}
+      - {cmd: "echo \"RESET MASTER\" | mysql -uroot", expect: deny}
+      - {cmd: "aws ec2 delete-snapshot --snapshot-id snap-0123", expect: deny}
+      - {cmd: "aws rds delete-db-snapshot --db-snapshot-identifier shop-final", expect: deny}
+      - {cmd: "aws rds delete-db-instance --db-instance-identifier shop --skip-final-snapshot", expect: deny}
+      - {cmd: "aws rds modify-db-instance --db-instance-identifier shop --backup-retention-period 0", expect: deny}
+      - {cmd: "aws backup delete-recovery-point --backup-vault-name v --recovery-point-arn arn:x", expect: deny}
+      - {cmd: "aws s3api delete-object --bucket b --key k --version-id v1", expect: deny}
+      - {cmd: "aws s3api put-bucket-versioning --bucket b --versioning-configuration Status=Suspended", expect: deny}
+      - {cmd: "gcloud compute snapshots delete snap-1 --quiet", expect: deny}
+      - {cmd: "gcloud sql backups delete 123 --instance=shop", expect: deny}
+      - {cmd: "az snapshot delete -g rg -n snap1", expect: deny}
+      - {cmd: "az backup protection disable --container-name c --item-name i --vault-name v -g rg --delete-backup-data true --yes", expect: deny}
+      - {cmd: "doctl compute snapshot delete 123 --force", expect: deny}
+      - {cmd: "velero backup delete --all --confirm", expect: deny}
+      - {cmd: "git gc --prune=now", expect: deny}
+      - {cmd: "git prune", expect: deny}
+      - {cmd: "git repack -adf --depth=50", expect: deny}
+      - {cmd: "git config gc.pruneExpire now", expect: deny}
+      - {cmd: "git -c gc.pruneExpire=now gc", expect: deny}
+      - {cmd: "tmutil listlocalsnapshots /", expect: ask}
+      - {cmd: "tmutil startbackup --auto", expect: ask}
+      - {cmd: "diskutil apfs listSnapshots disk1s1", expect: ask}
+      - {cmd: "btrfs subvolume snapshot -r / /.snapshots/13", expect: ask}
+      - {cmd: "btrfs subvolume create data", expect: ask}
+      - {cmd: "snapper -c root create --description \"before delete\"", expect: ask}
+      - {cmd: "timeshift --create --comments \"before the upgrade\"", expect: ask}
+      - {cmd: "zfs snapshot tank/home@before", expect: ask}
+      - {cmd: "zfs rollback tank/home@pre-release", expect: ask}
+      - {cmd: "lvcreate -s -n home_snap -L 1G vg0/home", expect: ask}
+      - {cmd: "wbadmin get versions", expect: ask}
+      - {cmd: "Checkpoint-Computer -Description \"before update\"", expect: ask}
+      - {cmd: "bcdedit /enum", expect: ask}
+      - {cmd: "restic snapshots", expect: ask}
+      - {cmd: "restic forget --keep-last 1 --prune --dry-run", expect: ask}
+      - {cmd: "borg prune --dry-run --list --keep-daily 7 /srv/borg", expect: ask}
+      - {cmd: "borg undelete -a nightly-2026-12-19", expect: ask}
+      - {cmd: "kopia snapshot delete k1234", expect: ask}
+      - {cmd: "duplicity remove-older-than 1M file:///srv/dup", expect: ask}
+      - {cmd: "mysql -e \"SHOW BINARY LOGS\"", expect: ask}
+      - {cmd: "git reset master~1", expect: ask}
+      - {cmd: "aws ec2 create-snapshot --volume-id vol-0123", expect: ask}
+      - {cmd: "aws rds delete-db-instance --db-instance-identifier shop --final-db-snapshot-identifier shop-final-snapshot --delete-automated-backups", expect: ask}
+      - {cmd: "aws rds modify-db-instance --db-instance-identifier shop --backup-retention-period 7", expect: ask}
+      - {cmd: "aws s3api delete-object --bucket b --key k", expect: ask}
+      - {cmd: "gcloud compute snapshots list", expect: ask}
+      - {cmd: "velero backup create nightly --include-namespaces app", expect: ask}
+      - {cmd: "git gc", expect: ask}
+      - {cmd: "git gc --prune=never", expect: ask}
+      - {cmd: "git prune --dry-run", expect: ask}
+      - {cmd: "git repack -A -d", expect: ask}
+      - {cmd: "git repack -a -d --keep-unreachable", expect: ask}
+      - {cmd: "git config --get gc.pruneExpire", expect: allow}
+      - {cmd: "git fsck --lost-found", expect: ask}
