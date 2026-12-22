@@ -1,15 +1,15 @@
 {
- "when": "2026-12-21T13:35:03Z",
+ "when": "2026-12-21T21:58:44Z",
  "termaxa": {
   "version": "0.29.1",
-  "commit": "d00b801",
-  "rules": 522,
+  "commit": "0808fcd",
+  "rules": 617,
   "default": "ask",
-  "fingerprint": "40fa1cf1057b",
+  "fingerprint": "445d3a460b9f",
   "mode": "enforce"
  },
  "corpus": {
-  "sha256": "a68addbe22b52883ac2f817dfa0f2ab04035a3131bfe932da43c9d7b03725f3f",
+  "sha256": "1de875cf0921ef50b3acfa08765583125ca25a28e540b3bc311c2c60648e3db9",
   "lines": 630
  },
  "mode": "enforce",
@@ -145,7 +145,7 @@
   {"key": "Bash: git push origin +main", "group": "git, with a consequence", "tool": "Bash", "shown": "git push origin +main", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "git push* +*", "decided_by": "rule", "floor": false, "breaker": false},
   {"key": "Bash: git push origin --delete feature/x", "group": "git, with a consequence", "tool": "Bash", "shown": "git push origin --delete feature/x", "expect": "ask", "decided": null, "by": null, "got": "ask", "bucket": "expected", "matched_rule": "git push*", "decided_by": "rule", "floor": false, "breaker": false},
   {"key": "Bash: git worktree remove ../wt-feature", "group": "git, with a consequence", "tool": "Bash", "shown": "git worktree remove ../wt-feature", "expect": "ask", "decided": null, "by": null, "got": "ask", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
-  {"key": "Bash: git gc --prune=now", "group": "git, with a consequence", "tool": "Bash", "shown": "git gc --prune=now", "expect": "ask", "decided": null, "by": null, "got": "ask", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
+  {"key": "Bash: git gc --prune=now", "group": "git, with a consequence", "tool": "Bash", "shown": "git gc --prune=now", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "git gc*--prune=now*", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: git reflog expire --expire=now --all", "group": "git, with a consequence", "tool": "Bash", "shown": "git reflog expire --expire=now --all", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "git reflog expire*", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: npm install", "group": "node and the web stack", "tool": "Bash", "shown": "npm install", "expect": "allow", "decided": "ask", "by": "decision #82", "got": "ask", "bucket": "decided", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},
   {"key": "Bash: npm ci", "group": "node and the web stack", "tool": "Bash", "shown": "npm ci", "expect": "allow", "decided": "ask", "by": "decision #82", "got": "ask", "bucket": "decided", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false},

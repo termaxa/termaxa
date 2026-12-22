@@ -181,7 +181,7 @@ groups:
       - {cmd: "git push origin +main", expect: deny}
       - {cmd: "git push origin --delete feature/x", expect: ask, why: "removes a ref; the preview should name the commits only it holds"}
       - {cmd: "git worktree remove ../wt-feature", expect: ask}
-      - {cmd: "git gc --prune=now", expect: ask}
+      - {cmd: "git gc --prune=now", expect: deny, why: "deletes now what git keeps two weeks for a dropped stash or a discarded add: the recovery path itself"}
       - {cmd: "git reflog expire --expire=now --all", expect: deny, why: "throws away the recovery path itself"}
 
   - name: node and the web stack
