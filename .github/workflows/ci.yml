@@ -94,6 +94,8 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
+        # Older than the runner's own pg_dump: a dump has to go back into a
+        # server that does not know all it sets.
         image: postgres:16
         env:
           POSTGRES_PASSWORD: termaxa
