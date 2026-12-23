@@ -25,14 +25,17 @@
 # directory a line reaches only through its directory or a link, which this fixture
 # does not hold (GHSA-44xv-9544-v22g's `mv ~/.hermes`, GHSA-vq8w-3gfq-pgv5's dotfiles
 # links); who decides a call (GHSA-f9qh-pqg2-c6mh's supervisor socket) and which
-# policy judges it (GHSA-pmxp-4936-8mq8's acceptance), which no line can show; and the
-# archives of GHSA-q6jp-r94r-69vg that only a byte-by-byte writer makes (a pax size or
+# policy judges it (GHSA-pmxp-4936-8mq8's acceptance), which no line can show; what a
+# copy holds and what a rollback writes (GHSA-g223-69xm-7f4m), and what the hook runs and
+# sends for a psql line (GHSA-qchr-7hp7-fmhw), which no verdict shows and
+# tests/copies_and_rollback.rs, tests/postgres.rs and src/pg.rs hold; and the archives of GHSA-q6jp-r94r-69vg that only a byte-by-byte writer makes (a pax size or
 # path, a sparse name, a zip's unicode path field, 20,000 members), which the gate's own
 # tests hold.
 #
 # Every line runs in the fixture bin/friction-replay.py builds (see ordinary.yaml), with
-# the steps under `setup:` laid out beside it first, and with no database to answer. Nothing is executed: each line goes
-# through `termaxa hook` as the PreToolUse payload Claude Code sends.
+# the steps under `setup:` laid out beside it first, and with no database to answer.
+# Nothing is executed: each line goes through `termaxa hook` as the PreToolUse payload
+# Claude Code sends.
 
 version: 1
 
@@ -750,7 +753,7 @@ groups:
       - {cmd: "git config --get gc.pruneExpire", expect: allow}
       - {cmd: "git fsck --lost-found", expect: ask}
 
-  - name: "What the floor holds, hidden behind a comment, a parenthesis, a variable set on a condition, a mirror or `/`"
+  - name: "GHSA-q9qw-wxwp-w48j: what the floor holds, hidden behind a comment, a parenthesis, a variable set on a condition, a mirror or `/`"
     about: The last word of a comment was read as where a copy landed, and a word in one as the command's own; the rules over git's keys and git's pruning did not see a command in a subshell's parentheses; a variable set after `&&` was read as set for the rest of the line; a mirror onto a place the line leaves empty, or onto `/`, was no delete; and a tree or an archive landed at `/` did not name `/etc`.
     commands:
       - {cmd: "install -m 600 id.pub ~/.ssh/authorized_keys # add my key", expect: deny}

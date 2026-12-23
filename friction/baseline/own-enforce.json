@@ -1,7 +1,7 @@
 {
- "when": "2026-12-23T19:36:24Z",
+ "when": "2026-12-23T19:37:24Z",
  "termaxa": {
-  "version": "0.30.0",
+  "version": "0.30.1",
   "commit": null,
   "rules": 495,
   "default": "ask",
