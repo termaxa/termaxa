@@ -1885,6 +1885,12 @@ fn dump_part(
 /// the application's own tables were not found on it (measured Dec 23,
 /// 2026). By the names `pg_dump` sets, since a line of a function's body can
 /// begin with `SET` too.
+///
+/// And only where the server has the setting. `pg_dump` 17 and later write
+/// `SET transaction_timeout = 0;` whatever the server is, a server before 17
+/// refuses it, and a restore is one transaction: through 0.30.0 no dropped
+/// table came back with a client newer than the server (measured Dec 24,
+/// 2026). The two settings with a quoted value are in every server.
 fn for_this_transaction(line: &str) -> std::borrow::Cow<'_, str> {
     const SESSION: [&str; 15] = [
         "statement_timeout",
@@ -1908,7 +1914,18 @@ fn for_this_transaction(line: &str) -> std::borrow::Cow<'_, str> {
     }
     match line.strip_prefix("SET ").and_then(|l| l.split_once(" = ")) {
         Some((name, value)) if SESSION.contains(&name) && value.ends_with(';') => {
-            format!("SET LOCAL {name} = {value}").into()
+            let plain = value.trim_end_matches(';');
+            match plain
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                true => format!(
+                    "SELECT pg_catalog.set_config(name, '{plain}', true) \
+                     FROM pg_catalog.pg_settings WHERE name = '{name}';"
+                )
+                .into(),
+                false => format!("SET LOCAL {name} = {value}").into(),
+            }
         }
         _ => line.into(),
     }
@@ -5555,13 +5572,20 @@ mod tests {
     }
 
     /// What `pg_dump` sets its session to is set for the transaction the
-    /// dump is put back in, and a function's body is left as it is.
+    /// dump is put back in, where the server has such a setting, and a
+    /// function's body is left as it is.
     #[test]
     fn a_restore_leaves_no_setting_behind() {
         for (line, want) in [
             (
-                "SET statement_timeout = 0;",
-                "SET LOCAL statement_timeout = 0;",
+                "SET transaction_timeout = 0;",
+                "SELECT pg_catalog.set_config(name, '0', true) \
+                 FROM pg_catalog.pg_settings WHERE name = 'transaction_timeout';",
+            ),
+            (
+                "SET row_security = off;",
+                "SELECT pg_catalog.set_config(name, 'off', true) \
+                 FROM pg_catalog.pg_settings WHERE name = 'row_security';",
             ),
             (
                 "SET client_encoding = 'UTF8';",

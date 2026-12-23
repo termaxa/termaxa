@@ -33,6 +33,7 @@ If `PGPASSWORD` was set where an agent ran and `termaxa log -n 1000` shows a `ps
 - Behind a pooler that hands one connection to one client after another (PgBouncer, Supabase), a preview left the connection read-only, since v0.14.1, so the application's next `INSERT` failed, and a rollback left it with an empty search path. Every setting is the gate's own transaction's now (#270).
 - On Claude Code the plan of a `terraform apply` is waited for up to 40 seconds. Since v0.29.0 an apply whose plan took more than eight was refused in both modes, in words about a network share. Elsewhere it is given four, and where it is not ready the question says so (#270).
 - Hooks that run at the same moment each keep their own copy, list it, and add to one audit chain (#270).
+- A dropped table comes back where `pg_dump` is newer than the server, `pg_dump` 18 with PostgreSQL 16 for one. From version 17 on `pg_dump` writes a setting an older server does not know, `transaction_timeout`, and the rollback stopped at it and put nothing back; the dump itself was whole. A setting is set now where the server has it, and a backup an earlier version made comes back too. Found by this release's own CI job on a real server, whose tests pass with the clients of versions 16 to 19 on the servers of 14 to 19 that each can dump (#270).
 
 ### Measured and documented
 
