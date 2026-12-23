@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AuditEntry {
@@ -205,6 +205,78 @@ fn private_append(path: &Path) -> std::io::Result<std::fs::File> {
     opts.open(path)
 }
 
+/// How long an entry waits for its turn. Any program can hold a lock, and a
+/// hook has to answer; a test's threads are waited for on the slowest machine.
+const LONGEST_TURN: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 1 });
+
+/// The turn to add to the log, `None` where there is none to be had within
+/// `wait`. It ends with the file that is returned, or with the process. A
+/// file of its own, because the log has readers.
+fn turn(path: &Path, wait: Duration) -> Option<fs::File> {
+    let until = Instant::now() + wait;
+    loop {
+        match take(path) {
+            Ok(file) => return Some(file),
+            Err(e) if is_taken(&e) && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+// The standard library locks a file too, from Rust 1.89 on, and the gate
+// builds with older ones.
+#[cfg(unix)]
+fn take(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let file = private_append(path)?;
+    // SAFETY: the descriptor is open for as long as `file` is.
+    match unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } {
+        0 => Ok(file),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+#[cfg(unix)]
+fn is_taken(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::WouldBlock
+}
+
+/// Opened for this process alone, which is a lock on Windows: a second one
+/// gets a sharing violation.
+#[cfg(windows)]
+fn take(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true).share_mode(0).open(path)
+}
+
+#[cfg(windows)]
+fn is_taken(e: &std::io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn take(path: &Path) -> std::io::Result<fs::File> {
+    let _ = path;
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_taken(_: &std::io::Error) -> bool {
+    false
+}
+
+/// Add a line to a file other hooks add to, in one write: the text and its
+/// newline in two let another's line in between, and both were unreadable
+/// after (2 of 24 backups made eight at a time were on the disk and in no
+/// list, Dec 23, 2026).
+pub fn add_line(file: &mut fs::File, line: &str) -> std::io::Result<()> {
+    file.write_all(format!("{line}\n").as_bytes())
+}
+
 impl AuditLog {
     /// Log lives at `<termaxa_dir>/logs/audit.jsonl`.
     pub fn new(termaxa_dir: &Path) -> Result<Self> {
@@ -230,14 +302,18 @@ impl AuditLog {
     /// pre-chain rather than as broken. An upgrade does not invalidate a
     /// record it was never able to protect.
     pub fn append(&self, entry: &AuditEntry) -> Result<()> {
+        // One hook at a time, from reading the last entry to writing the
+        // next: two at one moment linked to the same entry, and the chain
+        // was reported broken (3 of 144 calls made six at a time, on 0.30.0,
+        // Dec 23, 2026). Where there is no turn to be had it goes on without.
+        let _turn = turn(&self.path.with_extension("lock"), LONGEST_TURN);
         let mut entry = entry.clone();
         entry.prev = self.last_hash()?;
         entry.hash = Some(entry.digest());
 
         let mut f = private_append(&self.path)
             .with_context(|| format!("cannot open {}", self.path.display()))?;
-        let line = serde_json::to_string(&entry)?;
-        writeln!(f, "{}", line)?;
+        add_line(&mut f, &serde_json::to_string(&entry)?)?;
         Ok(())
     }
 
@@ -419,6 +495,41 @@ mod tests {
             "exactly one entry is a silent default allow"
         );
         assert_eq!(silent[0].command, "whatever-unmatched");
+    }
+
+    /// Hooks that run at the same moment add to one chain: agents that work
+    /// side by side in a project were told their record was broken.
+    #[test]
+    fn entries_written_at_the_same_moment_are_one_chain() {
+        let env = TestEnv::new("chain-parallel");
+        let log = AuditLog::new(env.root()).unwrap();
+        std::thread::scope(|scope| {
+            for t in 0..6 {
+                let log = &log;
+                scope.spawn(move || {
+                    for i in 0..15 {
+                        log.append(&entry(&format!("{t} {i}"))).unwrap();
+                    }
+                });
+            }
+        });
+        let r = log.verify_chain().unwrap();
+        assert_eq!((r.verified, r.pre_chain), (90, 0));
+        assert!(r.is_intact(), "breaks: {:?}", r.breaks);
+    }
+
+    /// A program that holds the lock keeps no hook from its answer: for as
+    /// long as one did, every command was refused once the hook's time was up.
+    #[test]
+    fn a_turn_that_is_not_given_up_is_not_waited_for() {
+        let env = TestEnv::new("chain-held");
+        let path = env.root().join("audit.lock");
+        let held = turn(&path, LONGEST_TURN).expect("nobody holds it");
+        let start = Instant::now();
+        assert!(turn(&path, Duration::from_millis(50)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(5));
+        drop(held);
+        assert!(turn(&path, LONGEST_TURN).is_some());
     }
 
     /// The chain links entries together and verifies clean.

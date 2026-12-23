@@ -23,6 +23,16 @@ pub struct Preview {
     /// unused signal in the product. Carried as a fact here so the decision
     /// layer can amplify with it, without the preview deciding anything.
     pub uninsurable: bool,
+    /// Nothing the command names is there, so nothing is lost by it: the
+    /// preview of another shell's reading, whose names are, says more
+    /// (`policy::Judged::preview`).
+    pub nothing_there: bool,
+    /// What it calls unrecoverable is only what the gate could not place: a
+    /// variable in the name, a directory it could not follow. In the reading
+    /// of a shell that may not be the one that runs the line, that is no
+    /// loss anybody knows of: `\$old.txt` is a variable to PowerShell and a
+    /// file to bash.
+    pub unplaced: bool,
 }
 
 /// Generate a preview, optionally with knowledge of the project root.
@@ -51,21 +61,16 @@ pub struct Preview {
 /// preview never spawns anything. It is to make "may this execute?" an
 /// argument, so the caller that already knows the verdict decides.
 /// Reported by Tim Schipper.
-///
-/// `copied` is what the copy aside holds when it is of what the shell opens
-/// the line into (`policy::Judged::preview`): a delete through a pattern
-/// every entry of which is in it is copied first, not lost.
-pub fn generate_copied(
+pub fn generate(
     command: &str,
     root: Option<&std::path::Path>,
     cwd: &std::path::Path,
     live: bool,
-    copied: &[std::path::PathBuf],
 ) -> Option<Preview> {
     // Deletes are checked across the whole command first: a compound like
     // `mkdir x && rm -rf /` must not have its delete masked by an earlier
     // segment producing a preview.
-    if let Some(p) = crate::delete::preview_for_copied(command, root, cwd, copied) {
+    if let Some(p) = crate::delete::preview_for(command, root, cwd) {
         return Some(p);
     }
     // Preview the first segment that has one. A POSIX shell's -c string
@@ -81,7 +86,7 @@ pub fn generate_copied(
         .filter(|s| !s.body_line && !s.elsewhere)
         .find_map(|s| {
             let dir = crate::delete::operand_base(s, cwd)?;
-            generate_one(s, &dir, live)
+            generate_one(s.command(), &dir, live)
         })
     {
         return Some(p);
@@ -125,11 +130,15 @@ fn overwrite_preview(
     let mut summary_parts = Vec::new();
     let mut worst_first: Vec<String> = Vec::new();
     let mut uninsurable = false;
-    // What `backup::take` copies is planned for the line, not for one
-    // target: asked once, when there is something to say it of.
-    let plan = std::cell::OnceCell::new();
-    let insurance = || -> (String, bool) {
-        match plan.get_or_init(|| crate::backup::plan(command, cwd)) {
+    let mut unplaced = false;
+    // What `backup::take` copies is read for the line, once, when there is
+    // something to say it of, and asked of each file: that the line copies
+    // something else is no word on this one.
+    let losses = std::cell::OnceCell::new();
+    let insurance = |files: &[std::path::PathBuf]| -> (String, bool) {
+        let losses: &Vec<crate::backup::Loss> =
+            losses.get_or_init(|| crate::backup::losses(command, cwd));
+        match crate::backup::describe(losses).filter(|_| crate::backup::holds(losses, files)) {
             Some(plan) => (
                 format!("  insurance   : {} (automatic on run/hook)", plan),
                 true,
@@ -152,10 +161,34 @@ fn overwrite_preview(
         .collect();
     let mut reported: Vec<std::path::PathBuf> = Vec::new();
 
-    for t in crate::resolve::command_targets(command, &ctx) {
-        if t.role != crate::resolve::TargetRole::Destination {
-            continue;
-        }
+    // A mirror removes what is there and the source does not have, and
+    // where that is, the gate cannot tell: nothing can be copied first.
+    for t in crate::resolve::mirrored_onto_unknown(command, &ctx) {
+        lines.push(format!("  destination : {}", t.as_written));
+        lines.push(
+            if t.shapes
+                .contains(&crate::resolve::SensitiveShape::UnexpandedVar)
+            {
+                "  ⚠ UNRESOLVED: contains a shell variable — if empty at execution, the mirror \
+                 removes what is somewhere else than written"
+                    .into()
+            } else {
+                "  ⚠ UNRESOLVED: relative to a directory a `cd` earlier on the line moved to, \
+                 which the gate cannot read"
+                    .into()
+            },
+        );
+        lines.push(
+            "  ✗ insurance : cannot copy what a mirror removes from a place that is not known \
+             — NOT recoverable"
+                .into(),
+        );
+        worst_first.push("UNRESOLVED destination".into());
+        summary_parts.push(format!("a mirror onto {}", t.as_written));
+        unplaced = true;
+    }
+
+    for t in crate::resolve::overwritten(command, &ctx) {
         // An append adds to the file and what it held stays: nothing is
         // lost, so there is nothing to report and nothing to insure
         // (`ResolvedTarget::appends`).
@@ -190,9 +223,12 @@ fn overwrite_preview(
         {
             sign_lines(signs, root, false, &mut lines, &mut worst_first);
         }
-        let (line, insured) = insurance();
+        let (line, insured) = insurance(std::slice::from_ref(path));
         lines.push(line);
-        uninsurable |= !insured;
+        if !insured {
+            worst_first.push("NOT recoverable".into());
+            uninsurable = true;
+        }
         summary_parts.push(format!(
             "{} loses {}",
             path.file_name()
@@ -225,9 +261,12 @@ fn overwrite_preview(
                 fmt_bytes(bytes)
             ));
             sign_lines(signs, root, false, &mut lines, &mut worst_first);
-            let (line, insured) = insurance();
+            let (line, insured) = insurance(&r.files);
             lines.push(line);
-            uninsurable |= !insured;
+            if !insured {
+                worst_first.push("NOT recoverable".into());
+                uninsurable = true;
+            }
             summary_parts.push(format!(
                 "{} loses {}",
                 r.destination
@@ -314,9 +353,13 @@ fn overwrite_preview(
             );
             uninsurable = true;
         } else {
-            let (line, insured) = insurance();
+            let lost: Vec<std::path::PathBuf> = r.files.iter().chain(&r.removed).cloned().collect();
+            let (line, insured) = insurance(&lost);
             lines.push(line);
-            uninsurable |= !insured;
+            if !insured {
+                worst_first.push("NOT recoverable".into());
+                uninsurable = true;
+            }
         }
         let plus = if r.capped { "+" } else { "" };
         summary_parts.push(match (&r.unknown, r.removed.is_empty()) {
@@ -345,7 +388,8 @@ fn overwrite_preview(
     if lines.is_empty() {
         return None;
     }
-    worst_first.dedup();
+    let mut said = std::collections::HashSet::new();
+    worst_first.retain(|w| said.insert(w.clone()));
     let summary = if worst_first.is_empty() {
         summary_parts.join("; ")
     } else {
@@ -355,7 +399,9 @@ fn overwrite_preview(
         title: "overwrite impact".into(),
         lines,
         summary,
-        uninsurable,
+        uninsurable: uninsurable || unplaced,
+        nothing_there: false,
+        unplaced: unplaced && !uninsurable,
     })
 }
 
@@ -411,9 +457,13 @@ fn fmt_bytes(n: u64) -> String {
     }
 }
 
+/// The preview of one command, `command` being its own words: what it
+/// redirects and its comment are no refs of a push (through 0.30.0 `git push
+/// origin --delete old 2>&1` was said to delete `2>&1` too).
 fn generate_one(command: &str, cwd: &std::path::Path, live: bool) -> Option<Preview> {
-    let cmd = crate::policy::normalize(command);
-    if cmd.starts_with("git push") {
+    let git = crate::backup::git_words(command);
+    let push = crate::delete::git_without_global_options(&git).unwrap_or_else(|| git.clone());
+    if push.get(1).is_some_and(|sub| sub == "push") {
         // Entirely subprocess-derived: `git rev-parse`, `git log`. Nothing
         // static to fall back on, so a non-live preview has no answer.
         if !live {
@@ -422,20 +472,28 @@ fn generate_one(command: &str, cwd: &std::path::Path, live: bool) -> Option<Prev
         // A push that deletes, prunes or mirrors is read off its own words
         // (not the lowercased text: branch names are case-sensitive) before
         // the current-branch comparison, which describes none of that.
-        if let Some(fx) = push_ref_effects(&crate::pg::shell_tokens(command)) {
-            return Some(push_ref_preview(&fx));
+        if let Some(fx) = push_ref_effects(&push) {
+            return Some(push_ref_preview(&fx, cwd));
         }
-        return git_push_preview(&cmd);
+        let force = crate::backup::git_forced_push(&push, cwd).is_some();
+        return git_push_preview(force, cwd);
     }
     // A discarding git command: what it throws away that git itself cannot
     // bring back. `git status` is the only source, so a non-live preview has
     // no answer.
-    if let Some(scope) = crate::backup::git_discard_target(&crate::pg::shell_tokens(command), cwd) {
+    if let Some(scope) = crate::backup::git_discard_target(&git, cwd) {
         return if live {
             git_discard_preview(cwd, &scope)
         } else {
             None
         };
+    }
+    // A clean, whose files git never had: asked of git too.
+    if live {
+        let cleaned = crate::resolve::git_cleaned(&git, cwd);
+        if !cleaned.is_empty() {
+            return Some(git_clean_preview(cwd, &cleaned));
+        }
     }
     // Route by the program's file stem, not by the text. `pg::preview_for`
     // has accepted `/usr/local/pgsql/bin/psql` since v0.14.1 and has a test
@@ -443,7 +501,7 @@ fn generate_one(command: &str, cwd: &std::path::Path, live: bool) -> Option<Prev
     // starts with the directory. `psql.exe` was rejected the same way.
     // Measured 2026-09-01: `/tmp/psql14/psql -c "TRUNCATE users"` produced no
     // postgres preview at all.
-    if crate::pg::psql_program(&crate::pg::shell_tokens(command)).is_some() {
+    if crate::pg::Call::of(command).is_some() {
         return crate::pg::preview_for(command, cwd, live);
     }
     // terraform and tofu: read past `-chdir=` (`delete::tool_call`, the
@@ -506,7 +564,60 @@ fn git_discard_preview(cwd: &std::path::Path, scope: &crate::backup::Discard) ->
             "discards uncommitted changes in {n} {plural} ({listed}); a snapshot is taken first"
         ),
         uninsurable: false,
+        nothing_there: false,
+        unplaced: false,
     })
+}
+
+/// The untracked files and directories a `git clean` removes. They are in no
+/// commit and no reflog, and through 0.30.0 nothing was copied first and
+/// nothing said which they were.
+fn git_clean_preview(cwd: &std::path::Path, cleaned: &[std::path::PathBuf]) -> Preview {
+    let root = crate::paths::project_root(cwd);
+    let named: Vec<String> = cleaned
+        .iter()
+        .take(6)
+        .map(|p| p.strip_prefix(cwd).unwrap_or(p).display().to_string())
+        .collect();
+    let mut listed = named.join(", ");
+    if cleaned.len() > named.len() {
+        listed.push_str(&format!(" (+{} more)", cleaned.len() - named.len()));
+    }
+    let past = |p: &&std::path::PathBuf| {
+        !p.is_symlink()
+            && crate::delete::scan_budgeted(p).capped
+            && crate::delete::reproducible_within(p, root.as_deref()).is_none()
+    };
+    let lost = cleaned.iter().find(past);
+    let count = crate::delete::count_words(cleaned.len());
+    let mut lines = vec![
+        format!("  removes     : {count} untracked path(s), which git has no copy of"),
+        format!("  files       : {listed}"),
+    ];
+    let mut summary = format!("removes {count} untracked path(s) ({listed})");
+    lines.push(match lost {
+        None => {
+            summary.push_str("; a copy is taken first");
+            "  insurance   : copy them to .termaxa/backups before deletion (automatic on run/hook)"
+                .into()
+        }
+        Some(p) => {
+            summary = format!("NOT recoverable — {summary}");
+            format!(
+                "  ✗ insurance : {} is {}",
+                p.display(),
+                crate::delete::too_large_to_copy()
+            )
+        }
+    });
+    Preview {
+        title: "clean impact".into(),
+        lines,
+        summary,
+        uninsurable: lost.is_some(),
+        nothing_there: false,
+        unplaced: false,
+    }
 }
 
 /// A push that removes refs on the remote, read off its own words.
@@ -587,7 +698,8 @@ pub fn push_ref_effects(tokens: &[String]) -> Option<PushRefEffects> {
     })
 }
 
-fn push_ref_preview(fx: &PushRefEffects) -> Preview {
+fn push_ref_preview(fx: &PushRefEffects, cwd: &std::path::Path) -> Preview {
+    let git = |args: &[&str]| git(cwd, args);
     let mut lines: Vec<String> = Vec::new();
     let mut parts: Vec<String> = Vec::new();
     // Refs a prune or mirror would remove or rewrite.
@@ -630,6 +742,7 @@ fn push_ref_preview(fx: &PushRefEffects) -> Preview {
             )
         } else {
             std::process::Command::new("git")
+                .current_dir(cwd)
                 .args(["ls-remote", "--refs", &fx.remote, &format!("{dst}*")])
                 .output()
                 .ok()
@@ -718,11 +831,13 @@ fn push_ref_preview(fx: &PushRefEffects) -> Preview {
         parts.push(format!("mirror: {} branch(es) deleted", gone.len()));
     }
     Preview {
-        // One deleted branch is pinned before the push (`backup::plan`);
-        // several are not, and neither is a prune or mirror set that would
-        // remove or rewrite something, or one that could not be listed. A
-        // prune with nothing to prune destroys nothing.
-        uninsurable: fx.deletes.len() > 1 || set_removed > 0 || unknown,
+        // Each branch a push names to delete is pinned before it runs
+        // (`backup::git_forced_push`); a prune or mirror set that would
+        // remove or rewrite something is not, or one that could not be
+        // listed. A prune with nothing to prune destroys nothing.
+        uninsurable: set_removed > 0 || unknown,
+        nothing_there: false,
+        unplaced: false,
         title: format!("push preview (refs removed on {})", fx.remote),
         lines,
         summary: parts.join("; "),
@@ -735,9 +850,9 @@ fn push_ref_preview(fx: &PushRefEffects) -> Preview {
 ///   1. branch has an upstream        -> @{u}..HEAD
 ///   2. no upstream, origin/<b> exists -> origin/<b>..HEAD
 ///   3. brand-new branch               -> everything is new
-fn git_push_preview(command: &str) -> Option<Preview> {
+fn git_push_preview(force: bool, cwd: &std::path::Path) -> Option<Preview> {
+    let git = |args: &[&str]| git(cwd, args);
     let branch = git(&["rev-parse", "--abbrev-ref", "HEAD"])?;
-    let force = command.contains("--force") || command.contains(" -f ");
 
     let (range, baseline) = if git(&["rev-parse", "--abbrev-ref", "@{u}"]).is_some() {
         ("@{u}..HEAD".to_string(), "upstream".to_string())
@@ -753,6 +868,8 @@ fn git_push_preview(command: &str) -> Option<Preview> {
                 // (`backup::plan` covers forced pushes), and a brand-new
                 // branch destroys nothing on the remote in any case.
                 uninsurable: false,
+                nothing_there: false,
+                unplaced: false,
                 title: format!("push preview ({} -> new remote branch)", branch),
                 lines: vec![format!(
                     "entire branch is new to the remote: {} commit(s)",
@@ -790,6 +907,8 @@ fn git_push_preview(command: &str) -> Option<Preview> {
         return Some(Preview {
             // Nothing to push destroys nothing.
             uninsurable: false,
+            nothing_there: false,
+            unplaced: false,
             title: format!("push preview ({} -> {})", branch, baseline),
             lines: vec!["nothing to push — remote is up to date".to_string()],
             summary: "nothing to push".to_string(),
@@ -836,15 +955,23 @@ fn git_push_preview(command: &str) -> Option<Preview> {
         // push, which `backup::plan` does. The commits the remote would lose
         // are recoverable from that pin.
         uninsurable: false,
+        nothing_there: false,
+        unplaced: false,
         title: format!("push preview ({} -> {})", branch, baseline),
         lines,
         summary,
     })
 }
 
-/// Run a git command, returning trimmed stdout on success, None on any failure.
-fn git(args: &[&str]) -> Option<String> {
-    let out = Command::new("git").args(args).output().ok()?;
+/// Run a git command where the previewed one runs, returning trimmed stdout
+/// on success, None on any failure. Through 0.30.0 it ran where the hook
+/// was started, and after a `cd` described another repository.
+fn git(cwd: &std::path::Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -926,6 +1053,8 @@ fn terraform_preview(
         // saying otherwise would be the most expensive lie the tool could
         // tell.
         uninsurable: del > 0,
+        nothing_there: false,
+        unplaced: false,
         title: format!("{} plan preview", bin),
         lines,
         summary: format!("plan: +{} ~{} -{}", add, change, del),
@@ -957,18 +1086,6 @@ pub fn parse_tf_plan(text: &str) -> Option<(u32, u32, u32, Vec<String>)> {
         }
     }
     counts.map(|(a, c, d)| (a, c, d, resources))
-}
-
-/// `generate_copied` with nothing copied as the shell opens the line, as
-/// the tests read a preview.
-#[cfg(test)]
-pub fn generate(
-    command: &str,
-    root: Option<&std::path::Path>,
-    cwd: &std::path::Path,
-    live: bool,
-) -> Option<Preview> {
-    generate_copied(command, root, cwd, live, &[])
 }
 
 #[cfg(test)]
@@ -1203,9 +1320,21 @@ mod push_preview_tests {
             mirror.summary
         );
         assert!(mirror.uninsurable);
-        // Two deletions are not pinned, and the preview does not pretend.
-        let two = preview_of("git push --delete origin old-branch main");
-        assert!(two.uninsurable);
+        // Each of two deletions is pinned, and what the line redirects or
+        // says in a comment is no branch.
+        for c in [
+            "git push --delete origin old-branch main",
+            "git push origin --delete old-branch main 2>&1 | tail -5",
+            "git push origin :old-branch :main >/dev/null 2>&1 # tidy up",
+            "GIT_TERMINAL_PROMPT=0 git push -d origin old-branch main",
+        ] {
+            let two = preview_of(c);
+            assert!(!two.uninsurable, "{c}");
+            assert_eq!(
+                two.summary, "deletes old-branch on origin; deletes main on origin",
+                "{c}"
+            );
+        }
         // An ordinary push is unchanged.
         assert_eq!(
             preview_of("git push origin main").summary,

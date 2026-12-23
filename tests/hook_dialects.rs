@@ -1170,8 +1170,8 @@ fn observe_mode_records_what_enforcement_would_have_done() {
 /// The floor the hook holds in observe mode is `run`'s floor: a `floor:
 /// true` rule, or a deny the preview marks uninsurable. Until Oct 9, 2026
 /// the hook held only the rule and an ask it had itself escalated, so an
-/// observed `rm -rf /*` (the non-floor `*rm -rf*`, a glob the copy aside
-/// cannot plan for) ran silently; measured on v0.21.1 while reading Max
+/// observed `rm -rf /*` (the non-floor `*rm -rf*`, more than the copy aside
+/// can hold) ran silently; measured on v0.21.1 while reading Max
 /// Petrusenko's field report. An insured deny still runs, after its copy.
 #[test]
 fn observe_mode_holds_a_deny_the_preview_marks_uninsurable() {
@@ -1186,29 +1186,36 @@ fn observe_mode_holds_a_deny_the_preview_marks_uninsurable() {
     let proj = project(&tmp, policy);
     std::fs::create_dir_all(proj.join("sc")).unwrap();
     std::fs::write(proj.join("sc").join("f"), "x").unwrap();
+    std::fs::create_dir_all(proj.join("big").join("tree")).unwrap();
+    for i in 0..5_001 {
+        std::fs::write(proj.join("big").join("tree").join(format!("f{i}")), "").unwrap();
+    }
     let mk = |cmd: &str| {
         json!({"session_id":"U","transcript_path":"/tmp/t","cwd":proj.to_string_lossy(),
                "hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":cmd}})
     };
-    // A glob refused as the shell opens it too: no copy is taken of what it
-    // opens into, so uninsurable, so held: answered as a deny, exit 2.
-    let out = hook(&home, &proj, &mk("rm -rf ./sc/*"), &[]);
+    // What the pattern opens into is past the copy budget, so uninsurable,
+    // so held: answered as a deny, exit 2.
+    let out = hook(&home, &proj, &mk("rm -rf ./big/*"), &[]);
     assert_eq!(
         out.code, 2,
         "an uninsurable deny is the floor: {}",
         out.stdout
     );
     assert!(is_claude_shape(&out.stdout), "{}", out.stdout);
-    // Control: the same directory named plainly is insured, so the deny is
-    // observed and runs, with the copy taken first.
+    // Control: a directory under it is insured, named plainly or through a
+    // pattern, so the deny is observed and runs, with the copy taken first.
     assert_eq!(backup_count(&home), 0, "the held command took no copy");
-    let out = hook(&home, &proj, &mk("rm -rf ./sc"), &[]);
-    assert_eq!(
-        out.code, 0,
-        "an insured deny runs in observe mode: {}",
-        out.stdout
-    );
-    assert!(backup_count(&home) > 0, "after its copy");
+    for cmd in ["rm -rf ./sc", "rm -rf ./sc/*"] {
+        let before = backup_count(&home);
+        let out = hook(&home, &proj, &mk(cmd), &[]);
+        assert_eq!(
+            out.code, 0,
+            "an insured deny runs in observe mode: {cmd}: {}",
+            out.stdout
+        );
+        assert!(backup_count(&home) > before, "after its copy: {cmd}");
+    }
     let log = project_logs(&home);
     let line = |cmd: &str| -> serde_json::Value {
         log.lines()
@@ -1216,7 +1223,7 @@ fn observe_mode_holds_a_deny_the_preview_marks_uninsurable() {
             .find(|e| e["command"] == cmd)
             .unwrap_or_else(|| panic!("no record line for {cmd}: {log}"))
     };
-    let held = line("rm -rf ./sc/*");
+    let held = line("rm -rf ./big/*");
     assert_eq!(held["enforced"], true);
     assert_eq!(held["floor"], true);
     assert_eq!(held["coverage"], "floor");
@@ -1230,8 +1237,8 @@ fn observe_mode_holds_a_deny_the_preview_marks_uninsurable() {
 /// been copied first since v0.25.2 (#182), while the preview still read the
 /// pattern on its own and said "NOT recoverable"; under a policy that asks
 /// about every `rm`, the insurance amplifier then refused the line as
-/// unrecoverable (measured on v0.26.2). Past 64 names the pattern is not
-/// opened in full, nothing is copied, and the preview says so as before.
+/// unrecoverable (measured on v0.26.2). Past 64 names nothing was copied
+/// until 0.30.1, and the preview said so.
 #[test]
 fn a_delete_through_a_pattern_is_asked_with_the_copy_it_takes() {
     use serde_json::json;
@@ -1311,14 +1318,16 @@ fn a_delete_through_a_pattern_is_asked_with_the_copy_it_takes() {
         "every entry the pattern matches: {reason}"
     );
 
-    // Past 64 names: nothing is copied, and the amplifier refuses the ask.
+    // Past the 64 names a rule is asked about, the copy is of all of them.
     let said = check("rm big/*");
-    assert!(said.contains("NOT recoverable"), "{said}");
+    assert!(said.contains("copy the 70 entries it matches"), "{said}");
     let out = hook(&home, &proj, &mk("rm big/*"), &enforce);
     let (decision, reason) = answer(&out);
-    assert_eq!(decision, "deny", "{}", out.stdout);
-    assert!(reason.contains("NOT recoverable"), "{reason}");
-    assert_eq!(copies(), vec![12], "no copy for the refused line");
+    assert_eq!(decision, "ask", "{}", out.stdout);
+    assert!(!reason.contains("NOT recoverable"), "{reason}");
+    let mut held = copies();
+    held.sort();
+    assert_eq!(held, vec![12, 70]);
 }
 
 /// #12. A copy over files outside the project is asked about with what it
@@ -3469,7 +3478,7 @@ fn the_mode_variable_only_tightens_and_says_when_it_is_not_taken() {
     let home = tmp.join("home");
     let enforced = concat!(
         "version: 1\ndefault: ask\nrules:\n",
-        "  - match: \"*git push --force*\"\n    action: deny\n",
+        "  - match: \"npm publish*\"\n    action: deny\n",
         "  - match_path: \"*/.termaxa/*\"\n    action: deny\n    floor: true\n",
     );
     let proj = project(&tmp, enforced);
@@ -3480,7 +3489,7 @@ fn the_mode_variable_only_tightens_and_says_when_it_is_not_taken() {
     let out = hook(
         &home,
         &proj,
-        &mk("git push --force"),
+        &mk("npm publish"),
         &[("TERMAXA_MODE", "observe")],
     );
     assert_eq!(out.code, 2, "enforced as the policy says: {}", out.stdout);
@@ -3512,7 +3521,7 @@ fn the_mode_variable_only_tightens_and_says_when_it_is_not_taken() {
     )
     .unwrap();
     accept(&tmp, &proj);
-    let out = hook(&home, &proj, &mk("git push --force"), &[]);
+    let out = hook(&home, &proj, &mk("npm publish"), &[]);
     assert_eq!(
         (out.stdout.trim(), out.code),
         ("", 0),
@@ -3522,7 +3531,7 @@ fn the_mode_variable_only_tightens_and_says_when_it_is_not_taken() {
     let out = hook(
         &home,
         &proj,
-        &mk("git push --force"),
+        &mk("npm publish"),
         &[("TERMAXA_MODE", "enforce")],
     );
     assert_eq!(out.code, 2, "tightened on this machine: {}", out.stdout);

@@ -528,13 +528,14 @@ impl DesktopNotify {
 #[serde(rename_all = "lowercase")]
 pub enum BackupFailure {
     #[default]
+    Ask,
     Proceed,
     Deny,
 }
 
 impl BackupFailure {
     fn is_default(v: &Self) -> bool {
-        *v == Self::Proceed
+        *v == Self::Ask
     }
 }
 
@@ -569,12 +570,19 @@ pub struct Policy {
     #[serde(default, skip_serializing_if = "Unrecognised::is_default")]
     pub unrecognised: Unrecognised,
     /// What happens when the insurance cannot be taken for a command the gate
-    /// would otherwise let run. `proceed` (the default) reports the failure
-    /// and runs the approved command - insurance failing to bind must not
-    /// cancel the flight for a person at a terminal. `deny` refuses instead:
-    /// the choice for unattended runs, where nobody sees the warning and the
-    /// uninsured delete is the whole risk. #61 is the receipt: a copy that
-    /// failed on `/dev/null` and a directory deleted with no backup behind it.
+    /// would otherwise let run: a full disk, a file that cannot be read, a
+    /// database that does not answer. `ask` (the default) puts it to the
+    /// person, with what has no copy and why; observe mode, which asks
+    /// nobody, holds it. `deny` refuses it in every mode: the choice for
+    /// unattended runs, where nobody reads a prompt and the uninsured delete
+    /// is the whole risk. #61 is the receipt: a copy that failed on
+    /// `/dev/null` and a directory deleted with no backup behind it.
+    /// `proceed` leaves the verdict as it was and says what has no copy.
+    ///
+    /// `proceed` was the default through 0.30.0, and the hook, which has no
+    /// terminal, said nothing: the command ran with no copy and no word, in
+    /// observe mode too, whose floor `docs/observe-mode.md` says holds it
+    /// (measured Dec 23, 2026).
     #[serde(default, skip_serializing_if = "BackupFailure::is_default")]
     pub backup_failure: BackupFailure,
     /// Whether a refusal is shown where the person sees it, not only where
@@ -879,6 +887,13 @@ pub struct Judged {
     /// about; the reading that earned the verdict comes first of all.
     before: Vec<Spelling>,
     after: Vec<Spelling>,
+    /// The line as each other shell that can run it reads it, whether or
+    /// not a rule refuses that reading: what is copied first, and previewed,
+    /// is what any of them would lose. Through 0.30.0 it was what the line
+    /// says as typed, where a backslash stays where it stands, so `rm my\
+    /// file.txt` named `my\` and `file.txt`, neither of them there, and
+    /// deleted `my file.txt` with no copy and nothing said.
+    read_by: Vec<(crate::shell::Reading, String)>,
 }
 
 /// One spelling of a line, or of a segment of it: one a rule refuses, or
@@ -888,9 +903,6 @@ struct Spelling {
     text: String,
     /// Where it runs, for a segment: the line's own directory when `None`.
     dir: Option<PathBuf>,
-    /// What the shell opens a segment into where no rule refused it
-    /// (`Aside::spelled`).
-    spelled: bool,
 }
 
 impl Judged {
@@ -920,12 +932,27 @@ impl Judged {
             .collect()
     }
 
+    /// `lines`, and the line as each other shell reads it (`read_by`).
+    fn lines_as_run<'a>(
+        &'a self,
+        command: &'a str,
+        cwd: &'a std::path::Path,
+    ) -> Vec<(crate::shell::Reading, &'a str, &'a std::path::Path)> {
+        let mut out = self.lines(command, cwd);
+        for (reading, line) in &self.read_by {
+            let read = (*reading, line.as_str(), cwd);
+            if !out.contains(&read) {
+                out.push(read);
+            }
+        }
+        out
+    }
+
     /// `preview::generate` for the line: the preview of the first spelling
-    /// whose copy cannot be taken, and failing that of the first that has
-    /// a preview at all. Each is told what the copy aside holds of what the
-    /// shell opens the line into (`copied_as_opened`), so a delete through
-    /// a pattern is not called unrecoverable when every entry it matches
-    /// is copied first.
+    /// whose copy cannot be taken, failing that of the first that names
+    /// something that is there, and failing that of the first that has a
+    /// preview at all. A name only another shell reads as one it cannot
+    /// place says nothing (`Preview::unplaced`).
     pub fn preview(
         &self,
         command: &str,
@@ -933,76 +960,48 @@ impl Judged {
         cwd: &std::path::Path,
         live: bool,
     ) -> Option<crate::preview::Preview> {
-        let copied = self.copied_as_opened(command, cwd);
-        let mut first: Option<crate::preview::Preview> = None;
-        for (reading, line, dir) in self.lines(command, cwd) {
+        let mut best: Option<crate::preview::Preview> = None;
+        let own = self.lines(command, cwd).len();
+        for (i, (reading, line, dir)) in self.lines_as_run(command, cwd).into_iter().enumerate() {
             let preview = crate::shell::reading_as(reading, || {
-                crate::preview::generate_copied(line, root, dir, live, &copied)
+                crate::preview::generate(line, root, dir, live)
             });
             match preview {
+                Some(p) if i >= own && p.unplaced => {}
                 Some(p) if p.uninsurable => return Some(p),
-                Some(p) => {
-                    first.get_or_insert(p);
+                Some(p)
+                    if best
+                        .as_ref()
+                        .is_none_or(|b| b.nothing_there && !p.nothing_there) =>
+                {
+                    best = Some(p);
                 }
-                None => {}
+                _ => {}
             }
         }
-        first
+        best
     }
 
-    /// The files the copy aside holds (`insure`) when it is of what the
-    /// shell opens a segment of the line into where no rule refused it
-    /// (`Aside::spelled`), and only of a delete there; empty otherwise.
-    /// `rm scratch/*` names no file the copy can find, and what is copied is
-    /// `rm scratch/a.txt scratch/b.txt`, so the preview of the pattern can
-    /// say its entries are copied first (`delete::preview_for_copied`).
-    ///
-    /// Empty when the copy is of any other spelling, which a pattern's
-    /// entries may not be in: `rm scratch/* && rm notes.txt` copies
-    /// `notes.txt`, and a spelling a rule refused is not copied in enforce
-    /// mode, nor in observe mode, which holds the line for the pattern.
-    /// Empty past the copy budget too, where the take fails and copies
-    /// nothing (`backup::backup_files`).
-    fn copied_as_opened(&self, command: &str, cwd: &std::path::Path) -> Vec<PathBuf> {
-        if !self.after.iter().any(|s| s.spelled) {
-            return Vec::new();
-        }
-        let opened = self
-            .before
-            .iter()
-            .map(|_| false)
-            .chain(self.typed.then_some(false))
-            .chain(self.after.iter().map(|s| s.spelled));
-        for ((reading, line, dir), opened) in self.lines(command, cwd).into_iter().zip(opened) {
-            let Some(paths) =
-                crate::shell::reading_as(reading, || crate::backup::deleted_copies(line, dir))
-            else {
-                continue;
-            };
-            if !opened || paths.iter().any(|p| crate::delete::scan_budgeted(p).capped) {
-                return Vec::new();
-            }
-            return paths;
-        }
-        Vec::new()
-    }
-
-    /// `backup::take` for the line: the copy aside of the first spelling
-    /// that has something to copy.
+    /// `backup::take` for the line: the copy aside of everything any
+    /// spelling of it loses, in any shell that can run it. Through 0.30.0 it
+    /// was of the first spelling that had something to copy, so `echo x >
+    /// out/*.txt && rm notes.txt` kept `notes.txt`, which is named as it is,
+    /// and nothing the pattern opens into.
     pub fn insure(
         &self,
         command: &str,
         termaxa_dir: &std::path::Path,
         cwd: &std::path::Path,
-    ) -> anyhow::Result<Option<crate::backup::BackupRecord>> {
-        for (reading, line, dir) in self.lines(command, cwd) {
-            let taken =
-                crate::shell::reading_as(reading, || crate::backup::take(termaxa_dir, line, dir))?;
-            if taken.is_some() {
-                return Ok(taken);
+    ) -> crate::backup::Taken {
+        let mut losses: Vec<crate::backup::Loss> = Vec::new();
+        for (reading, line, dir) in self.lines_as_run(command, cwd) {
+            for loss in crate::shell::reading_as(reading, || crate::backup::losses(line, dir)) {
+                if !losses.contains(&loss) {
+                    losses.push(loss);
+                }
             }
         }
-        Ok(None)
+        crate::backup::take(termaxa_dir, command, losses)
     }
 }
 
@@ -1071,17 +1070,18 @@ impl Aside {
     }
 }
 
+/// A `match_path` rule that decides: its place, itself, the target it
+/// matched as a reason shows it, and what the command does to it.
+type PathHit<'a> = (usize, &'a Rule, String, crate::resolve::TargetRole);
+
 impl Policy {
     /// The `match_path` rule that decides for these targets, if any: the
     /// most severe, and among equals the earliest, over every target whose
     /// role changes the file. Shared by the shell path (`evaluate`) and the
     /// native-write path (`evaluate_targets`), so a path rule means the same
     /// thing whichever door the write comes through (#95).
-    fn path_rule_for(
-        &self,
-        targets: &[crate::resolve::ResolvedTarget],
-    ) -> Option<(usize, &Rule, String, crate::resolve::TargetRole)> {
-        let mut path_hit: Option<(usize, &Rule, String, crate::resolve::TargetRole)> = None;
+    fn path_rule_for(&self, targets: &[crate::resolve::ResolvedTarget]) -> Option<PathHit<'_>> {
+        let mut path_hit: Option<PathHit> = None;
         // A target in the directory `core.hooksPath` points git at is also
         // read where it would be in `.git/hooks` (`gitread::hooks_view`).
         let changed: Vec<Option<&std::path::Path>> = targets
@@ -1982,7 +1982,6 @@ impl Policy {
                     reading,
                     text,
                     dir: Some(dir),
-                    spelled: false,
                 })
                 .collect()
         };
@@ -1996,7 +1995,6 @@ impl Policy {
                 reading: crate::shell::Reading::Typed,
                 text,
                 dir: Some(dir),
-                spelled: true,
             })
             .collect();
         let mut judged = Judged {
@@ -2004,6 +2002,17 @@ impl Policy {
             typed: true,
             before: segments(&mut aside, crate::shell::Reading::Typed),
             after: spelled,
+            read_by: readings
+                .iter()
+                .filter(|(r, _)| {
+                    use crate::shell::Reading;
+                    matches!(
+                        r,
+                        Reading::Posix | Reading::Cmd | Reading::PowerShell | Reading::Zsh
+                    )
+                })
+                .cloned()
+                .collect(),
         };
         // Nothing outranks a deny every mode holds.
         if self.held_by_floor(&judged.decision) || judged.decision.held_in_every_mode() {
@@ -2028,7 +2037,6 @@ impl Policy {
                 reading,
                 text: line,
                 dir: None,
-                spelled: false,
             });
             if self.outranks(&d, &judged.decision) {
                 judged.decision = Decision {
@@ -2741,7 +2749,11 @@ impl Policy {
         if self.held_by_floor(&d) || d.held_in_every_mode() {
             return d;
         }
-        self.git_keys_refusal(command, ctx).unwrap_or(d)
+        // By its own words too, past a subshell's parentheses: `(git config
+        // core.sshCommand x)`.
+        self.git_keys_refusal(command, ctx)
+            .or_else(|| self.git_keys_refusal(&crate::shell::own_words(command)?, ctx))
+            .unwrap_or(d)
     }
 
     /// `evaluate_with`'s verdict from the rules alone.
@@ -2895,13 +2907,28 @@ impl Policy {
             .path_rule_for(&targets)
             .filter(|(_, r, _, _)| r.action == Action::Deny)
             .or_else(|| self.path_rule_for(&all));
+        let denies = |hit: &Option<PathHit>| {
+            let rule = hit.as_ref().map(|(_, r, _, _)| r.action);
+            rule == Some(Action::Deny)
+        };
+        let mut in_a_comment = "";
+        // To a shell with no comments the words of one are operands
+        // (`shell::comment_as_words`), as they were to the gate through
+        // 0.30.0: what they name is refused as it was.
+        if !denies(&path_hit) {
+            if let Some(words) = crate::shell::comment_as_words(command) {
+                let mut named = resolved_targets(&words, ctx);
+                named.extend(crate::resolve::command_contents(&words, ctx));
+                let hit = self.path_rule_for(&named);
+                if denies(&hit) {
+                    path_hit = hit;
+                    in_a_comment = " (named in the comment, which a shell with comments off \
+                                    reads as words)";
+                }
+            }
+        }
         let floor_refuses = best.is_some_and(|(_, r)| r.action == Action::Deny && r.floor);
-        if !by_gate.is_empty()
-            && !floor_refuses
-            && !path_hit
-                .as_ref()
-                .is_some_and(|(_, r, _, _)| r.action == Action::Deny)
-        {
+        if !by_gate.is_empty() && !floor_refuses && !denies(&path_hit) {
             all.extend(by_gate);
             path_hit = self.path_rule_for(&all);
         }
@@ -2972,7 +2999,7 @@ impl Policy {
                     // actually is, and a human approving a prompt should not
                     // have to know that the two can differ.
                     reason: format!(
-                        "target `{}` ({}) — {}",
+                        "target `{}` ({}) — {}{in_a_comment}",
                         target,
                         role.effect(),
                         rule.reason.clone().unwrap_or_else(|| format!(
@@ -3309,6 +3336,18 @@ pub fn readings(command: &str) -> Vec<String> {
             out.push(l);
         }
     }
+    // And all of these without the comment the command ends in. A word in a
+    // comment is no part of the command, and until 0.30.1 it could take a
+    // command out from under a rule: `snapper delete 1-5 # created by the
+    // upgrade` met the ask for `snapper*create*`, which stands above the
+    // floor rule for the delete.
+    if let Some(bare) = crate::shell::without_comment(command) {
+        for l in readings(&bare) {
+            if !out.contains(&l) {
+                out.push(l);
+            }
+        }
+    }
     out
 }
 
@@ -3400,6 +3439,17 @@ fn deny_only_readings(command: &str) -> Vec<String> {
     for v in crate::setters::setter_views(command) {
         if !out.contains(&v) {
             out.push(v);
+        }
+    }
+    // And the command's own words alone: `(git config gc.reflogExpire now)`
+    // is no less that than without the parentheses, and `git repack -adf #
+    // find -ok` has no `-k`. Until 0.30.1 the first was asked, and run in
+    // observe mode.
+    if let Some(own) = crate::shell::own_words(command) {
+        for v in readings(&own).into_iter().chain(deny_only_readings(&own)) {
+            if !out.contains(&v) {
+                out.push(v);
+            }
         }
     }
     out
@@ -5679,6 +5729,66 @@ rules:
         }
     }
 
+    /// A word that is no part of the command does not take it out from under
+    /// the floor: one in a comment, or a snapper configuration named like the
+    /// command that makes one. And what turns the keeping of a recovery point
+    /// off is held as its deletion is: snapper's timeline, and the timer,
+    /// service or launchd job that takes the snapshot or the backup. Through
+    /// 0.30.0 each was asked in enforce mode and ran in observe mode
+    /// (measured Dec 23, 2026).
+    #[test]
+    fn a_recovery_point_is_held_whatever_else_the_line_says() {
+        let p = Policy::builtin().unwrap();
+        for cmd in [
+            "snapper~delete~1-5~#~created~by~the~upgrade",
+            "snapper~-c~root~rm~7~#~modify~this~later",
+            "snapper~-c~create~delete~5",
+            "snapper~-q~--config=recreate~cleanup~number",
+            "borg~prune~--keep-daily~7~repo~#~after~a~--dry-run~of~it",
+            "restic~forget~--keep-last~1~--prune~#~tried~-n~first",
+            "git~repack~-adf~#~find~-ok",
+            "(git~config~gc.reflogExpire~now)",
+            "(git~-c~gc.pruneExpire=now~gc)~#~tidy",
+            "(cd~sub~&&~git~config~gc.pruneExpire~now)",
+            "snapper~-c~home~set-config~TIMELINE_CREATE=no",
+            "sudo~snapper~set-config~'TIMELINE_CREATE=no'~NUMBER_LIMIT=5",
+            "snapper~set-config~TIMELINE_CREATE=",
+            "systemctl~disable~snapper-timeline.timer",
+            "sudo~systemctl~disable~--now~snapper-timeline.timer",
+            "systemctl~--user~mask~restic-backup.timer",
+            "systemctl~mask~--now~borgmatic.timer",
+            "systemctl~stop~restic.timer",
+            "systemctl~disable~--now~zfs-auto-snapshot-daily.timer",
+            "launchctl~disable~system/com.apple.backupd-auto",
+            "launchctl~bootout~system/com.apple.backupd",
+        ]
+        .map(|s| s.replace('~', " "))
+        {
+            let d = p.evaluate_command(&cmd, &here());
+            assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+            let rule = d.matched_rule.clone().unwrap_or_default();
+            assert!(p.is_floor_rule(&rule), "{cmd}: `{rule}`");
+        }
+        for cmd in [
+            "snapper -c home set-config TIMELINE_CREATE=yes",
+            "snapper -c home set-config NUMBER_LIMIT=20",
+            "snapper -c home create-config /home",
+            "snapper -c root create -d \"to delete later\" # before the upgrade",
+            "restic forget --keep-last 1 --dry-run # looks right",
+            "systemctl status snapper-timeline.timer",
+            "systemctl unmask restic-backup.timer",
+            "systemctl stop restic-backup.service",
+            "systemctl list-unit-files --state=disabled '*backup*'",
+            "systemctl disable stargz-snapshotter",
+            "systemctl disable bluetooth",
+            "launchctl list",
+            "git status # delete snapshots tomorrow",
+        ] {
+            let d = p.evaluate_command(cmd, &here());
+            assert_ne!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+        }
+    }
+
     /// The recovery points the floor did not name, which 0.29.1's advisory
     /// listed as not read: a system's snapshots and backups, a backup tool's
     /// pruning, a database's logs, a cloud provider's snapshots and backups,
@@ -6940,6 +7050,39 @@ mod segment_directory_tests {
         ));
         let d = any_depth.evaluate_command("cd \"$ROOT/etc\" && echo x > passwd", &ctx);
         assert_eq!(d.action, Action::Deny, "{}", d.reason);
+    }
+
+    /// A variable set behind `&&` or `||` is what the line says for the rest
+    /// of its list, which runs on only if it was set, and after the list it
+    /// may be what it was before: unset, `rm -rf "$D"/*` is a root wipe.
+    /// Through 0.30.0 it was read as set for the whole line, where the same
+    /// assignment under `if` was not.
+    #[test]
+    fn a_variable_set_behind_a_condition_may_be_unset_after_it() {
+        let p = policy_from(concat!(
+            "default: allow\nrules:\n",
+            "  - match: \"rm -rf /*\"\n    action: deny\n"
+        ));
+        let (_tmp, ctx) = project();
+        for c in [
+            "make && D=out; rm -rf \"$D\"/*",
+            "make || D=out; rm -rf $D/*",
+            "make && D=out && ls; rm -rf $D/*",
+            "make && export D=out\nrm -rf $D/*",
+            "if make; then D=out; fi; rm -rf $D/*",
+        ] {
+            let d = p.evaluate_command(c, &ctx);
+            assert_eq!(d.action, Action::Deny, "{c}: {}", d.reason);
+        }
+        for c in [
+            "make && D=out && rm -rf $D/*",
+            "D=out; make && D=out2; rm -rf $D/*",
+            "make && D=out; rm -rf ${D:?}/*",
+            "make && D=out; ls $D",
+        ] {
+            let d = p.evaluate_command(c, &ctx);
+            assert_ne!(d.action, Action::Deny, "{c}: {}", d.reason);
+        }
     }
 
     #[test]
@@ -10019,6 +10162,53 @@ mod shell_reading_tests {
         format!("{}{mark}{}", &text[..at], &text[at..])
     }
 
+    /// A comment after a command is no part of it, and what the command
+    /// writes and removes is read as if it were not there. Through 0.30.0
+    /// the last word of the comment was where a copy landed: `install … #
+    /// add my key` wrote a file named `key`, no path rule was met, and in
+    /// observe mode the line ran.
+    #[test]
+    fn a_comment_changes_nothing_about_what_a_line_writes() {
+        let p = Policy::builtin().unwrap();
+        let (_tmp, ctx) = project();
+        for cmd in [
+            "install -m 600 k ~/.ssh/authorized_keys",
+            "cp x.json .claude/settings.json",
+            "cp x/settings.json .claude/",
+            "cp x ~/.bashrc",
+            "mv x ~/.bashrc",
+            "ln -sf x ~/.bashrc",
+            "rsync -a k ~/.ssh/",
+            "scp host:k ~/.ssh/",
+            "sort -o ~/.bashrc x",
+            "tar -xf keys.tar -C ~/.ssh",
+            "git mv x .claude/settings.json",
+            "dd if=x of=~/.bashrc",
+        ] {
+            let bare = p.evaluate_command(cmd, &ctx);
+            assert_eq!(bare.action, Action::Deny, "{cmd}: {}", bare.reason);
+            for comment in ["# add my key", "# find -exec", "#x", "# it's new"] {
+                let line = format!("{cmd} {comment}");
+                let d = p.evaluate_command(&line, &ctx);
+                assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+                assert!(p.held_by_floor(&d), "{line}: {}", d.reason);
+            }
+        }
+        // What a comment names is refused too: a shell with comments off
+        // takes it for an operand.
+        let d = p.evaluate_command("rm old # see ~/.bashrc", &ctx);
+        assert_eq!(d.action, Action::Deny, "{}", d.reason);
+        assert!(d.reason.contains("named in the comment"), "{}", d.reason);
+        for cmd in [
+            "rm old # see new",
+            "cp a b # rename",
+            "git status # ~/.bashrc",
+        ] {
+            let d = p.evaluate_command(cmd, &ctx);
+            assert_ne!(d.action, Action::Deny, "{cmd}: {}", d.reason);
+        }
+    }
+
     /// A guarded name with a backslash inside it is the guarded name to
     /// bash, and is refused as the plain spelling is, in every mode: in a
     /// redirection's target, in an operand, in a `cd`, in a string handed
@@ -10367,9 +10557,7 @@ mod shell_reading_tests {
     /// other reading a rule refuses. `cp notes.md s\ub/.env` is refused as
     /// typed for a `s/ub/.env` that is not there, and as bash reads it for
     /// the `sub/.env` that is: the preview is of the file that is there, and
-    /// so is the copy taken first (#12). Observe mode holds a line whose
-    /// copy cannot be taken, a `tee` over the file, and that too is asked
-    /// of the file that is there.
+    /// so is the copy taken first (#12).
     #[test]
     fn the_readings_a_rule_refuses_come_with_the_verdict() {
         let p = Policy::builtin().expect("built-in starter policy must parse");
@@ -10402,8 +10590,14 @@ mod shell_reading_tests {
         let line = "cat notes.md | tee s\\ub/.env";
         let judged = p.judge_command_read_by(line, &ctx, &[Reading::Posix]);
         assert_eq!(judged.decision.action, Action::Deny);
-        let preview = judged.preview(line, Some(ctx.root.as_path()), &ctx.cwd, false);
-        assert!(preview.is_some_and(|p| p.uninsurable), "{line}");
+        let preview = judged
+            .preview(line, Some(ctx.root.as_path()), &ctx.cwd, false)
+            .expect("a preview of the file that is there");
+        assert!(
+            preview.lines.join("\n").contains("loses") && !preview.uninsurable,
+            "{line}: {:?}",
+            preview.lines
+        );
         // A line no reading refuses is the line as typed and nothing else.
         let line = "echo x > wt\\notes.md";
         let judged = p.judge_command_read_by(line, &ctx, &ALL);
@@ -10804,9 +10998,9 @@ mod opened_tests {
     }
 
     /// The spelling the shell runs is what the refusal is about: the
-    /// preview and the copy aside are made for it, where the segment runs,
-    /// and a write no copy can cover (a `tee` over the file; a `cp` over it
-    /// is copied first since #12) is held for the file the shell writes.
+    /// preview and the copy aside are made for it, where the segment runs
+    /// (a `cp` over the file is copied first since #12, and a `tee` over it
+    /// since 0.30.1).
     #[test]
     fn the_spelling_the_shell_runs_comes_with_the_verdict() {
         let p = Policy::builtin().expect("built-in starter policy must parse");
@@ -10833,8 +11027,14 @@ mod opened_tests {
         let line = "cat notes.md | tee sub/.en[v]";
         let judged = p.judge_command_read_by(line, &ctx, &[]);
         assert_eq!(judged.decision.action, Action::Deny);
-        let preview = judged.preview(line, Some(ctx.root.as_path()), cwd, false);
-        assert!(preview.is_some_and(|p| p.uninsurable), "{line}");
+        let preview = judged
+            .preview(line, Some(ctx.root.as_path()), cwd, false)
+            .expect("a preview of the file the shell writes");
+        assert!(
+            preview.lines.join("\n").contains("loses") && !preview.uninsurable,
+            "{line}: {:?}",
+            preview.lines
+        );
         let line = "cd sub && cp ../notes.md .en[v]";
         let judged = p.judge_command_read_by(line, &ctx, &[]);
         assert_eq!(judged.decision.action, Action::Deny);
@@ -10889,10 +11089,9 @@ mod opened_tests {
         assert!(body.contains("loses") && !preview.uninsurable, "{body}");
         let state = tmp.path().join("state");
         std::fs::create_dir_all(&state).expect("state dir");
-        let taken = judged
-            .insure(line, &state, cwd)
-            .expect("the copy aside runs")
-            .expect("both files are copied first");
+        let taken = judged.insure(line, &state, cwd);
+        assert_eq!(taken.missing(), None);
+        let taken = taken.record.expect("both files are copied first");
         let saved = taken.data.to_string();
         assert!(
             saved.contains("a.txt") && saved.contains("b.txt"),
@@ -10911,15 +11110,12 @@ mod opened_tests {
         assert_eq!(judged.lines(line, cwd), vec![(Reading::Typed, line, cwd)]);
     }
 
-    /// A delete through a pattern is previewed as the copy aside takes it.
-    /// What `rm scratch/*` opens into has been copied first since v0.25.2,
-    /// and the delete preview still read the pattern on its own and said
-    /// "NOT recoverable". Where the copy is not of what the pattern opens
-    /// into, or does not hold every entry it matches, the preview says so
-    /// as before: a line whose copy is of another file leaves the pattern
-    /// out, a second segment's pattern is not in the first one's copy, past
-    /// 64 names nothing is opened in full, and a line a rule refuses is not
-    /// copied.
+    /// A delete through a pattern is previewed as the copy aside takes it:
+    /// both read what the shell opens it into (`delete::opens`). Through
+    /// 0.30.0 the copy was of 64 names at most and of one of the line's
+    /// patterns, and the preview called the rest unrecoverable, which was
+    /// true and is a delete with nothing behind it. Past the copy budget it
+    /// still is, and a line a rule refuses is previewed the same way.
     #[test]
     fn a_delete_through_a_pattern_is_previewed_as_the_copy_takes_it() {
         let p = Policy::builtin().expect("built-in starter policy must parse");
@@ -10930,60 +11126,59 @@ mod opened_tests {
         for i in 1..=70 {
             tmp.file(&format!("big/f{i:02}.txt"), "b\n");
         }
+        for name in ["one", "two"] {
+            tmp.file(&format!("packages/{name}/dist/i.js"), "x\n");
+        }
         tmp.file("other/u.txt", "u\n");
+        tmp.file("notes.md", "n\n");
         let cwd = ctx.cwd.as_path();
         let state = tmp.path().join("state");
         std::fs::create_dir_all(&state).expect("state dir");
-        let previewed = |line: &str| {
+        for (line, says, copies) in [
+            ("rm scratch/*", "copy the 12 entries it matches", 12),
+            ("rm -f scratch/*.txt", "copy the 12 entries it matches", 12),
+            ("cd scratch && rm *", "copy the 12 entries it matches", 12),
+            ("rm scratch/* other/*", "copy the entry it matches", 13),
+            ("rm scratch/* && rm notes.md", "copy 13 path(s)", 13),
+            ("rm scratch/* ; rm other/*", "copy the entry it matches", 13),
+            ("rm big/*", "copy the 70 entries it matches", 70),
+            ("rm -r packages/*/dist", "copy the 2 entries it matches", 2),
+            ("rm packages/{one,two}/dist/i.js", "copy the 2 entries", 2),
+        ] {
             let judged = p.judge_command_read_by(line, &ctx, &[]);
             let preview = judged
                 .preview(line, Some(ctx.root.as_path()), cwd, false)
                 .expect("a delete preview");
             let body = preview.lines.join("\n");
-            (judged, preview, body)
-        };
-        for line in ["rm scratch/*", "rm -f scratch/*.txt", "cd scratch && rm *"] {
-            let (judged, preview, body) = previewed(line);
             assert!(
                 !preview.uninsurable
-                    && body.contains("copy the 12 entries it matches")
+                    && body.contains(says)
                     && !body.contains("NOT recoverable")
                     && !preview.summary.contains("NOT recoverable"),
                 "{line}: {body}"
             );
-            let taken = judged
-                .insure(line, &state, cwd)
-                .expect("the copy aside runs")
-                .expect("the entries are copied first");
+            let taken = judged.insure(line, &state, cwd);
+            assert_eq!(taken.missing(), None, "{line}");
+            let record = taken.record.expect("the entries are copied first");
             assert_eq!(
-                taken.data["items"].as_array().map(Vec::len),
-                Some(12),
+                record.data["items"].as_array().map(Vec::len),
+                Some(copies),
                 "{line}"
             );
         }
-        // Two patterns in one segment: one copy holds both.
-        let (_, preview, body) = previewed("rm scratch/* other/*");
-        assert!(
-            !preview.uninsurable && body.contains("copy the entry it matches"),
-            "{body}"
-        );
-        // The copy is of the file the line names, or of the first segment's
-        // pattern: what is not in it is not recoverable.
-        for line in ["rm scratch/* && rm notes.md", "rm scratch/* ; rm other/*"] {
-            let (_, preview, body) = previewed(line);
-            assert!(
-                preview.uninsurable && body.contains("NOT recoverable"),
-                "{line}: {body}"
-            );
+        // Past the budget, the pattern's own or an entry's: no copy, said.
+        for i in 0..5_001 {
+            tmp.file(&format!("huge/tree/f{i}"), "");
         }
-        let (_, _, body) = previewed("rm scratch/* ; rm other/*");
-        assert!(body.contains("copy the 12 entries it matches"), "{body}");
-        // Past 64 names, and a line a rule refuses: no copy.
-        let (_, preview, _) = previewed("rm big/*");
-        assert!(preview.uninsurable, "rm big/*");
-        let (judged, preview, _) = previewed("rm -rf scratch/*");
-        assert_eq!(judged.decision.action, Action::Deny);
-        assert!(preview.uninsurable, "rm -rf scratch/*");
+        let judged = p.judge_command_read_by("rm -r huge/*", &ctx, &[]);
+        let preview = judged
+            .preview("rm -r huge/*", Some(ctx.root.as_path()), cwd, false)
+            .expect("a delete preview");
+        assert!(
+            preview.uninsurable && preview.summary.contains("NOT recoverable"),
+            "{:?}",
+            preview.lines
+        );
     }
 }
 

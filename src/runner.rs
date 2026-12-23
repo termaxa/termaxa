@@ -65,38 +65,75 @@ pub fn run(paths: &crate::paths::Paths, argv: &[String]) -> Result<i32> {
     let judged = crate::delete::target_signature(&command, &run_cwd);
     let mut recheck_refusal: Option<String> = None;
     let mut backup_id: Option<String> = None;
-    // Returns whether the command may go on to run. A failed backup proceeds
-    // with a warning by default; a policy that sets `backup_failure: deny`
-    // refuses instead, because nobody is reading warnings on an unattended run.
-    let insure = |backup_id: &mut Option<String>| -> bool {
-        match read.insure(&command, &paths.state_dir, &run_cwd) {
-            Ok(Some(rec)) => {
-                println!("🛟 backup {} — {}", rec.id, rec.note);
-                *backup_id = Some(rec.id);
-                // Retention (#72): one eligible backup at most per take.
-                if let Ok(done) = crate::backup::prune(&paths.state_dir, policy.retention, Some(1))
-                {
-                    for id in done.removed {
-                        println!("{}", crate::ui::dim(&format!("   pruned {id} (retention)")));
-                    }
+    // Returns whether the command may go on to run. What has no copy is
+    // said, and then `backup_failure` decides: a person at the terminal is
+    // asked, whatever they said before they knew it; observe mode holds what
+    // enforcement would have stopped at; `deny` refuses, because nobody is
+    // reading warnings on an unattended run; `proceed` runs it.
+    let insure = |backup_id: &mut Option<String>, decision: &crate::policy::Decision| -> bool {
+        let taken = read.insure(&command, &paths.state_dir, &run_cwd);
+        if let Some(rec) = &taken.record {
+            println!("🛟 backup {} — {}", rec.id, rec.note);
+            *backup_id = Some(rec.id.clone());
+            // Retention (#72): one eligible backup at most per take.
+            if let Ok(done) = crate::backup::prune(&paths.state_dir, policy.retention, Some(1)) {
+                for id in done.removed {
+                    println!("{}", crate::ui::dim(&format!("   pruned {id} (retention)")));
                 }
-                true
             }
-            Ok(None) => true, // nothing to insure
-            Err(e) if policy.backup_failure == crate::policy::BackupFailure::Deny => {
+        }
+        let Some(missing) = taken.missing() else {
+            return true;
+        };
+        let failed = !taken.failed.is_empty();
+        let observing = policy.effective_mode().0 == crate::policy::Mode::Observe;
+        let stopped = decision.action != Action::Allow;
+        let unanswered = failed || (observing && stopped);
+        match policy.backup_failure {
+            crate::policy::BackupFailure::Deny => {
                 eprintln!(
-                    "termaxa: backup failed ({}); refused — the policy sets \
-                     `backup_failure: deny`, so an uninsured command does not run",
-                    e
+                    "termaxa: {missing}; refused — the policy sets `backup_failure: deny`, so an \
+                     uninsured command does not run"
                 );
                 false
             }
-            Err(e) => {
+            // Past the copy budget, which the preview said and the person
+            // or a rule has answered.
+            _ if !unanswered => {
+                eprintln!("termaxa: {missing}");
+                true
+            }
+            crate::policy::BackupFailure::Proceed if failed => {
                 eprintln!(
-                    "termaxa: backup failed ({}); proceeding — command was approved",
-                    e
+                    "termaxa: {missing}; proceeding — the policy sets `backup_failure: proceed`"
                 );
                 true
+            }
+            _ if observing => {
+                eprintln!(
+                    "termaxa: {missing}, and nothing else could bring it back; held, because \
+                     observe mode asks nobody"
+                );
+                false
+            }
+            _ if !stdin_is_terminal() => {
+                eprintln!(
+                    "termaxa: {missing}; refused — running it without one needs a human at a \
+                     terminal"
+                );
+                false
+            }
+            _ => {
+                eprintln!("termaxa: {missing}.");
+                print!("Run it without a copy? [y/N] ");
+                let _ = io::stdout().flush();
+                let mut line = String::new();
+                let _ = io::stdin().read_line(&mut line);
+                let yes = matches!(line.trim().to_lowercase().as_str(), "y" | "yes");
+                if !yes {
+                    eprintln!("termaxa: declined.");
+                }
+                yes
             }
         }
     };
@@ -115,11 +152,16 @@ pub fn run(paths: &crate::paths::Paths, argv: &[String]) -> Result<i32> {
         .as_deref()
         .is_some_and(|m| policy.is_floor_rule(m));
     let uninsurable = preview.as_ref().is_some_and(|p| p.uninsurable);
+    let observing = mode == crate::policy::Mode::Observe;
+    let decision = if observing {
+        crate::context::apply_insurance(decision, uninsurable, true).0
+    } else {
+        decision
+    };
     let floor_holds = decision.action == Action::Deny
         && (floor_rule || uninsurable || decision.held_in_every_mode());
-    let observed = mode == crate::policy::Mode::Observe
-        && matches!(decision.action, Action::Ask | Action::Deny)
-        && !floor_holds;
+    let observed =
+        observing && matches!(decision.action, Action::Ask | Action::Deny) && !floor_holds;
     if observed {
         println!(
             "{}",
@@ -136,7 +178,7 @@ pub fn run(paths: &crate::paths::Paths, argv: &[String]) -> Result<i32> {
 
     let (approved, exit_code) = match decision.action {
         _ if observed => {
-            if insure(&mut backup_id) {
+            if insure(&mut backup_id, &decision) {
                 if let Some(why) = changed_since(&command, &run_cwd, judged.as_ref()) {
                     eprintln!("termaxa: {why}");
                     recheck_refusal = Some(why);
@@ -199,7 +241,7 @@ pub fn run(paths: &crate::paths::Paths, argv: &[String]) -> Result<i32> {
                     );
                     (Some(false), None)
                 } else if matches!(line.trim().to_lowercase().as_str(), "y" | "yes") {
-                    if insure(&mut backup_id) {
+                    if insure(&mut backup_id, &decision) {
                         if let Some(why) = changed_since(&command, &run_cwd, judged.as_ref()) {
                             eprintln!("termaxa: {why}");
                             recheck_refusal = Some(why);
@@ -218,7 +260,7 @@ pub fn run(paths: &crate::paths::Paths, argv: &[String]) -> Result<i32> {
             }
         }
         Action::Allow => {
-            if insure(&mut backup_id) {
+            if insure(&mut backup_id, &decision) {
                 if let Some(why) = changed_since(&command, &run_cwd, judged.as_ref()) {
                     eprintln!("termaxa: {why}");
                     recheck_refusal = Some(why);

@@ -55,8 +55,10 @@ pub fn resolve_from(start: &std::path::Path) -> Result<Paths> {
 
     #[cfg(test)]
     crate::testutil::making_state(&paths.state_dir);
-    fs::create_dir_all(paths.state_dir.join("logs"))?;
-    fs::create_dir_all(paths.state_dir.join("backups"))?;
+    for kept in ["logs", "backups"] {
+        let dir = paths.state_dir.join(kept);
+        fs::create_dir_all(&dir).with_context(|| format!("cannot make {}", dir.display()))?;
+    }
 
     migrate_legacy_state(&paths.project_dir, &paths.state_dir)?;
 
