@@ -315,8 +315,19 @@ pub fn directory(word: &str, dir: &Path) -> Goes {
 /// each pattern's matches on the disk in order, and a pattern that matches
 /// nothing as written. `None` when there are more than the reading keeps.
 pub fn opened_names(word: &str, dir: &Path) -> Option<Vec<String>> {
+    opened_names_within(word, dir, Loose::default(), MOST_KEPT)
+}
+
+/// `opened_names`, of at most `most` names, by a shell the line has told
+/// what `loose` says.
+pub fn opened_names_within(
+    word: &str,
+    dir: &Path,
+    loose: Loose,
+    most: usize,
+) -> Option<Vec<String>> {
     let pieces: Vec<Piece> = word.chars().map(|c| Piece::Ch(c, false)).collect();
-    let words = braces(&pieces, MOST_KEPT).ok()?;
+    let words = braces(&pieces, most).ok()?;
     let mut budget = Budget::new(None);
     let mut out: Vec<String> = Vec::new();
     for w in &words {
@@ -324,11 +335,11 @@ pub fn opened_names(word: &str, dir: &Path) -> Option<Vec<String>> {
             out.push(text_of(w));
             continue;
         }
-        match matches(w, dir, Loose::default(), &mut budget)? {
+        match matches(w, dir, loose, &mut budget)? {
             found if found.is_empty() => out.push(text_of(w)),
             found => out.extend(found),
         }
-        if out.len() > MOST_KEPT {
+        if out.len() > most {
             return None;
         }
     }

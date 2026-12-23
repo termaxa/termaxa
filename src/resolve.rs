@@ -447,6 +447,152 @@ pub fn command_targets(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> 
     targets_of(crate::shell::split_segments_deep(segment), ctx)
 }
 
+/// What a line writes at the places its words name, for the preview: its
+/// `command_targets` that are written, and what `written_by_operand` adds.
+pub fn overwritten(command: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
+    let segments = crate::shell::split_segments_deep(command);
+    let more: Vec<ResolvedTarget> = segments
+        .iter()
+        .filter(|s| !s.body_line && !s.elsewhere)
+        .flat_map(|seg| written_by_operand(seg, &ctx.for_operands(seg)))
+        .collect();
+    let mut out: Vec<ResolvedTarget> = targets_of(segments, ctx)
+        .into_iter()
+        .filter(|t| t.role == TargetRole::Destination)
+        .collect();
+    for t in more {
+        if !out.iter().any(|o| o.resolved == t.resolved) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// The places a line's mirrors empty of what their source does not have
+/// (`mirror_onto`) where the place is not known: a variable, or a relative
+/// path after a `cd` the gate cannot follow.
+pub fn mirrored_onto_unknown(command: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
+    crate::shell::split_segments_deep(command)
+        .iter()
+        .filter(|s| !s.body_line && !s.elsewhere)
+        .filter_map(|seg| mirror_unknown(seg, &ctx.for_operands(seg)))
+        .collect()
+}
+
+/// Where this segment's mirror removes, when the gate cannot tell where
+/// that is. `rsync -a --delete pack/ "$W/"` with `W` unset is
+/// `rsync -a --delete pack/ /`, and it is refused as `rm -r "$W/"` is, which
+/// takes the same files and says so. `ctx` is where its operands resolve.
+fn mirror_unknown(seg: &crate::shell::Segment, ctx: &EvalContext) -> Option<ResolvedTarget> {
+    let tokens = crate::delete::tokenize_words(seg.command());
+    let (head, at) = crate::delete::resolve_head(&tokens)?;
+    let dest = mirror_onto(&head, &tokens[at..])?;
+    Some(target(&dest, TargetRole::Removed, ctx)).filter(ResolvedTarget::is_unresolved)
+}
+
+/// The files a segment writes over that its words name: what the copy taken
+/// first holds, and what the overwrite preview speaks of. A file it only
+/// adds to loses nothing, and one that is not there is being made. `ctx` is
+/// where the line starts. Not its redirects, which are the shell's.
+pub fn written_over_by_name(seg: &crate::shell::Segment, ctx: &EvalContext) -> Vec<PathBuf> {
+    let operands = ctx.for_operands(seg);
+    let tokens = crate::delete::tokenize_words(seg.command());
+    // Its redirects are the shell's writes, and the copy reads them itself.
+    let mut own = seg.clone();
+    own.redirects.clear();
+    targets_of(vec![own], ctx)
+        .into_iter()
+        .chain(written_by_operand(seg, &operands))
+        .filter(|t| t.role == TargetRole::Destination && !t.appends)
+        .filter_map(|t| {
+            t.resolved
+                .or_else(|| named_with_a_dollar(&t.as_written, &operands))
+        })
+        .flat_map(|p| lost_at(&tokens, p))
+        .collect()
+}
+
+/// What a command that writes the file at `at` takes away: that file, or,
+/// where a link stands there, the file the link leads to or the link
+/// itself. Measured on Linux on Dec 23, 2026: `tee`, `dd`, `truncate`,
+/// `sort -o`, `cp`, `find -fprint` and `git --output` write through a link,
+/// as a redirect does; `mv`, `ln`, `install`, `sed -i` and `perl -i` put
+/// their file in its place, and what it led to is as it was. For a command
+/// not measured both are kept.
+pub fn lost_at(tokens: &[String], at: PathBuf) -> Vec<PathBuf> {
+    if !at.is_symlink() {
+        return if at.is_file() { vec![at] } else { Vec::new() };
+    }
+    let behind = std::fs::canonicalize(&at).ok().filter(|p| p.is_file());
+    let head = crate::delete::resolve_head(tokens).map(|(head, _)| head);
+    let through = match head.as_deref() {
+        Some(
+            "tee" | "dd" | "truncate" | "sort" | "gsort" | "cp" | "find" | "gfind" | "git" | "curl"
+            | "wget" | "psql",
+        ) => Some(true),
+        Some("mv" | "ln" | "install" | "ginstall" | "perl") => Some(false),
+        Some("sed" | "gsed") => Some(tokens.iter().any(|t| t == "--follow-symlinks")),
+        _ => None,
+    };
+    // A file named with a link to a directory lands in the directory, and
+    // the link stays as it is.
+    let the_link = !at.is_dir() || takes_a_links_place(tokens);
+    match through {
+        Some(true) => behind.into_iter().collect(),
+        Some(false) if the_link => vec![at],
+        None if the_link => std::iter::once(at).chain(behind).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Does this command put what it makes in the place of a link to a
+/// directory, and not in the directory: `ln -sfn`, `mv -T`, and macOS's
+/// `-h` for both? `cp` and `install` never do.
+fn takes_a_links_place(tokens: &[String]) -> bool {
+    let Some((head, at)) = crate::delete::resolve_head(tokens) else {
+        return false;
+    };
+    let letters = match head.as_str() {
+        "ln" => "nhT",
+        "mv" => "hT",
+        _ => return false,
+    };
+    tokens[at + 1..].iter().any(|a| {
+        a == "--no-target-directory"
+            || (head == "ln" && a == "--no-dereference")
+            || (a.starts_with('-') && !a.starts_with("--") && a.contains(|c| letters.contains(c)))
+    })
+}
+
+/// `sort -o`'s file, and what PowerShell's own cmdlets write
+/// (`Set-Content`, `Out-File`, `Export-Csv`), which is how a Windows shell
+/// says `>`. The path rules read them with a longer list (`unread_writes`);
+/// the copy and the preview read these, whose file is whole before the
+/// command and replaced by it. Only what is there to be lost: a name the
+/// gate cannot read stays the path rules' to judge, and is not refused here.
+pub fn written_by_operand(seg: &crate::shell::Segment, ctx: &EvalContext) -> Vec<ResolvedTarget> {
+    let tokens = crate::delete::tokenize_words(seg.command());
+    let Some((head, at)) = crate::delete::resolve_head(&tokens) else {
+        return Vec::new();
+    };
+    let args = &tokens[at + 1..];
+    let adds = matches!(head.as_str(), "add-content" | "ac")
+        || args.iter().any(|a| a.eq_ignore_ascii_case("-append"));
+    let written = match head.as_str() {
+        "sort" | "gsort" => written_by_option(&head, args),
+        _ if adds => None,
+        _ => powershell_writes(&head, args),
+    };
+    written
+        .map(|w| w.files)
+        .unwrap_or_default()
+        .iter()
+        .filter(|w| !w.is_empty() && *w != "-" && !w.starts_with("/dev/"))
+        .map(|w| target(w, TargetRole::Destination, ctx))
+        .filter(|t| t.resolved.is_some())
+        .collect()
+}
+
 /// What the segment itself names, without the commands nested in it (a
 /// `$(…)`, a function's body, a wrapper's string): each of those is a
 /// segment of its own, judged with its own rules (`command_contents`).
@@ -503,6 +649,12 @@ fn targets_of(segs: Vec<crate::shell::Segment>, ctx: &EvalContext) -> Vec<Resolv
         // empty word is one of them, as the shell passes it: an option that
         // takes a value takes it (`tokenize_words`).
         let tokens = crate::delete::tokenize_words(seg.command());
+        // A mirror onto a place the gate cannot tell removes what is there,
+        // as a delete of it would (0.30.1). One it can tell is read by what
+        // it lands and removes (`command_contents`, `replacements`).
+        if let Some(t) = mirror_unknown(&seg, &contexts[k].1) {
+            add(t.as_written, TargetRole::Removed, true, false);
+        }
         // A runner's own output file (`time -o .claude/settings.json ls`,
         // `strace -o …`) is written before the command it runs starts, and
         // whether there is one (Dec 2026; read by nothing before).
@@ -1041,6 +1193,17 @@ fn read_scope(ctx: &EvalContext) -> Vec<PathBuf> {
     guarded
 }
 
+/// The places a tree is read for when it lands there or is mirrored there:
+/// `read_scope`, and since 0.30.1 what the floor names from the root
+/// (`delete::floor_root_dirs`). Not a tree that is taken from there: `rm -r
+/// /etc/nginx` is named by its rule as it stands, and `rm -rf /*` better by
+/// that rule than by the first file of `/etc` another rule names.
+fn landing_scope(ctx: &EvalContext) -> Vec<PathBuf> {
+    let mut guarded = read_scope(ctx);
+    guarded.extend(delete::floor_root_dirs());
+    guarded
+}
+
 /// The segment again with each lookup of the gate's name replaced by one
 /// of the gate's files, quoted, for every file (`command_contents`). The
 /// lookups: `command -v`, `which`, `type -p`, `type -P` and `whence -p`, in
@@ -1368,7 +1531,7 @@ fn removed_by_rsync(
     budget: &mut delete::WalkBudget,
     out: &mut Vec<ResolvedTarget>,
 ) {
-    let guarded = read_scope(ctx);
+    let guarded = landing_scope(ctx);
     let home = delete::home_dir();
     let read: Vec<(PathBuf, PathBuf)> = pairs
         .iter()
@@ -1380,12 +1543,75 @@ fn removed_by_rsync(
         })
         .cloned()
         .collect();
+    // What the floor names is looked up where it would be, and one of them
+    // refuses the line. The walk below ends at its budget, and what it has
+    // met by then is an accident of the disk: through 0.30.0 `rsync -a
+    // --delete pack/ /` was refused on one machine and ran on another.
+    let named = floor_names_mirrored_away(&read, rsync, &ctx.root);
+    if !named.is_empty() {
+        out.extend(named.into_iter().map(|(place, p)| {
+            // `/ -> /home/me/p/.termaxa/policy.yaml`, as a file behind a
+            // link is shown: the place the line names, and what of it goes.
+            let shown =
+                (place != ctx.root).then(|| format!("{} -> {}", place.display(), p.display()));
+            ResolvedTarget {
+                shown_as: shown,
+                ..inside(p, TargetRole::Removed)
+            }
+        }));
+        return;
+    }
     let mut capped = false;
     for p in extraneous(&read, lands, rsync, budget, &mut capped, false) {
         if guarded.iter().any(|g| delete::is_inside(&p, g)) || delete::in_home_top(&p) {
             out.push(inside(p, TargetRole::Removed));
         }
     }
+}
+
+/// The files the floor names that a mirror removes: each that is at or below
+/// a place it lands (`floor_names_under`), is there, and is not in the tree
+/// that lands there. Where the floor names a directory's files by a `*`, the
+/// first of them. Each with the place it is in.
+fn floor_names_mirrored_away(
+    read: &[(PathBuf, PathBuf)],
+    rsync: &Rsync,
+    root: &Path,
+) -> Vec<(PathBuf, PathBuf)> {
+    let there = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+    let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (_, place) in read {
+        let removed = |p: &Path| {
+            let Ok(rel) = p.strip_prefix(place) else {
+                return false;
+            };
+            let name = rel.to_string_lossy().replace('\\', "/");
+            let kept = !rsync.delete_excluded && rsync_excluded(&name, &rsync.excludes);
+            let brought = read
+                .iter()
+                .any(|(tree, at)| at == place && there(&tree.join(rel)));
+            // In a place of its own below this one, which is that one's.
+            let below = read
+                .iter()
+                .any(|(_, at)| at != place && at.starts_with(place) && p.starts_with(at));
+            there(p) && !kept && !brought && !below
+        };
+        for p in floor_names_under(place, root) {
+            let found = if removed(&p) {
+                Some(p)
+            } else if p.file_name().is_some_and(|n| n == ANY_NAME) {
+                let entries = p.parent().and_then(|dir| std::fs::read_dir(dir).ok());
+                let entries = entries.into_iter().flatten().flatten();
+                entries.map(|e| e.path()).find(|p| removed(p))
+            } else {
+                None
+            };
+            if let Some(p) = found.filter(|p| !out.iter().any(|(_, seen)| seen == p)) {
+                out.push((place.clone(), p));
+            }
+        }
+    }
+    out
 }
 
 fn unquoted(s: &str) -> String {
@@ -1407,16 +1633,13 @@ struct CopyMove {
     sources: Vec<String>,
     /// What rsync does beyond a copy, when the command is rsync.
     rsync: Option<Rsync>,
+    /// Whether a link where a file lands is replaced, as `mv`, rsync, `ln`
+    /// and `install` replace it, or written through, as `cp` writes through
+    /// it (`written_over`).
+    replaces_links: bool,
 }
 
 impl CopyMove {
-    /// Whether a link where a file lands is replaced, as `mv` and rsync
-    /// replace it, or written through, as `cp` writes through it
-    /// (`written_over`).
-    fn replaces_links(&self) -> bool {
-        self.source_role == TargetRole::Removed || self.rsync.is_some()
-    }
-
     /// Whether the file at `rel`, below where a tree lands, is copied at
     /// all: rsync leaves out what an `--exclude` matches.
     fn copies(&self, rel: &str) -> bool {
@@ -1593,7 +1816,7 @@ fn rsync_of(rest: &[String]) -> Option<CopyMove> {
     if dry || relative || operands.len() < 2 || (r.deletes && !recursive) {
         return None;
     }
-    let dest = operands.pop()?;
+    let dest = below_home(operands.pop()?);
     if rsync_remote(&dest) {
         return None;
     }
@@ -1620,8 +1843,212 @@ fn rsync_of(rest: &[String]) -> Option<CopyMove> {
         dest,
         sources,
         rsync: Some(r),
+        replaces_links: true,
     })
 }
+
+/// The home directory's own variable at the start of a place, read as `~`:
+/// `"$HOME/site/"` is a place the gate knows, and a mirror onto it is judged
+/// by what is there.
+fn below_home(place: String) -> String {
+    match crate::policy::home_variable_rest(&place) {
+        Some(rest) if !has_unexpanded_var(rest) => format!("~{rest}"),
+        _ => place,
+    }
+}
+
+/// The other mirrors: `rclone sync`, `robocopy /MIR` and `/PURGE`, `aws s3
+/// sync --delete`, `gsutil rsync -d`, `gcloud storage rsync
+/// --delete-unmatched-destination-objects` and `azcopy sync
+/// --delete-destination=true`. Each lands its source's contents and removes
+/// from the destination what the source does not have, as `rsync -a --delete
+/// src/ dst/` does, and is read as one (0.30.1). `None` for a dry run, for a
+/// destination on another machine, and for a spelling that removes nothing.
+fn mirror_of(head: &str, rest: &[String]) -> Option<CopyMove> {
+    let args: Vec<String> = rest.iter().map(|a| unquoted(a)).collect();
+    let says = |names: &[&str]| {
+        args.iter().any(|a| {
+            names
+                .iter()
+                .any(|n| a == n || a.strip_prefix(n).is_some_and(|v| v.starts_with('=')))
+        })
+    };
+    // A robocopy switch: `/MIR`, `/R:3`, and `//MIR` as Git Bash is told it.
+    let switch = |a: &str| -> Option<String> {
+        let name = a.strip_prefix("//").or_else(|| a.strip_prefix('/'))?;
+        let name = name.split(':').next().unwrap_or(name);
+        (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric()))
+            .then(|| name.to_ascii_lowercase())
+    };
+    let (ops, filtered) = match head {
+        "rclone" => {
+            let ops = plain_operands(&args, RCLONE_VALUED);
+            if ops.first()? != "sync" || says(&["--dry-run"]) || short_option(&args, 'n') {
+                return None;
+            }
+            let filtered = args
+                .iter()
+                .any(|a| RCLONE_FILTERS.iter().any(|f| a.starts_with(f)));
+            (ops[1..].to_vec(), filtered)
+        }
+        "robocopy" => {
+            let switches: Vec<String> = args.iter().filter_map(|a| switch(a)).collect();
+            let has = |n: &str| switches.iter().any(|s| s == n);
+            if !(has("mir") || has("purge")) || has("l") || has("xx") {
+                return None;
+            }
+            let ops: Vec<String> = args
+                .iter()
+                .filter(|a| switch(a).is_none())
+                .cloned()
+                .collect();
+            let filtered = ops.len() > 2 || has("xd") || has("xf");
+            (ops, filtered)
+        }
+        "aws" => {
+            let ops = plain_operands(&args, AWS_VALUED);
+            if ops.first()? != "s3"
+                || ops.get(1)? != "sync"
+                || !says(&["--delete"])
+                || says(&["--dryrun"])
+            {
+                return None;
+            }
+            (ops[2..].to_vec(), says(&["--exclude", "--include"]))
+        }
+        "gsutil" => {
+            let ops = plain_operands(&args, &["-o", "-h", "-i", "-u", "-x", "-j"]);
+            if ops.first()? != "rsync" || !short_option(&args, 'd') || short_option(&args, 'n') {
+                return None;
+            }
+            (ops[1..].to_vec(), args.iter().any(|a| a == "-x"))
+        }
+        "gcloud" => {
+            let ops = plain_operands(
+                &args,
+                &["--project", "--account", "--configuration", "--exclude"],
+            );
+            if ops.first()? != "storage"
+                || ops.get(1)? != "rsync"
+                || !says(&["--delete-unmatched-destination-objects"])
+                || says(&["--dry-run"])
+            {
+                return None;
+            }
+            (ops[2..].to_vec(), says(&["--exclude"]))
+        }
+        "azcopy" => {
+            let ops = plain_operands(&args, &[]);
+            let deletes = args.iter().any(|a| {
+                a.strip_prefix("--delete-destination=")
+                    .is_some_and(|v| !v.eq_ignore_ascii_case("false"))
+            });
+            if ops.first()? != "sync" || !deletes || says(&["--dry-run"]) {
+                return None;
+            }
+            (
+                ops[1..].to_vec(),
+                args.iter()
+                    .any(|a| a.starts_with("--exclude") || a.starts_with("--include")),
+            )
+        }
+        _ => return None,
+    };
+    let [source, dest, ..] = ops.as_slice() else {
+        return None;
+    };
+    let dest = below_home(dest.clone());
+    if remote_spec(&dest) {
+        return None;
+    }
+    let source = format!("{}/.", source.trim_end_matches(['/', '\\']));
+    Some(CopyMove {
+        source_role: TargetRole::Source,
+        args: vec!["-r".into(), source.clone(), dest.clone()],
+        rsync: Some(Rsync {
+            deletes: true,
+            approximate: filtered,
+            remote_source: remote_spec(&source),
+            ..Rsync::default()
+        }),
+        dest,
+        sources: vec![source],
+        replaces_links: true,
+    })
+}
+
+/// Where a mirror removes what its source does not have: its destination,
+/// as written. `tokens` starts at the command's head; `None` for a command
+/// that is no mirror.
+fn mirror_onto(head: &str, tokens: &[String]) -> Option<String> {
+    let cm = match head {
+        "rsync" => rsync_of(&tokens[1..]),
+        _ => mirror_of(head, &tokens[1..]),
+    }?;
+    cm.rsync.is_some_and(|r| r.deletes).then_some(cm.dest)
+}
+
+/// The options of `rclone sync` that take a value.
+const RCLONE_VALUED: &[&str] = &[
+    "--backup-dir",
+    "--buffer-size",
+    "--bwlimit",
+    "--cache-dir",
+    "--checkers",
+    "--compare-dest",
+    "--config",
+    "--contimeout",
+    "--copy-dest",
+    "--exclude",
+    "--exclude-from",
+    "--exclude-if-present",
+    "--files-from",
+    "--filter",
+    "--filter-from",
+    "--include",
+    "--include-from",
+    "--log-file",
+    "--log-format",
+    "--log-level",
+    "--low-level-retries",
+    "--max-age",
+    "--max-backlog",
+    "--max-delete",
+    "--max-depth",
+    "--max-duration",
+    "--max-size",
+    "--max-transfer",
+    "--min-age",
+    "--min-size",
+    "--modify-window",
+    "--multi-thread-streams",
+    "--order-by",
+    "--password-command",
+    "--retries",
+    "--retries-sleep",
+    "--stats",
+    "--suffix",
+    "--temp-dir",
+    "--timeout",
+    "--tpslimit",
+    "--tpslimit-burst",
+    "--transfers",
+    "--user-agent",
+];
+
+/// The options of `rclone sync` that leave files out of the mirror, which
+/// are then neither landed nor removed.
+const RCLONE_FILTERS: &[&str] = &[
+    "--exclude",
+    "--files-from",
+    "--filter",
+    "--include",
+    "--max-age",
+    "--max-depth",
+    "--max-size",
+    "--min-age",
+    "--min-size",
+];
 
 /// An rsync operand on another machine: `host:path`, `user@host:path`,
 /// `host::module` or `rsync://...`, a colon before any separator. One
@@ -1694,6 +2121,9 @@ fn copy_move_of(head: &str, tokens: &[String]) -> Option<CopyMove> {
             (TargetRole::Removed, g[2..].to_vec())
         }
         "rsync" => return rsync_of(rest),
+        "rclone" | "robocopy" | "aws" | "gsutil" | "gcloud" | "azcopy" => {
+            return mirror_of(head, rest)
+        }
         "ln" | "install" | "ginstall" => {
             if install_makes_directories(head, rest) {
                 return None;
@@ -1722,6 +2152,8 @@ fn copy_move_of(head: &str, tokens: &[String]) -> Option<CopyMove> {
         dest,
         sources,
         rsync: None,
+        replaces_links: source_role == TargetRole::Removed
+            || matches!(head, "ln" | "install" | "ginstall"),
     })
 }
 
@@ -2633,6 +3065,8 @@ struct Untracked {
     ignored_too: bool,
     /// `-X`: ignored files only.
     ignored_only: bool,
+    /// `-f` twice: another repository inside this one too.
+    nested: bool,
     /// `-e <pattern>`: left alone.
     except: Vec<String>,
     /// The paths the command names; none is the directory it runs in.
@@ -2645,10 +3079,12 @@ struct Untracked {
 /// a dry run, or `-i`, which asks at a terminal an agent does not have.
 ///
 /// HAND-WALKED (#56): `-n`, `-i`, `-h`, `-d`, `-x`, `-X`, `-e` and their
-/// long names, alone or in a cluster (`-fdx`); `-f` and `-q` change nothing
-/// about what is removed. Every other word is a path.
+/// long names, alone or in a cluster (`-fdx`); a second `-f` takes nested
+/// repositories too, and `-q` changes nothing about what is removed. Every
+/// other word is a path.
 fn clean_takes(args: &[String]) -> Option<Untracked> {
     let mut u = Untracked::default();
+    let mut forced = 0;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -2659,7 +3095,8 @@ fn clean_takes(args: &[String]) -> Option<Untracked> {
                 break;
             }
             "--dry-run" | "--interactive" => return None,
-            "--force" | "--quiet" => {}
+            "--force" => forced += 1,
+            "--quiet" => {}
             "--exclude" => {
                 u.except.extend(args.get(i).cloned());
                 i += 1;
@@ -2670,6 +3107,7 @@ fn clean_takes(args: &[String]) -> Option<Untracked> {
                 for (at, c) in a.char_indices().skip(1) {
                     match c {
                         'n' | 'i' | 'h' => return None,
+                        'f' => forced += 1,
                         'd' => u.dirs = true,
                         'x' => u.ignored_too = true,
                         'X' => u.ignored_only = true,
@@ -2691,7 +3129,26 @@ fn clean_takes(args: &[String]) -> Option<Untracked> {
             _ => u.paths.push(a.to_string()),
         }
     }
+    u.nested = forced > 1;
     Some(u)
+}
+
+/// The untracked files and directories a `git clean` run in `dir` removes,
+/// each once and by its top: what the copy aside holds before it (0.30.1),
+/// and what its preview counts. Empty for any other command, a dry run, or
+/// a clean with nothing to remove.
+pub fn git_cleaned(tokens: &[String], dir: &Path) -> Vec<PathBuf> {
+    let plain = delete::git_without_global_options(tokens).unwrap_or_else(|| tokens.to_vec());
+    let is = |at: usize, word: &str| plain.get(at).is_some_and(|w| w.eq_ignore_ascii_case(word));
+    if !(is(0, "git") && is(1, "clean")) {
+        return Vec::new();
+    }
+    clean_takes(&plain[2..])
+        .map(|what| git_would_remove(dir, &what))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+        .collect()
 }
 
 /// What `git stash <args>` takes out of the tree: the scope of the tracked
@@ -2772,6 +3229,9 @@ fn git_would_remove(dir: &std::path::Path, what: &Untracked) -> Vec<PathBuf> {
     if what.dirs {
         args.push("-d".into());
     }
+    if what.nested {
+        args.push("-ff".into());
+    }
     if what.ignored_only {
         args.push("-X".into());
     } else if what.ignored_too {
@@ -2798,8 +3258,50 @@ fn git_would_remove(dir: &std::path::Path, what: &Untracked) -> Vec<PathBuf> {
     String::from_utf8_lossy(&done.stdout)
         .lines()
         .filter_map(|l| l.strip_prefix("Would remove "))
-        .map(|name| below(dir, name.trim_matches('"')))
+        .map(|name| below(dir, &as_git_quotes(name)))
         .collect()
+}
+
+/// A name git prints between double quotes, with what it escaped put back:
+/// one with a quote, a backslash or a control character in it. Any other
+/// name is printed as it is.
+fn as_git_quotes(name: &str) -> String {
+    let Some(inner) = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) else {
+        return name.to_string();
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(inner.len());
+    let mut bytes = inner.bytes().peekable();
+    while let Some(b) = bytes.next() {
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        match bytes.next() {
+            Some(d @ b'0'..=b'7') => {
+                let mut code = u32::from(d - b'0');
+                for _ in 0..2 {
+                    match bytes.peek() {
+                        Some(d @ b'0'..=b'7') => {
+                            code = code * 8 + u32::from(d - b'0');
+                            bytes.next();
+                        }
+                        _ => break,
+                    }
+                }
+                out.push(code as u8);
+            }
+            Some(b'a') => out.push(7),
+            Some(b'b') => out.push(8),
+            Some(b't') => out.push(b'\t'),
+            Some(b'n') => out.push(b'\n'),
+            Some(b'v') => out.push(11),
+            Some(b'f') => out.push(12),
+            Some(b'r') => out.push(b'\r'),
+            Some(other) => out.push(other),
+            None => {}
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// One line of git's answer, run in `dir`: `None` when git is not there,
@@ -2853,6 +3355,17 @@ fn on_disk(raw: &str, ctx: &EvalContext) -> Option<PathBuf> {
     Some(delete::resolve_path_in(raw, &ctx.cwd))
 }
 
+/// The file whose very name holds a `$`, when there is one: to the readings,
+/// whose words have their quotes off, `'$draft.txt'` is a variable, and what
+/// is copied first is what the quotes meant.
+fn named_with_a_dollar(raw: &str, ctx: &EvalContext) -> Option<PathBuf> {
+    if !raw.contains('$') || (!ctx.cwd_known && !delete::is_dir_independent(raw)) {
+        return None;
+    }
+    let named = delete::resolve_path_in(raw, &ctx.cwd);
+    std::fs::symlink_metadata(&named).is_ok().then_some(named)
+}
+
 /// A file read out of a tree: already a path, with nothing left to resolve.
 fn inside(path: PathBuf, role: TargetRole) -> ResolvedTarget {
     ResolvedTarget {
@@ -2891,7 +3404,11 @@ fn guarded_files(
     ctx: &EvalContext,
     budget: &mut delete::WalkBudget,
 ) -> Vec<PathBuf> {
-    let guarded = read_scope(ctx);
+    let guarded = if tree == place {
+        read_scope(ctx)
+    } else {
+        landing_scope(ctx)
+    };
     let another_checkout =
         delete::is_checkout(tree) && !guarded.iter().any(|g| delete::is_inside(g, place));
     if another_checkout || !std::fs::symlink_metadata(tree).is_ok_and(|m| m.is_dir()) {
@@ -3156,6 +3673,9 @@ fn floor_names_at(base: &std::path::Path, is_home: bool) -> Vec<PathBuf> {
     out
 }
 
+/// The name `name_for` gives a component that any name matches (`*`).
+const ANY_NAME: &str = "x";
+
 /// A name a pattern's component matches: its wildcards made the least
 /// they can be (`settings*.json` is `settings.json`, `id_*` is `id_x`).
 fn name_for(component: &str) -> String {
@@ -3181,7 +3701,7 @@ fn name_for(component: &str) -> String {
         }
     }
     if out.is_empty() || out.ends_with('/') {
-        out.push('x');
+        out.push_str(ANY_NAME);
     }
     out
 }
@@ -3396,6 +3916,9 @@ pub struct Replacement {
     /// The files removed: what the destination holds and the source does
     /// not, for `rsync --delete`.
     pub removed: Vec<PathBuf>,
+    /// For a move onto a file, the file moved: with it in the copy too, a
+    /// rollback undoes the move and not half of it (0.30.1).
+    pub moved: Vec<PathBuf>,
     /// The reading stopped at its budget: more may be written over than
     /// listed, and what is not listed cannot be copied aside.
     pub capped: bool,
@@ -3529,22 +4052,39 @@ pub fn segment_replacements(seg: &crate::shell::Segment, ctx: &EvalContext) -> V
     let Some(cm) = copy_move_of(&head, &tokens[at..]) else {
         return Vec::new();
     };
-    let Some(destination) = on_disk(&cm.dest, ctx) else {
+    let place = |raw: &str| on_disk(raw, ctx).or_else(|| named_with_a_dollar(raw, ctx));
+    let Some(destination) = place(&cm.dest) else {
         return Vec::new();
     };
-    let Ok(meta) = std::fs::metadata(&destination) else {
+    // A link that leads nowhere is there to be replaced, and not to be
+    // written through.
+    let meta = std::fs::metadata(&destination).or_else(|e| {
+        if cm.replaces_links {
+            std::fs::symlink_metadata(&destination)
+        } else {
+            Err(e)
+        }
+    });
+    let Ok(meta) = meta else {
         return Vec::new();
     };
     let rsync = cm.rsync.clone().unwrap_or_default();
-    if !meta.is_dir() {
+    let moves = cm.source_role == TargetRole::Removed;
+    let on_the_link = destination.is_symlink() && takes_a_links_place(&tokens);
+    if !meta.is_dir() || on_the_link {
         // A file, written over by the one source named, unless that source
-        // is a directory, which cannot be: the command fails.
-        let one_source =
-            cm.sources.len() == 1 && !on_disk(&cm.sources[0], ctx).is_some_and(|s| s.is_dir());
-        return match written_over(&destination, cm.replaces_links()) {
+        // is a directory, which cannot be: the command fails. A link to a
+        // directory is one to a copy, and a link to a move.
+        let is_dir = |s: PathBuf| s.is_dir() && !(moves && s.is_symlink());
+        let one_source = cm.sources.len() == 1 && !place(&cm.sources[0]).is_some_and(is_dir);
+        return match written_over(&destination, cm.replaces_links) {
             Some(file) if one_source && !rsync.keeps_existing => vec![Replacement {
                 destination,
                 files: vec![file],
+                moved: place(&cm.sources[0])
+                    .filter(|_| moves)
+                    .into_iter()
+                    .collect(),
                 ..Default::default()
             }],
             _ => Vec::new(),
@@ -3560,7 +4100,6 @@ pub fn segment_replacements(seg: &crate::shell::Segment, ctx: &EvalContext) -> V
     let mut capped = false;
     let mut landings = Vec::new();
     let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let moves = cm.source_role == TargetRole::Removed;
     landed(&cm, ctx, &mut landings, &mut |tree, place| {
         pairs.push((tree.to_path_buf(), place.to_path_buf()));
         lands_on(
@@ -3577,7 +4116,7 @@ pub fn segment_replacements(seg: &crate::shell::Segment, ctx: &EvalContext) -> V
     let mut files: Vec<PathBuf> = Vec::new();
     if !rsync.keeps_existing {
         for p in &lands {
-            if let Some(file) = written_over(p, cm.replaces_links()) {
+            if let Some(file) = written_over(p, cm.replaces_links) {
                 if !files.contains(&file) {
                     files.push(file);
                 }
@@ -3599,7 +4138,7 @@ pub fn segment_replacements(seg: &crate::shell::Segment, ctx: &EvalContext) -> V
         removed,
         capped,
         approximate: rsync.approximate,
-        unknown: None,
+        ..Default::default()
     }]
 }
 
@@ -3703,8 +4242,8 @@ fn extraneous(
 /// refuses a link that leads nowhere ("not writing through dangling
 /// symlink"). A move replaces the link and leaves what it pointed to, and
 /// so do rsync 3.2.7, GNU tar 1.35 and UnZip 6.00 (`replaces_links`). All
-/// measured the same day. A directory where a file lands stops the command
-/// there.
+/// measured the same day; `ln -f` and `install`, which do too, on Dec 23. A
+/// directory where a file lands stops the command there.
 fn written_over(at: &Path, replaces_links: bool) -> Option<PathBuf> {
     let meta = std::fs::symlink_metadata(at).ok()?;
     if meta.file_type().is_symlink() {
@@ -4371,7 +4910,7 @@ fn unpacked_for_rules(ex: &Extract, ctx: &EvalContext, out: &mut Vec<ResolvedTar
             }
         }
     }
-    let guarded = read_scope(ctx);
+    let guarded = landing_scope(ctx);
     let inside_one = guarded.iter().any(|g| delete::is_inside(&destination, g));
     let above_one = guarded.iter().any(|g| delete::is_inside(g, &destination))
         || delete::home_dir().is_some_and(|h| delete::is_inside(&h, &destination));
@@ -8504,11 +9043,21 @@ mod contents_tests {
 
         // A clean: what `-d`, `-x`, `-X`, `-e` and the paths say.
         assert_eq!(clean_takes(&w("-f")), Some(Untracked::default()));
-        for line in ["-fd", "-f -d", "-df", "--force -d", "-ffd", "-qfd"] {
+        for (line, nested) in [
+            ("-fd", false),
+            ("-f -d", false),
+            ("-df", false),
+            ("--force -d", false),
+            ("-qfd", false),
+            // Another repository inside this one goes too.
+            ("-ffd", true),
+            ("-f -d --force", true),
+        ] {
             assert_eq!(
                 clean_takes(&w(line)),
                 Some(Untracked {
                     dirs: true,
+                    nested,
                     ..Untracked::default()
                 }),
                 "git clean {line}"
@@ -8889,6 +9438,146 @@ mod rsync_and_unpack_tests {
         files
     }
 
+    /// The mirrors, each by where it removes what its source does not have:
+    /// options before the places and after them, one that takes a value, and
+    /// `$HOME` read as the home directory it is. A dry run, a copy that
+    /// deletes nothing and a mirror onto another machine remove nothing here.
+    #[test]
+    fn a_mirror_is_known_by_where_it_removes() {
+        let onto = |line: &str| {
+            let tokens = delete::tokenize_words(line);
+            let (head, at) = delete::resolve_head(&tokens).expect("a command");
+            mirror_onto(&head, &tokens[at..])
+        };
+        for (line, dest) in [
+            ("rsync -a --delete src/ dst/", "dst/"),
+            ("rsync --delete-after -r src/ \"$W/\"", "$W/"),
+            ("sudo rsync -a --delete src/ $HOME/site/", "~/site/"),
+            ("rsync -a --delete web:/srv/ dst/", "dst/"),
+            ("rclone sync src dst", "dst"),
+            ("rclone --transfers 8 sync src dst -P", "dst"),
+            ("rclone sync remote:src \"$W/\" --exclude '*.tmp'", "$W/"),
+            ("robocopy src dst /MIR /R:3", "dst"),
+            ("robocopy src dst //mir", "dst"),
+            ("robocopy src dst /E /PURGE", "dst"),
+            ("aws s3 sync s3://b/p dst --delete", "dst"),
+            ("aws --profile x s3 sync --delete src $W", "$W"),
+            ("gsutil -m rsync -r -d gs://b dst", "dst"),
+            (
+                "gcloud storage rsync gs://b dst --delete-unmatched-destination-objects",
+                "dst",
+            ),
+            ("azcopy sync src dst --delete-destination=true", "dst"),
+        ] {
+            assert_eq!(onto(line).as_deref(), Some(dest), "{line}");
+        }
+        for line in [
+            "rsync -a src/ dst/",
+            "rsync -an --delete src/ dst/",
+            "rsync -a --delete src/ web:/srv/",
+            "rclone copy src dst",
+            "rclone sync --dry-run src dst",
+            "rclone sync src remote:dst",
+            "robocopy src dst /E",
+            "robocopy src dst /MIR /L",
+            "aws s3 sync src dst",
+            "aws s3 sync src s3://b/p --delete",
+            "aws s3 sync s3://b/p dst --delete --dryrun",
+            "gsutil rsync -r gs://b dst",
+            "azcopy sync src dst --delete-destination=false",
+            "cp -r src dst",
+        ] {
+            assert_eq!(onto(line), None, "{line}");
+        }
+    }
+
+    /// Where the walk ends at its budget, what the floor names is still
+    /// found: each file is looked up where it would be, and one the source
+    /// brings, or an exclude keeps, is not removed.
+    #[test]
+    fn a_mirror_past_the_budget_still_names_what_the_floor_guards() {
+        let tmp = TempTree::new("mirror-budget");
+        tmp.file("proj/.termaxa/policy.yaml", "version: 1\n");
+        tmp.file("proj/.claude/settings.json", "{}\n");
+        for i in 0..5_001 {
+            tmp.file(&format!("proj/a-tree/f{i}"), "");
+        }
+        tmp.file("tpl/x.txt", "x\n");
+        let proj = tmp.path().join("proj");
+        let ctx = EvalContext::at(&proj);
+        let removed = |line: &str| -> Vec<String> {
+            command_contents(line, &ctx)
+                .into_iter()
+                .filter(|t| t.role == TargetRole::Removed)
+                .filter_map(|t| t.resolved)
+                .filter_map(|p| p.strip_prefix(&proj).ok().map(|p| p.to_path_buf()))
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .filter(|p| !p.starts_with("a-tree/"))
+                .collect()
+        };
+        let took = removed("rsync -a --delete ../tpl/ ./");
+        for f in [".termaxa/policy.yaml", ".claude/settings.json"] {
+            assert!(took.iter().any(|t| t == f), "{f}: {took:?}");
+        }
+        let took = removed("rclone sync ../tpl .");
+        assert!(took.iter().any(|t| t == ".termaxa/policy.yaml"), "{took:?}");
+        let kept = "rsync -a --delete --exclude .termaxa --exclude .claude ../tpl/ ./";
+        assert_eq!(removed(kept), Vec::<String>::new());
+        tmp.file("tpl/.termaxa/policy.yaml", "version: 1\n");
+        tmp.file("tpl/.claude/settings.json", "{}\n");
+        assert_eq!(
+            removed("rsync -a --delete ../tpl/ ./"),
+            Vec::<String>::new()
+        );
+    }
+
+    /// A clean's files are the ones git says it would remove, by the names
+    /// they have: git prints one with a quote or a control character in it
+    /// escaped, and reading it so found no file and copied none.
+    #[cfg(unix)]
+    #[test]
+    fn a_clean_names_the_files_it_removes() {
+        let tmp = TempTree::new("git-cleaned");
+        let dir = tmp.path();
+        let git = |args: &[&str]| {
+            let done = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .expect("git must be available");
+            assert!(done.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        for name in ["plain.txt", "a \"b\".txt", "new\nline.txt", "ünï.txt"] {
+            tmp.file(name, "x\n");
+        }
+        tmp.file("d/in.txt", "x\n");
+        let cleaned = |line: &str| {
+            let tokens = delete::tokenize_words(line);
+            let mut names: Vec<String> = git_cleaned(&tokens, dir)
+                .iter()
+                .map(|p| p.strip_prefix(dir).unwrap().display().to_string())
+                .collect();
+            names.sort();
+            names
+        };
+        let files = ["a \"b\".txt", "new\nline.txt", "plain.txt", "ünï.txt"];
+        assert_eq!(cleaned("git clean -f"), files);
+        assert_eq!(cleaned("git clean -fd d"), ["d"]);
+        assert_eq!(cleaned("git clean -f plain.txt"), ["plain.txt"]);
+        assert!(cleaned("git clean -n").is_empty());
+        assert!(cleaned("git status").is_empty());
+        // Another repository inside this one is taken by a second `-f`.
+        let nested = tmp.dir("nested");
+        let made = std::process::Command::new("git")
+            .current_dir(&nested)
+            .args(["init", "-q"])
+            .status();
+        assert!(made.is_ok_and(|s| s.success()));
+        assert!(!cleaned("git clean -fd").contains(&"nested".to_string()));
+        assert!(cleaned("git clean -ffd").contains(&"nested".to_string()));
+    }
+
     /// `rsync -a --delete build/ /var/www/` writes over what the build has
     /// and removes what it does not, the `.env` among them, which is the
     /// sign beside the destination outside the project. An `--exclude`
@@ -9212,6 +9901,43 @@ mod rsync_and_unpack_tests {
             "an excluded file is not written"
         );
         assert!(touched("tar -xzf evil.tgz").is_empty(), "not read");
+    }
+
+    /// What the floor names from the root is seen when a tree or an archive
+    /// lands there: `cp hosts /etc/hosts` was refused, and `tar -xf x.tar
+    /// -C /` with an `etc/hosts` in it asked (0.30.0). One that lands
+    /// nothing in `/etc`, or lands an `etc` of its own elsewhere, says
+    /// nothing of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_landed_at_the_root_is_seen_in_etc() {
+        let tmp = TempTree::new("rules-etc");
+        tmp.file(".termaxa/policy.yaml", "version: 1\n");
+        tmp.file("tree/etc/termaxa-test", "x\n");
+        tmp.file("plain/opt/termaxa-test", "x\n");
+        let proj = tmp.path().to_path_buf();
+        let etc = [("etc/termaxa-test", "x")];
+        std::fs::write(proj.join("etc.tar"), tar_of(&etc)).unwrap();
+        std::fs::write(proj.join("etc.zip"), zip_of(&etc)).unwrap();
+        let ctx = EvalContext::at(&proj);
+        let in_etc = |line: &str| {
+            command_contents(line, &ctx)
+                .iter()
+                .filter(|t| t.role == TargetRole::Destination)
+                .filter_map(|t| t.resolved.as_ref())
+                .any(|p| p == Path::new("/etc/termaxa-test"))
+        };
+        for line in [
+            "tar -xf etc.tar -C /",
+            "unzip -o etc.zip -d /",
+            "cp -r tree/. /",
+            "rsync -a tree/ /",
+        ] {
+            assert!(in_etc(line), "{line}");
+        }
+        for line in ["cp -r plain/. /", "tar -xf etc.tar", "cp -r tree/. out/"] {
+            assert!(!in_etc(line), "{line}");
+        }
     }
 }
 

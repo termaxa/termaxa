@@ -29,6 +29,24 @@ fn termaxa(home: &Path, cwd: &Path, args: &[&str], stdin: &str) -> Output {
 /// pseudo-terminal and types into it, which is the one path that approves.
 #[cfg(unix)]
 fn termaxa_tty(home: &Path, cwd: &Path, args: &[&str], answer: &str) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_termaxa"));
+    cmd.args(args);
+    at_a_terminal(home, cwd, cmd, answer)
+}
+
+/// `termaxa_tty` where no file larger than 32 or 64 KB can be written, which
+/// fails a copy the way a full disk does and fails it for root too.
+#[cfg(unix)]
+fn termaxa_tty_short_of_room(home: &Path, cwd: &Path, args: &[&str], answer: &str) -> Output {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "trap '' XFSZ; ulimit -f 64; exec \"$0\" \"$@\""])
+        .arg(env!("CARGO_BIN_EXE_termaxa"))
+        .args(args);
+    at_a_terminal(home, cwd, cmd, answer)
+}
+
+#[cfg(unix)]
+fn at_a_terminal(home: &Path, cwd: &Path, mut cmd: Command, answer: &str) -> Output {
     use std::os::unix::io::FromRawFd;
     let (mut master, mut slave) = (0i32, 0i32);
     let rc = unsafe {
@@ -46,9 +64,7 @@ fn termaxa_tty(home: &Path, cwd: &Path, args: &[&str], answer: &str) -> Output {
     // SAFETY: both fds were just created by openpty and are owned here.
     let slave_file = unsafe { std::fs::File::from_raw_fd(slave) };
     let mut master_file = unsafe { std::fs::File::from_raw_fd(master) };
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_termaxa"));
-    cmd.args(args)
-        .current_dir(cwd)
+    cmd.current_dir(cwd)
         .env("TERMAXA_HOME", home)
         .env("NO_COLOR", "1")
         .stdin(Stdio::from(slave_file))
@@ -969,57 +985,54 @@ fn an_unrecognised_shell_event_passes_through_by_default_and_is_refused_by_polic
     );
 }
 
-/// The insurance knob. A backup that cannot be taken proceeds with a warning
-/// by default - the approved command runs uninsured; under `backup_failure:
-/// deny` the command is refused and the target survives. A socket inside
-/// the target is a copy that fails the way `/dev/null` did in #61.
-#[cfg(unix)]
-// A unix socket in the target, and an answer through a pseudo-terminal, so unix only (#59).
+/// The insurance knob. When what a command loses cannot be copied first, the
+/// person who approved it is told and asked again, `backup_failure: proceed`
+/// runs it with a warning, and `backup_failure: deny` refuses it. Running
+/// with a warning was the default through 0.30.0, where a hook has nobody to
+/// warn.
 #[cfg(unix)]
 #[test]
-fn a_failed_backup_proceeds_by_default_and_is_refused_by_policy() {
+fn a_command_with_no_copy_is_asked_about_and_the_policy_decides() {
     let tmp = scratch("backup-failure");
     let (home, proj) = (tmp.join("home"), project(&tmp));
-    let make_target = || {
-        let junk = proj.join("junk");
+    let junk = proj.join("junk");
+    let run = |answer: &str| {
         let _ = std::fs::remove_dir_all(&junk);
         std::fs::create_dir_all(&junk).unwrap();
-        std::fs::write(junk.join("keep.txt"), "x").unwrap();
-        // A socket: `fs::copy` cannot open it, so the copy fails at once.
-        let sock = std::os::unix::net::UnixListener::bind(junk.join("sock"))
-            .expect("the fixture needs a socket");
-        std::mem::forget(sock);
-        junk
+        std::fs::write(junk.join("keep.txt"), "precious\n".repeat(40_000)).unwrap();
+        let args = ["run", "--", "rm", "-rf", "./junk"];
+        termaxa_tty_short_of_room(&home, &proj, &args, answer)
+    };
+    let policy = proj.join(".termaxa").join("policy.yaml");
+    let text = std::fs::read_to_string(&policy).unwrap();
+    let set = |line: &str| {
+        std::fs::write(&policy, format!("{text}{line}")).unwrap();
+        accept(&tmp, &proj);
     };
 
-    let junk = make_target();
-    let out = termaxa_tty(&home, &proj, &["run", "--", "rm", "-rf", "./junk"], "y\n");
+    let out = run("y\nn\n");
+    assert!(junk.exists(), "no: {}{}", out.stdout, out.stderr);
     assert!(
-        !junk.exists(),
-        "default: the approved delete ran uninsured\n{}{}",
-        out.stdout,
+        out.stderr.contains("no copy could be made of") && out.stderr.contains("keep.txt"),
+        "the person is told what has no copy: {}",
         out.stderr
     );
     assert!(
-        out.stderr.contains("proceeding"),
-        "default: the failure is reported: {}",
-        out.stderr
+        out.stdout.contains("Run it without a copy?"),
+        "{}",
+        out.stdout
     );
+    let out = run("y\ny\n");
+    assert!(!junk.exists(), "yes: {}{}", out.stdout, out.stderr);
 
-    let policy = proj.join(".termaxa").join("policy.yaml");
-    let mut text = std::fs::read_to_string(&policy).unwrap();
-    text.push_str("backup_failure: deny\n");
-    std::fs::write(&policy, text).unwrap();
-    accept(&tmp, &proj);
+    set("backup_failure: proceed\n");
+    let out = run("y\n");
+    assert!(!junk.exists(), "proceed: {}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("proceeding"), "{}", out.stderr);
 
-    let junk = make_target();
-    let out = termaxa_tty(&home, &proj, &["run", "--", "rm", "-rf", "./junk"], "y\n");
-    assert!(
-        junk.exists(),
-        "deny: the uninsured delete did not run\n{}{}",
-        out.stdout,
-        out.stderr
-    );
+    set("backup_failure: deny\n");
+    let out = run("y\ny\n");
+    assert!(junk.exists(), "deny: {}{}", out.stdout, out.stderr);
     assert!(
         out.stderr.contains("backup_failure: deny"),
         "the refusal names the knob: {}",

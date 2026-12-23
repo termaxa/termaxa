@@ -114,401 +114,72 @@ pub fn reproducible_within(
     })
 }
 
-/// `preview_for`, told the files the copy aside holds when it is of what
-/// the shell opens the line into (`policy::Judged::copied_as_opened`): a
-/// pattern every entry of which is among them is copied first, and its
-/// preview says so rather than "NOT recoverable".
-pub fn preview_for_copied(
-    command: &str,
-    project_root: Option<&Path>,
-    cwd: &Path,
-    copied: &[PathBuf],
-) -> Option<Preview> {
+/// What a delete takes with it: each of the line's targets, what it holds,
+/// and whether it is copied first.
+pub fn preview_for(command: &str, project_root: Option<&Path>, cwd: &Path) -> Option<Preview> {
     let targets = targets_in(command, cwd);
     if targets.is_empty() {
         return None;
     }
-    // Compared as the disk names them, once for every pattern on the line.
-    let copied: std::collections::HashSet<PathBuf> =
-        copied.iter().map(|p| for_compare(p)).collect();
+    // What the copy taken first will hold, read once and from where the line
+    // starts. Asked again for every target, and from the directory the
+    // target was in, it said "no backup covers this command" of a file that
+    // was copied: `cd sub && rm c.txt` read its own `cd` a second time.
+    let losses = crate::backup::losses(command, cwd);
+    let line = Line {
+        start: cwd,
+        root: project_root,
+        loose: crate::words::loosened(command),
+        plan: crate::backup::describe(&losses).unwrap_or_default(),
+        losses: &losses,
+    };
+    let told: Vec<Told> = targets
+        .iter()
+        .map(|(tok, base, head)| {
+            let mut t = Told::default();
+            tell(tok, base.as_deref(), head, &line, &mut t);
+            t
+        })
+        .collect();
 
-    let mut lines = Vec::new();
+    // The first three are shown, and of the others the ones nothing brings
+    // back: `rm -r a b c big` was asked about with `big` nowhere in the
+    // question. Three of those at most, and the rest are counted.
+    let uninsurable = told.iter().any(|t| t.uninsurable);
+    let past = told.iter().enumerate().skip(3);
+    let also: Vec<usize> = past
+        .filter(|(_, t)| t.uninsurable)
+        .map(|(i, _)| i)
+        .take(3)
+        .collect();
+    let shows = |i: usize| i < 3 || also.contains(&i);
+    let mut lines: Vec<String> = Vec::new();
     let mut summary_parts: Vec<String> = Vec::new();
     let mut worst_first: Vec<String> = Vec::new();
-    // Roadmap 2.5: whether anything here is beyond the reach of insurance.
-    // Computed while the preview walks its targets; reported, not acted on.
-    let mut uninsurable = false;
-
-    for (tok, base, head) in targets.iter().take(3) {
-        let raw = &tok.text;
-        // The directory this target resolves in: where a `cd` earlier on the
-        // line left the shell, and git's `-C` for `git rm`. A relative
-        // target after a `cd` the gate cannot follow is an admitted unknown,
-        // like a variable: no count, no copy, and the summary says so.
-        let cwd: &Path = match base {
-            Some(b) => b,
-            None if is_dir_independent(raw) => cwd,
-            None => {
-                lines.push(format!("  target      : {}", raw));
-                lines.push(
-                    "  ⚠ UNRESOLVED: relative to a directory a `cd` earlier on the line \
-                     moved to, which the gate cannot read"
-                        .into(),
-                );
-                lines.push(
-                    "  ✗ insurance : cannot back up a path whose directory is unknown \
-                     — NOT recoverable"
-                        .into(),
-                );
-                worst_first.push("UNRESOLVED directory".into());
-                uninsurable = true;
-                summary_parts.push(format!("{} — directory unknown", short(raw)));
-                continue;
+    for (_, t) in told.iter().enumerate().filter(|(i, _)| shows(*i)) {
+        lines.extend(t.lines.iter().cloned());
+        summary_parts.push(t.summary.clone());
+        for w in &t.worst {
+            if !worst_first.contains(w) {
+                worst_first.push(w.clone());
             }
+        }
+    }
+    let left = told.len() - told.len().min(3) - also.len();
+    if left > 0 {
+        let lost = told.iter().skip(3).filter(|t| t.uninsurable).count() - also.len();
+        let lost = match lost {
+            0 => String::new(),
+            n => format!(", {} of them NOT recoverable", fmt_num(n)),
         };
-
-        // Issue #11: a target carrying a variable the shell has not expanded
-        // yet. `resolve_path_in` would happily join `x/$SID` onto the cwd and
-        // print a real-looking path that will never exist — while the path the
-        // shell actually deletes, if `$SID` is empty, is the parent. Both
-        // public incidents (the `$TEMP_WT` worktree wipe, Codex's `$HOME`
-        // cleanup) ran on exactly that gap between the written string and the
-        // executed path. `resolve::target` has refused to resolve these since
-        // v0.16; the preview is the reader a human sees, so it must refuse
-        // too — an admitted unknown, not a confident wrong answer.
-        if tok.has_unexpanded_var() {
-            lines.push(format!("  target      : {}", raw));
-            lines.push(
-                "  ⚠ UNRESOLVED: contains a shell variable — if empty at execution, \
-                 the delete lands on a different path than written"
-                    .into(),
-            );
-            lines.push(
-                "  ✗ insurance : cannot back up a path unknown until the shell expands it \
-                 — NOT recoverable"
-                    .into(),
-            );
-            worst_first.push("UNRESOLVED variable in target".into());
-            uninsurable = true;
-            summary_parts.push(format!("{} — unresolved variable", short(raw)));
-            continue;
-        }
-
-        // A glob is expanded by the shell before rm sees it, so the path as
-        // written names nothing and the preview used to say so: `rm -rf /*`
-        // read "path does not exist, nothing to delete" (found Oct 9, 2026,
-        // while measuring Max Petrusenko's field report). `/*` is the
-        // canonical root wipe. What it expands to is listed here, and it is
-        // uninsurable: the copy aside is planned from the path as written,
-        // which exists only after the shell has expanded it. Unless the gate
-        // opened the pattern itself and the copy it takes is of what it
-        // opened into (#182): then every entry listed here is in that copy,
-        // and the preview says they are copied first.
-        if tok.has_glob() {
-            let resolved = resolve_path_in(raw, cwd);
-            let matches = expand_glob(&resolved);
-            lines.push(format!("  target      : {}", raw));
-            match matches {
-                Some(found) if found.is_empty() => {
-                    lines.push("  ⚠ GLOB: expanded by the shell; matches nothing here".into());
-                    summary_parts.push(format!("{} matches nothing", short(raw)));
-                }
-                Some(found) => {
-                    let shown: Vec<String> = found
-                        .iter()
-                        .take(6)
-                        .map(|p| {
-                            p.file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_else(|| p.display().to_string())
-                        })
-                        .collect();
-                    let more = if found.len() > shown.len() {
-                        format!(" (+{} more)", found.len() - shown.len())
-                    } else {
-                        String::new()
-                    };
-                    lines.push(format!(
-                        "  ⚠ GLOB: expanded by the shell; matches {} entr{} here: {}{}",
-                        fmt_num(found.len()),
-                        if found.len() == 1 { "y" } else { "ies" },
-                        shown.join(", "),
-                        more
-                    ));
-                    let mut rebuilt: Option<(&str, &str)> = None;
-                    if let Some(parent) = resolved.parent() {
-                        if is_filesystem_root(parent) {
-                            lines.push("  ⚠ resolves to a FILESYSTEM ROOT".into());
-                            worst_first.push("resolves to a filesystem root".into());
-                        } else if is_user_profile(parent) {
-                            lines.push("  ⚠ resolves to a USER PROFILE directory".into());
-                            worst_first.push("resolves to a user profile".into());
-                        } else {
-                            // `rm -rf node_modules/*`: everything the glob
-                            // matches sits inside a directory an install
-                            // rebuilds, so nothing here is the only copy.
-                            rebuilt = reproducible_within(parent, project_root);
-                        }
-                    }
-                    worst_first.push("GLOB target".into());
-                    let copied_first = !copied.is_empty()
-                        && found.iter().all(|p| copied.contains(&for_compare(p)));
-                    match rebuilt {
-                        Some((name, by)) => {
-                            lines.push(format!(
-                                "  insurance   : not copied — a glob is expanded by the shell, \
-                                 and everything it matches is inside {}, which {} rebuilds",
-                                name, by
-                            ));
-                            summary_parts.push(format!(
-                                "{} — {} entries, rebuilt by {}",
-                                short(raw),
-                                fmt_num(found.len()),
-                                by
-                            ));
-                        }
-                        None if copied_first => {
-                            lines.push(format!(
-                                "  insurance   : copy {} it matches to .termaxa/backups before \
-                                 deletion (automatic on run/hook)",
-                                if found.len() == 1 {
-                                    "the entry".to_string()
-                                } else {
-                                    format!("the {} entries", fmt_num(found.len()))
-                                }
-                            ));
-                            summary_parts.push(format!(
-                                "{} — {} entries",
-                                short(raw),
-                                fmt_num(found.len())
-                            ));
-                        }
-                        None => {
-                            lines.push(
-                                "  ✗ insurance : a glob is expanded by the shell, not by the gate — \
-                                 NOT recoverable"
-                                    .into(),
-                            );
-                            worst_first.push("NOT recoverable".into());
-                            uninsurable = true;
-                            summary_parts.push(format!(
-                                "{} — {} entries",
-                                short(raw),
-                                fmt_num(found.len())
-                            ));
-                        }
-                    }
-                }
-                None => {
-                    lines.push(
-                        "  ⚠ GLOB: expanded by the shell; the pattern is not one the gate \
-                         expands, so what it matches is unknown"
-                            .into(),
-                    );
-                    lines.push(
-                        "  ✗ insurance : a glob is expanded by the shell, not by the gate — \
-                         NOT recoverable"
-                            .into(),
-                    );
-                    worst_first.push("GLOB target".into());
-                    worst_first.push("NOT recoverable".into());
-                    uninsurable = true;
-                    summary_parts.push(format!("{} — glob, not expanded", short(raw)));
-                }
-            }
-            continue;
-        }
-
-        let resolved = resolve_path_in(raw, cwd);
-        let display = resolved.display().to_string();
-        let reach = link_reach(head, raw, &resolved);
-
-        lines.push(format!("  target      : {}", display));
-        // Only worth showing when the resolution genuinely changed the path
-        // in a way a reader would miss — a drive conversion (`/c/...` ->
-        // `C:\...`) or a `~` expansion. Echoing an identical path back, or
-        // showing `./target` beside its absolute form, is noise that trains
-        // people to skip the block.
-        let raw_norm = raw.trim_matches('"').replace('\\', "/").to_lowercase();
-        let disp_norm = display.replace('\\', "/").to_lowercase();
-        let cosmetic = raw_norm == disp_norm
-            || disp_norm.ends_with(&raw_norm.trim_start_matches("./").to_string());
-        if !cosmetic {
-            lines.push(format!("  as written  : {}", raw));
-        }
-
-        // A link is reported for what the delete reaches (#7): the link
-        // itself, which is where it lives, or what it points to.
-        let reached = match &reach {
-            LinkReach::NotALink => resolved.clone(),
-            LinkReach::TheLink(to) => {
-                lines.push(format!(
-                    "  link        : → {} (the delete removes the link, not what it points to)",
-                    to.display()
-                ));
-                resolved.clone()
-            }
-            LinkReach::Through(behind) => {
-                lines.push(format!(
-                    "  ⚠ through a link → {}: with the trailing slash the delete reaches what \
-                     the link points to",
-                    behind.display()
-                ));
-                worst_first.push("through a link".into());
-                behind.clone()
-            }
-            LinkReach::Unmeasured { to, behind } => {
-                lines.push(format!(
-                    "  ⚠ link      : → {}: whether `{}` follows a link has not been measured \
-                     here, so what it points to is counted and copied",
-                    to.display(),
-                    head
-                ));
-                worst_first.push("a link".into());
-                behind.clone()
-            }
-        };
-
-        // ---- tier 1: free ----
-        if let Some(root) = project_root {
-            // The link itself lives where its parent directory is; `is_inside`
-            // canonicalizes, which would follow it.
-            let inside = match &reach {
-                LinkReach::TheLink(_) => resolved
-                    .parent()
-                    .is_none_or(|parent| is_inside(parent, root)),
-                _ => is_inside(&reached, root),
-            };
-            if !inside {
-                lines.push(format!("  ⚠ OUTSIDE the project root ({})", root.display()));
-                worst_first.push("OUTSIDE project root".into());
-            }
-        }
-        if is_user_profile(&resolved) {
-            lines.push("  ⚠ resolves to a USER PROFILE directory".into());
-            worst_first.push("resolves to a user profile".into());
-        }
-        if is_filesystem_root(&resolved) {
-            lines.push("  ⚠ resolves to a FILESYSTEM ROOT".into());
-            worst_first.push("resolves to a filesystem root".into());
-        }
-
-        if matches!(reach, LinkReach::TheLink(_)) {
-            lines.push("  contains    : 1 link (nothing behind it is deleted)".into());
-            summary_parts.push(format!("{} (a link)", short(&display)));
-            continue;
-        }
-
-        if !reached.exists() {
-            lines.push("  contains    : (path does not exist — nothing to delete)".into());
-            summary_parts.push(format!("{} does not exist", short(&display)));
-            continue;
-        }
-
-        // ---- tier 2: cheap, one level deep ----
-        let notable = sensitive_children(&reached);
-        if !notable.is_empty() {
-            let names: Vec<String> = notable
-                .iter()
-                .map(|(n, w)| format!("{} ({})", n, w))
-                .collect();
-            lines.push(format!("  ⚠ contains  : {}", names.join(", ")));
-            worst_first.push(format!("contains {}", notable[0].0));
-        }
-
-        // ---- tier 3: budgeted recursive scan ----
-        let scan = scan_budgeted(&reached);
-        let count_str = if scan.capped {
-            format!("{}+ files (stopped counting)", fmt_num(scan.files))
-        } else {
-            format!("{} files", fmt_num(scan.files))
-        };
-        lines.push(format!(
-            "  contains    : {} across {} director{}",
-            count_str,
-            fmt_num(scan.dirs),
-            if scan.dirs == 1 { "y" } else { "ies" }
-        ));
-        // Links inside the tree are never followed by the count or the copy
-        // (#7). Whether the delete follows them is the command's business:
-        // measured for `rm`, not for the rest.
-        if let Some(first) = &scan.first_link {
-            let to = std::fs::read_link(first).unwrap_or_default();
-            if removes_links_unfollowed(head) {
-                lines.push(format!(
-                    "  links       : {} inside; `{}` removes a link without following it, \
-                     and the count and the copy do not follow them either (first: {} → {})",
-                    fmt_num(scan.links),
-                    head,
-                    first.display(),
-                    to.display()
-                ));
-            } else {
-                lines.push(format!(
-                    "  ⚠ links     : {} inside; whether `{}` follows them has not been measured \
-                     here, and what they point to is neither counted nor copied (first: {} → {})",
-                    fmt_num(scan.links),
-                    head,
-                    first.display(),
-                    to.display()
-                ));
-                worst_first.push("links inside".into());
-            }
-        }
-
-        // ---- insurance ----
-        // Two different facts get two different sentences. "Not recoverable"
-        // is ambiguous on its own: it could mean the backup engine does not
-        // cover this command, or that the target is simply too big to copy.
-        // A preview whose lines are meant to be facts has to say which.
-        //
-        // Past the budget, a directory a build or an install rebuilds is the
-        // third fact: not copied, and not a loss. `rm -rf node_modules` is
-        // the delete a web project runs every week; read as "NOT
-        // recoverable" it was a hard stop in observe mode (v0.21.2).
-        let mut rebuilt: Option<(&str, &str)> = None;
-        match crate::backup::plan(command, cwd) {
-            Some(plan) if !scan.capped => {
-                lines.push(format!("  insurance   : {} (automatic on run/hook)", plan));
-            }
-            Some(_) => match reproducible_within(&resolved, project_root) {
-                Some((name, by)) => {
-                    lines.push(format!(
-                        "  insurance   : not copied — {} is rebuilt by {}",
-                        name, by
-                    ));
-                    rebuilt = Some((name, by));
-                }
-                None => {
-                    lines.push(format!("  ✗ insurance : {}", too_large_to_copy()));
-                    worst_first.push("NOT recoverable".into());
-                    uninsurable = true;
-                }
-            },
-            None => {
-                lines
-                    .push("  ✗ insurance : no backup covers this command — NOT recoverable".into());
-                worst_first.push("NOT recoverable".into());
-                uninsurable = true;
-            }
-        }
-
-        match rebuilt {
-            Some((_, by)) => summary_parts.push(format!(
-                "{} — {}, rebuilt by {}",
-                short(&display),
-                count_str,
-                by
-            )),
-            None => summary_parts.push(format!("{} — {}", short(&display), count_str)),
-        }
+        lines.push(format!("  and {} more target(s){lost}", fmt_num(left)));
+        summary_parts.push(format!("and {} more{lost}", fmt_num(left)));
     }
 
     // The summary is what lands in an agent's confirmation prompt, where it
     // competes with approval fatigue. Lead with the scariest fact, not the
     // first one: "OUTSIDE project root" stops a hand mid-click; a file count
     // alone reads like every other number on the screen.
-    worst_first.dedup();
     let summary = if worst_first.is_empty() {
         summary_parts.join("; ")
     } else {
@@ -520,7 +191,423 @@ pub fn preview_for_copied(
         lines,
         summary,
         uninsurable,
+        nothing_there: told.iter().all(|t| t.nothing_there),
+        unplaced: uninsurable && told.iter().all(|t| t.unplaced || !t.uninsurable),
     })
+}
+
+/// What the preview says of one target of a delete.
+#[derive(Default)]
+struct Told {
+    lines: Vec<String>,
+    summary: String,
+    /// The facts that lead the summary.
+    worst: Vec<String>,
+    /// Beyond the reach of insurance (roadmap 2.5): reported here, and acted
+    /// on by the decision.
+    uninsurable: bool,
+    nothing_there: bool,
+    /// The gate cannot tell where it is (`Preview::unplaced`).
+    unplaced: bool,
+}
+
+/// The line a delete's targets are on.
+struct Line<'a> {
+    /// The directory it starts in.
+    start: &'a Path,
+    root: Option<&'a Path>,
+    loose: crate::words::Loose,
+    /// What the copies taken before it hold, and how that is said.
+    losses: &'a [crate::backup::Loss],
+    plan: String,
+}
+
+/// Say of one target what the delete takes with it: `tok` is the word,
+/// `base` the directory it resolves in and `head` the command that deletes
+/// it.
+fn tell(tok: &Tok, base: Option<&Path>, head: &str, line: &Line, told: &mut Told) {
+    let project_root = line.root;
+    let Told {
+        lines,
+        summary,
+        worst: worst_first,
+        uninsurable,
+        nothing_there,
+        unplaced,
+    } = told;
+    let raw = &tok.text;
+    // The directory this target resolves in: where a `cd` earlier on the
+    // line left the shell, and git's `-C` for `git rm`. A relative
+    // target after a `cd` the gate cannot follow is an admitted unknown,
+    // like a variable: no count, no copy, and the summary says so.
+    let cwd: &Path = match base {
+        Some(b) => b,
+        None if is_dir_independent(raw) => line.start,
+        None => {
+            lines.push(format!("  target      : {}", raw));
+            lines.push(
+                "  ⚠ UNRESOLVED: relative to a directory a `cd` earlier on the line \
+                 moved to, which the gate cannot read"
+                    .into(),
+            );
+            lines.push(
+                "  ✗ insurance : cannot back up a path whose directory is unknown \
+                 — NOT recoverable"
+                    .into(),
+            );
+            worst_first.push("UNRESOLVED directory".into());
+            *uninsurable = true;
+            *unplaced = true;
+            *summary = format!("{} — directory unknown", short(raw));
+            return;
+        }
+    };
+
+    // Issue #11: a target carrying a variable the shell has not expanded
+    // yet. `resolve_path_in` would happily join `x/$SID` onto the cwd and
+    // print a real-looking path that will never exist — while the path the
+    // shell actually deletes, if `$SID` is empty, is the parent. Both
+    // public incidents (the `$TEMP_WT` worktree wipe, Codex's `$HOME`
+    // cleanup) ran on exactly that gap between the written string and the
+    // executed path. `resolve::target` has refused to resolve these since
+    // v0.16; the preview is the reader a human sees, so it must refuse
+    // too — an admitted unknown, not a confident wrong answer.
+    if tok.has_unexpanded_var() {
+        lines.push(format!("  target      : {}", raw));
+        lines.push(
+            "  ⚠ UNRESOLVED: contains a shell variable — if empty at execution, \
+             the delete lands on a different path than written"
+                .into(),
+        );
+        lines.push(
+            "  ✗ insurance : cannot back up a path unknown until the shell expands it \
+             — NOT recoverable"
+                .into(),
+        );
+        worst_first.push("UNRESOLVED variable in target".into());
+        *uninsurable = true;
+        *unplaced = true;
+        *summary = format!("{} — unresolved variable", short(raw));
+        return;
+    }
+
+    // A pattern is opened by the shell before rm sees it, so the path as
+    // written names nothing and the preview used to say so: `rm -rf /*`
+    // read "path does not exist, nothing to delete" (found Oct 9, 2026,
+    // while measuring Max Petrusenko's field report). `/*` is the canonical
+    // root wipe. What it opens into is listed here, and is what the copy
+    // aside is planned from (`opens`): through 0.30.0 a copy was taken of 64
+    // names at most, and only where the preview did not always know it.
+    let opened = if tok.single_quoted {
+        Opens::AsWritten
+    } else {
+        opens(raw, cwd, line.loose)
+    };
+    let resolved = resolve_path_in(raw, cwd);
+    // Where the names it matches are: what is written before the first
+    // component that is opened.
+    let within = {
+        let first = raw.find(['*', '?', '[', '{']).unwrap_or(raw.len());
+        let ends = |c| c == '/' || (cfg!(windows) && c == '\\');
+        let dir = raw[..first].rfind(ends).map_or("", |at| &raw[..=at]);
+        resolve_path_in(if dir.is_empty() { "." } else { dir }, cwd)
+    };
+    // `rm -rf node_modules/*`: everything the pattern matches is inside a
+    // directory an install rebuilds, so nothing there is the only copy.
+    let rebuilt = |lines: &mut Vec<String>, found: Option<&[PathBuf]>| -> Option<&str> {
+        let (name, by) = match found {
+            Some(found) => {
+                let each = found.iter().map(|p| reproducible_within(p, project_root));
+                each.collect::<Option<Vec<_>>>()?.first().copied()?
+            }
+            None => reproducible_within(&within, project_root)?,
+        };
+        lines.push(format!(
+            "  insurance   : not copied — everything it matches is inside {name}, which {by} \
+             rebuilds"
+        ));
+        Some(by)
+    };
+    let found = match opened {
+        Opens::Into(found) => found,
+        Opens::AsWritten if tok.has_glob() && std::fs::symlink_metadata(&resolved).is_err() => {
+            lines.push(format!("  target      : {}", raw));
+            lines.push("  ⚠ GLOB: expanded by the shell; matches nothing here".into());
+            *summary = format!("{} matches nothing", short(raw));
+            *nothing_there = true;
+            return;
+        }
+        Opens::AsWritten => return tell_path(raw, &resolved, head, line, told),
+        Opens::Unread => {
+            lines.push(format!("  target      : {}", raw));
+            lines.push(format!(
+                "  ⚠ GLOB: expanded by the shell into more than {} names, or into more than \
+                 can be read in time",
+                fmt_num(MAX_FILES)
+            ));
+            worst_first.push("GLOB target".into());
+            if let Some(by) = rebuilt(lines, None) {
+                *summary = format!("{} — rebuilt by {by}", short(raw));
+                return;
+            }
+            lines.push(format!("  ✗ insurance : {}", too_large_to_copy()));
+            worst_first.push("NOT recoverable".into());
+            *uninsurable = true;
+            *summary = format!("{} — more than can be copied", short(raw));
+            return;
+        }
+    };
+    let entries = if found.len() == 1 { "entry" } else { "entries" };
+    lines.push(format!("  target      : {}", raw));
+    let shown: Vec<String> = found
+        .iter()
+        .take(6)
+        .map(|p| match p.strip_prefix(&within) {
+            Ok(below) => below.display().to_string(),
+            Err(_) => p.display().to_string(),
+        })
+        .collect();
+    let more = if found.len() > shown.len() {
+        format!(" (+{} more)", fmt_num(found.len() - shown.len()))
+    } else {
+        String::new()
+    };
+    lines.push(format!(
+        "  ⚠ GLOB: expanded by the shell; matches {} {entries} here: {}{}",
+        fmt_num(found.len()),
+        shown.join(", "),
+        more
+    ));
+    let mut places: Vec<&Path> = found.iter().filter_map(|p| p.parent()).collect();
+    places.dedup();
+    if places.iter().any(|p| is_filesystem_root(p)) {
+        lines.push("  ⚠ resolves to a FILESYSTEM ROOT".into());
+        worst_first.push("resolves to a filesystem root".into());
+    } else if places.iter().any(|p| is_user_profile(p)) {
+        lines.push("  ⚠ resolves to a USER PROFILE directory".into());
+        worst_first.push("resolves to a user profile".into());
+    }
+    worst_first.push("GLOB target".into());
+    *summary = format!("{} — {} {entries}", short(raw), fmt_num(found.len()));
+    let copied = crate::backup::holds(line.losses, &found);
+    let too_large = found
+        .iter()
+        .filter(|p| !p.is_symlink())
+        .any(|p| scan_budgeted(p).capped);
+    if copied && !too_large {
+        lines.push(format!(
+            "  insurance   : copy {} it matches to .termaxa/backups before deletion \
+             (automatic on run/hook)",
+            if found.len() == 1 {
+                "the entry".to_string()
+            } else {
+                format!("the {} entries", fmt_num(found.len()))
+            }
+        ));
+        return;
+    }
+    if let Some(by) = rebuilt(lines, Some(&found)) {
+        summary.push_str(&format!(", rebuilt by {by}"));
+        return;
+    }
+    lines.push(if too_large {
+        format!("  ✗ insurance : {}", too_large_to_copy())
+    } else {
+        "  ✗ insurance : no backup covers this command — NOT recoverable".into()
+    });
+    worst_first.push("NOT recoverable".into());
+    *uninsurable = true;
+}
+
+/// `tell`, of a word that is the path it says.
+fn tell_path(raw: &str, resolved: &Path, head: &str, line: &Line, told: &mut Told) {
+    let project_root = line.root;
+    let Told {
+        lines,
+        summary,
+        worst: worst_first,
+        uninsurable,
+        nothing_there,
+        ..
+    } = told;
+    let display = resolved.display().to_string();
+    let reach = link_reach(head, raw, resolved);
+
+    lines.push(format!("  target      : {}", display));
+    // Only worth showing when the resolution genuinely changed the path
+    // in a way a reader would miss — a drive conversion (`/c/...` ->
+    // `C:\...`) or a `~` expansion. Echoing an identical path back, or
+    // showing `./target` beside its absolute form, is noise that trains
+    // people to skip the block.
+    let raw_norm = raw.trim_matches('"').replace('\\', "/").to_lowercase();
+    let disp_norm = display.replace('\\', "/").to_lowercase();
+    let cosmetic = raw_norm == disp_norm
+        || disp_norm.ends_with(&raw_norm.trim_start_matches("./").to_string());
+    if !cosmetic {
+        lines.push(format!("  as written  : {}", raw));
+    }
+
+    // A link is reported for what the delete reaches (#7): the link
+    // itself, which is where it lives, or what it points to.
+    let reached = match &reach {
+        LinkReach::NotALink => resolved.to_path_buf(),
+        LinkReach::TheLink(to) => {
+            lines.push(format!(
+                "  link        : → {} (the delete removes the link, not what it points to)",
+                to.display()
+            ));
+            resolved.to_path_buf()
+        }
+        LinkReach::Through(behind) => {
+            lines.push(format!(
+                "  ⚠ through a link → {}: with the trailing slash the delete reaches what \
+                 the link points to",
+                behind.display()
+            ));
+            worst_first.push("through a link".into());
+            behind.clone()
+        }
+        LinkReach::Unmeasured { to, behind } => {
+            lines.push(format!(
+                "  ⚠ link      : → {}: whether `{}` follows a link has not been measured \
+                 here, so what it points to is counted and copied",
+                to.display(),
+                head
+            ));
+            worst_first.push("a link".into());
+            behind.clone()
+        }
+    };
+
+    // ---- tier 1: free ----
+    if let Some(root) = project_root {
+        // The link itself lives where its parent directory is; `is_inside`
+        // canonicalizes, which would follow it.
+        let inside = match &reach {
+            LinkReach::TheLink(_) => resolved
+                .parent()
+                .is_none_or(|parent| is_inside(parent, root)),
+            _ => is_inside(&reached, root),
+        };
+        if !inside {
+            lines.push(format!("  ⚠ OUTSIDE the project root ({})", root.display()));
+            worst_first.push("OUTSIDE project root".into());
+        }
+    }
+    if is_user_profile(resolved) {
+        lines.push("  ⚠ resolves to a USER PROFILE directory".into());
+        worst_first.push("resolves to a user profile".into());
+    }
+    if is_filesystem_root(resolved) {
+        lines.push("  ⚠ resolves to a FILESYSTEM ROOT".into());
+        worst_first.push("resolves to a filesystem root".into());
+    }
+
+    if matches!(reach, LinkReach::TheLink(_)) {
+        lines.push("  contains    : 1 link (nothing behind it is deleted)".into());
+        *summary = format!("{} (a link)", short(&display));
+        return;
+    }
+
+    if !reached.exists() {
+        lines.push("  contains    : (path does not exist — nothing to delete)".into());
+        *summary = format!("{} does not exist", short(&display));
+        *nothing_there = true;
+        return;
+    }
+
+    // ---- tier 2: cheap, one level deep ----
+    let notable = sensitive_children(&reached);
+    if !notable.is_empty() {
+        let names: Vec<String> = notable
+            .iter()
+            .map(|(n, w)| format!("{} ({})", n, w))
+            .collect();
+        lines.push(format!("  ⚠ contains  : {}", names.join(", ")));
+        worst_first.push(format!("contains {}", notable[0].0));
+    }
+
+    // ---- tier 3: budgeted recursive scan ----
+    let scan = scan_budgeted(&reached);
+    let count_str = if scan.capped {
+        format!("{}+ files (stopped counting)", fmt_num(scan.files))
+    } else {
+        format!("{} files", fmt_num(scan.files))
+    };
+    lines.push(format!(
+        "  contains    : {} across {} director{}",
+        count_str,
+        fmt_num(scan.dirs),
+        if scan.dirs == 1 { "y" } else { "ies" }
+    ));
+    // Links inside the tree are never followed by the count or the copy
+    // (#7). Whether the delete follows them is the command's business:
+    // measured for `rm`, not for the rest.
+    if let Some(first) = &scan.first_link {
+        let to = std::fs::read_link(first).unwrap_or_default();
+        if removes_links_unfollowed(head) {
+            lines.push(format!(
+                "  links       : {} inside; `{}` removes a link without following it, \
+                 and the count and the copy do not follow them either (first: {} → {})",
+                fmt_num(scan.links),
+                head,
+                first.display(),
+                to.display()
+            ));
+        } else {
+            lines.push(format!(
+                "  ⚠ links     : {} inside; whether `{}` follows them has not been measured \
+                 here, and what they point to is neither counted nor copied (first: {} → {})",
+                fmt_num(scan.links),
+                head,
+                first.display(),
+                to.display()
+            ));
+            worst_first.push("links inside".into());
+        }
+    }
+
+    // ---- insurance ----
+    // Two different facts get two different sentences. "Not recoverable"
+    // is ambiguous on its own: it could mean the backup engine does not
+    // cover this command, or that the target is simply too big to copy.
+    // A preview whose lines are meant to be facts has to say which.
+    //
+    // Past the budget, a directory a build or an install rebuilds is the
+    // third fact: not copied, and not a loss. `rm -rf node_modules` is
+    // the delete a web project runs every week; read as "NOT
+    // recoverable" it was a hard stop in observe mode (v0.21.2).
+    let mut rebuilt: Option<(&str, &str)> = None;
+    if scan.capped {
+        match reproducible_within(resolved, project_root) {
+            Some((name, by)) => {
+                lines.push(format!(
+                    "  insurance   : not copied — {} is rebuilt by {}",
+                    name, by
+                ));
+                rebuilt = Some((name, by));
+            }
+            None => {
+                lines.push(format!("  ✗ insurance : {}", too_large_to_copy()));
+                worst_first.push("NOT recoverable".into());
+                *uninsurable = true;
+            }
+        }
+    } else if crate::backup::holds(line.losses, std::slice::from_ref(&reached)) {
+        lines.push(format!(
+            "  insurance   : {} (automatic on run/hook)",
+            line.plan
+        ));
+    } else {
+        lines.push("  ✗ insurance : no backup covers this command — NOT recoverable".into());
+        worst_first.push("NOT recoverable".into());
+        *uninsurable = true;
+    }
+
+    *summary = match rebuilt {
+        Some((_, by)) => format!("{} — {}, rebuilt by {}", short(&display), count_str, by),
+        None => format!("{} — {}", short(&display), count_str),
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -556,10 +643,10 @@ fn segment_delete(segment: &crate::shell::Segment) -> Option<(String, Vec<Tok>)>
     // Targets start after the command, not after token zero: with a
     // wrapper present those are different positions, and reading from
     // token zero would take the wrapper's own arguments as targets.
-    let targets = tokens
+    let targets = tokens[at + 1..]
         .iter()
-        .skip(at + 1)
-        .filter(|t| !is_flag(&head, &t.text))
+        .zip(operands(&head, &texts[at + 1..]))
+        .filter_map(|(t, operand)| operand.then_some(t))
         .filter(|t| !placeholders.iter().any(|p| t.text.contains(p.as_str())))
         .cloned()
         .collect();
@@ -627,6 +714,65 @@ pub fn targets_in(command: &str, start: &Path) -> Vec<(Tok, Option<PathBuf>, Str
         out.extend(targets.into_iter().map(|t| (t, base.clone(), head.clone())));
     }
     out
+}
+
+/// What a delete's word is once the shell has opened it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Opens {
+    /// Nothing in it to open, or nothing it matches: the word is the path.
+    AsWritten,
+    /// These, each where it is.
+    Into(Vec<PathBuf>),
+    /// More than the copy budget holds, or than there was time to read.
+    Unread,
+}
+
+/// The paths `raw` stands for from `cwd`: a brace list and a pattern in any
+/// component of it opened as the shell opens them (`words`). Read by the
+/// preview and by the copy aside, so that what the one lists is what the
+/// other holds.
+pub fn opens(raw: &str, cwd: &Path, loose: crate::words::Loose) -> Opens {
+    if !crate::words::is_opened(raw) {
+        return Opens::AsWritten;
+    }
+    match crate::words::opened_names_within(raw, cwd, loose, MAX_FILES) {
+        None => Opens::Unread,
+        Some(names) => {
+            let there: Vec<PathBuf> = names
+                .iter()
+                .map(|n| resolve_path_in(n, cwd))
+                .filter(|p| std::fs::symlink_metadata(p).is_ok())
+                .collect();
+            if there.is_empty() || (names.len() == 1 && names[0] == raw) {
+                Opens::AsWritten
+            } else {
+                Opens::Into(there)
+            }
+        }
+    }
+}
+
+/// Which of a delete's words name what it deletes, in their order: the ones
+/// `is_flag` does not take, and every word after `--`, where the commands
+/// that read `-` as an option stop doing so. `cd old && rm -- -draft.txt`
+/// named nothing until 0.30.1, so it had no preview and no copy.
+///
+/// For `backup::rm_targets_in` as much as for `segment_delete`, as `is_flag`
+/// is: what is copied is what the preview counts.
+pub fn operands(head: &str, words: &[String]) -> Vec<bool> {
+    // Not cmd's own commands, nor PowerShell's.
+    let ends = !matches!(head, "del" | "rd" | "remove-item" | "ri");
+    let mut ended = false;
+    words
+        .iter()
+        .map(|w| {
+            if ended {
+                return true;
+            }
+            ended = ends && w == "--";
+            !ended && !is_flag(head, w)
+        })
+        .collect()
 }
 
 /// Is this token a flag rather than a target?
@@ -2208,6 +2354,36 @@ fn tool_global_option_span(tool: &str, tok: &str) -> Option<usize> {
             &["-c", "-H", "-l"],
             &["--debug", "--tls", "--tlsverify", "--version", "-D", "-v"],
         ),
+        // snapper(8)'s global options (0.12): a configuration named
+        // `create` is not the command `create` (0.30.1).
+        "snapper" => (
+            &[
+                "--ambit",
+                "--config",
+                "--machine-readable",
+                "--root",
+                "--separator",
+                "--table-style",
+            ],
+            &["-a", "-c", "-r", "-t"],
+            &[
+                "--abbreviate",
+                "--csvout",
+                "--debug",
+                "--help",
+                "--iso",
+                "--jsonout",
+                "--no-dbus",
+                "--no-headers",
+                "--quiet",
+                "--utc",
+                "--verbose",
+                "--version",
+                "-h",
+                "-q",
+                "-v",
+            ],
+        ),
         _ => return None,
     };
     if value.contains(&tok) || short_value.contains(&tok) {
@@ -2246,7 +2422,8 @@ fn tool_global_option_span(tool: &str, tok: &str) -> Option<usize> {
 /// same miss as git's `-C` (v0.19.4), in the tools nobody had measured.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ToolCall {
-    /// The tool's normalized name: `kubectl`, `terraform`, `tofu` or `docker`.
+    /// The tool's normalized name: `kubectl`, `terraform`, `tofu`, `docker`
+    /// or `snapper`.
     pub tool: String,
     /// Index of the tool's own word, past any wrapper.
     pub at: usize,
@@ -2271,7 +2448,10 @@ impl ToolCall {
 /// the options.
 pub fn tool_call(tokens: &[String]) -> Option<ToolCall> {
     let (tool, at) = resolve_head(tokens)?;
-    if !matches!(tool.as_str(), "kubectl" | "terraform" | "tofu" | "docker") {
+    if !matches!(
+        tool.as_str(),
+        "kubectl" | "terraform" | "tofu" | "docker" | "snapper"
+    ) {
         return None;
     }
     let mut i = at + 1;
@@ -3870,6 +4050,28 @@ pub fn gate_dirs() -> Vec<PathBuf> {
     out
 }
 
+/// The directories the floor names from the root (0.30.1): `/etc`, for
+/// `/etc/*`. A tree or an archive landed at `/` lands there without naming
+/// it: `tar -xf x.tar -C /` with an `etc/hosts` in it was asked, where `cp
+/// hosts /etc/hosts` is refused.
+pub fn floor_root_dirs() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for pattern in crate::policy::floor_path_patterns() {
+        let Some(rest) = pattern.strip_prefix('/') else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split('/').collect();
+        let fixed = parts[..parts.len() - 1]
+            .iter()
+            .take_while(|c| !c.contains(['*', '?', '[']));
+        let dir = fixed.fold(PathBuf::from("/"), |p, c| p.join(c));
+        if dir.parent().is_some() && !out.contains(&dir) {
+            out.push(dir);
+        }
+    }
+    out
+}
+
 /// The directories the floor names in the home directory (0.28.0): each of
 /// its path patterns read with its leading `*` or `~` as the home
 /// directory, as far as its first wildcard, where that leaves a directory
@@ -4080,13 +4282,6 @@ fn short(p: &str) -> String {
 // file's production lines as everything before its first whole-line
 // `#[cfg(test)]`, and a test-only item above the production code moves the
 // rest of the file into the test count.
-
-/// `preview_for_copied` with nothing copied as the shell opens the line:
-/// the delete preview on its own, as the tests read it.
-#[cfg(test)]
-pub fn preview_for(command: &str, project_root: Option<&Path>, cwd: &Path) -> Option<Preview> {
-    preview_for_copied(command, project_root, cwd, &[])
-}
 
 /// Pull delete targets out of a command string, across the three shells the
 /// classifier already knows about. Deliberately conservative: if we can't
@@ -4946,10 +5141,10 @@ mod tests {
     /// `rm -rf /*` is the canonical root wipe, and the preview read `/*` as
     /// a path that does not exist: "nothing to delete" (found Oct 9, 2026
     /// while measuring Max Petrusenko's field report). A glob is expanded by
-    /// the shell, so the preview lists what it expands to here, says the
-    /// copy aside cannot plan for it, and marks it uninsurable, which is
-    /// what holds it under observe mode. A glob that matches nothing says
-    /// so and is not a concern; a single-quoted `'*'` is a literal name.
+    /// the shell, so the preview lists what it expands to here, and since
+    /// 0.30.1 the copy aside is of the same names. A glob that matches
+    /// nothing says so and is not a concern; a single-quoted `'*'` is a
+    /// literal name.
     #[test]
     fn a_glob_target_is_expanded_and_never_read_as_nothing_to_delete() {
         let tmp = TempTree::new("del-glob");
@@ -4965,10 +5160,13 @@ mod tests {
             "a bare * skips dotfiles: {lines:?}"
         );
         assert!(has_line(&lines, "a.o, b.o, c.txt"), "{lines:?}");
-        assert!(has_line(&lines, "NOT recoverable"), "{lines:?}");
+        assert!(
+            has_line(&lines, "copy the 3 entries it matches"),
+            "{lines:?}"
+        );
         let pv = preview_for(&format!("rm -rf {}/*.o", dir.display()), None, tmp.path())
             .expect("a preview");
-        assert!(pv.uninsurable, "a glob is beyond the copy aside");
+        assert!(!pv.uninsurable, "what it matches is copied first");
         assert!(pv.summary.contains("GLOB target"), "{}", pv.summary);
         assert!(
             pv.lines.iter().any(|l| l.contains("matches 2 entries")),
@@ -5000,17 +5198,22 @@ mod tests {
         // Single-quoted, the shell passes `*` literally: a file by that name.
         let lines = preview_lines("rm -rf '*'", None);
         assert!(!has_line(&lines, "GLOB"), "{lines:?}");
-        // A glob in an earlier component is not expanded, and says so rather
-        // than guessing.
-        let pv = preview_for("rm -rf /srv/*/logs", None, tmp.path()).expect("a preview");
-        assert!(pv.uninsurable);
-        assert!(
-            pv.lines
-                .iter()
-                .any(|l| l.contains("not one the gate expands")),
-            "{:?}",
-            pv.lines
-        );
+        // A glob in an earlier component, and a brace list, are opened too.
+        for n in ["a", "b"] {
+            let logs = tmp.dir(&format!("srv/{n}/logs"));
+            std::fs::write(logs.join("x.log"), "x").expect("file must be writable");
+        }
+        for line in ["rm -rf srv/*/logs", "rm -rf srv/{a,b}/logs"] {
+            let pv = preview_for(line, None, tmp.path()).expect("a preview");
+            assert!(!pv.uninsurable, "{line}: {:?}", pv.lines);
+            assert!(
+                pv.lines.iter().any(|l| l
+                    .replace('\\', "/")
+                    .contains("matches 2 entries here: a/logs, b/logs")),
+                "{line}: {:?}",
+                pv.lines
+            );
+        }
         assert_eq!(
             expand_glob(Path::new("/srv/*/logs")),
             None,

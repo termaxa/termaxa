@@ -718,6 +718,20 @@ fn gate_file_write(w: &FileWrite) -> Outcome {
         .filter_map(|t| t.resolved.clone())
         .filter(|p| p.exists())
         .collect();
+    // What it loses: a delete takes a link itself, and a write goes through
+    // it to the file it leads to. The link alone was copied through 0.30.0,
+    // and the file behind it was written over with no copy.
+    let lost: Vec<std::path::PathBuf> = resolved
+        .iter()
+        .zip(&w.targets)
+        .filter_map(|(t, wt)| {
+            let p = t.resolved.clone()?;
+            match wt.kind {
+                WriteKind::Delete => Some(p),
+                _ => p.canonicalize().ok(),
+            }
+        })
+        .collect();
 
     // The write already happened: a receipt, with the hash of what is on
     // disk now, for the record that is not the agent's own account. Only
@@ -765,18 +779,21 @@ fn gate_file_write(w: &FileWrite) -> Outcome {
                 .map(|m| format!("{} B on disk", m.len())),
         }
     });
-    let mut reason_shown = match &cost {
-        Some(c) => format!("[termaxa] {} · {}", decision.reason, c),
-        None => format!("[termaxa] {}", decision.reason),
-    };
-    if policy.watch && decision.action == Action::Deny {
-        reason_shown.push_str(WATCH_SUFFIX);
-    }
-    if matches!(decision.action, Action::Ask | Action::Deny) {
-        if let Some(note) = policy.notes() {
-            reason_shown.push_str(&note);
+    let shown = |decision: &crate::policy::Decision| {
+        let mut reason = match &cost {
+            Some(c) => format!("[termaxa] {} · {}", decision.reason, c),
+            None => format!("[termaxa] {}", decision.reason),
+        };
+        if policy.watch && decision.action == Action::Deny {
+            reason.push_str(WATCH_SUFFIX);
         }
-    }
+        if matches!(decision.action, Action::Ask | Action::Deny) {
+            if let Some(note) = policy.notes() {
+                reason.push_str(&note);
+            }
+        }
+        reason
+    };
 
     // OBSERVE MODE, for a native write as for a shell command (v0.21.10).
     // Until then this path had no mode at all: a path rule's deny on
@@ -790,6 +807,7 @@ fn gate_file_write(w: &FileWrite) -> Outcome {
     // first, and left to the harness, to which the hook says nothing. The
     // gate's own files never get this far (`protected_write`, above).
     let (mode, _) = policy.effective_mode();
+    let observing = mode == crate::policy::Mode::Observe;
     let floor_rule = decision
         .matched_rule
         .as_deref()
@@ -801,16 +819,15 @@ fn gate_file_write(w: &FileWrite) -> Outcome {
                 .is_some_and(|p| p.is_dir() && crate::delete::scan_budgeted(p).capped)
     });
     let floor_holds = decision.action == Action::Deny && (floor_rule || uninsurable);
-    let observed = mode == crate::policy::Mode::Observe
-        && matches!(decision.action, Action::Ask | Action::Deny)
-        && !floor_holds;
-    let fields = |enforced: bool, copied: bool| ModeFields {
+    let mut observed =
+        observing && matches!(decision.action, Action::Ask | Action::Deny) && !floor_holds;
+    let fields = |action: Action, enforced: bool, floor: bool, copied: bool| ModeFields {
         mode: Some(policy.mode_label(mode).to_string()),
         enforced: Some(enforced),
-        floor: Some(floor_holds),
-        coverage: match decision.action {
+        floor: Some(floor),
+        coverage: match action {
             Action::Allow => None,
-            _ if floor_holds => Some("floor".to_string()),
+            _ if floor => Some("floor".to_string()),
             _ if copied => Some("insured".to_string()),
             _ => Some("known-uninsured".to_string()),
         },
@@ -821,7 +838,7 @@ fn gate_file_write(w: &FileWrite) -> Outcome {
         2
     };
 
-    if !observed && decision.action == Action::Deny {
+    let refused = |decision: &crate::policy::Decision, floor: bool| {
         append_write_entry(
             w,
             &paths,
@@ -830,23 +847,49 @@ fn gate_file_write(w: &FileWrite) -> Outcome {
             decision.matched_rule.clone(),
             &subject,
             &decision.reason,
-            cost,
+            cost.clone(),
             None,
             None,
-            fields(true, false),
+            fields(Action::Deny, true, floor, false),
         );
         crate::notify::maybe_send(&policy, "deny", &subject, &decision.reason, "hook");
-        return Outcome {
+        Outcome {
             rendered: Some(render_refusal(
                 w.dialect,
-                &reason_shown,
+                &shown(decision),
                 &subject,
                 policy.desktop_notify,
             )),
             exit_code: exit_for_deny,
             audit_seq: None,
-        };
+        }
+    };
+
+    if !observed && decision.action == Action::Deny {
+        return refused(&decision, floor_holds);
     }
+
+    // The write may go ahead: an allow, a verdict observe mode records and
+    // lets through, or an ask a person may say yes to, which had no copy
+    // through 0.30.0. Insurance before the harness writes, and before the
+    // question is answered: the existing file or tree, copied aside under
+    // the same store `rollback` reads, under the same budget as a shell
+    // delete. What has no copy is said, or held, as on the shell path.
+    let taken = crate::backup::take_target(&paths.state_dir, &subject, &lost);
+    let copied = taken.record.is_some() && taken.missing().is_none();
+    let backup = taken.record.as_ref().map(|r| r.id.clone());
+    let (decision, held) = crate::context::without_a_copy(
+        decision,
+        &taken,
+        observing,
+        policy.backup_failure,
+        cost.as_deref(),
+    );
+    if held {
+        return refused(&decision, true);
+    }
+    observed &= decision.action != Action::Allow;
+
     if !observed && decision.action == Action::Ask {
         append_write_entry(
             w,
@@ -856,71 +899,31 @@ fn gate_file_write(w: &FileWrite) -> Outcome {
             decision.matched_rule.clone(),
             &subject,
             &decision.reason,
-            cost,
+            cost.clone(),
+            backup.clone(),
             None,
-            None,
-            fields(true, false),
+            fields(Action::Ask, true, false, copied),
         );
         crate::notify::maybe_send(&policy, "ask", &subject, &decision.reason, "hook");
+        let mut reason = shown(&decision);
+        if let Some(id) = &backup {
+            reason.push_str(&format!(" | backup {id}"));
+        }
         return Outcome {
             rendered: Some(if w.dialect == Dialect::Hermes {
                 hermes_ask(
                     &subject,
-                    &reason_shown,
+                    &reason,
                     &hermes_rule_key(&w.tool, &w.cwd, &subject),
                 )
             } else {
-                render_response(w.dialect, "ask", &reason_shown)
+                render_response(w.dialect, "ask", &reason)
             }),
             exit_code: 0,
             audit_seq: None,
         };
     }
 
-    // The write goes ahead: an allow, or a verdict observe mode records and
-    // lets through. Insurance before the harness writes: the existing file
-    // or tree, copied aside under the same store `rollback` reads, under
-    // the same budget as a shell delete. A failed copy is reported in the
-    // record and, under `backup_failure: deny`, refuses the write.
-    let (backup, insurance_failed) =
-        match crate::backup::take_target(&paths.state_dir, &subject, &existing) {
-            Ok(rec) => (rec.map(|r| r.id), None),
-            Err(e) => (None, Some(e.to_string())),
-        };
-    if let Some(e) = insurance_failed {
-        if policy.backup_failure == crate::policy::BackupFailure::Deny {
-            let reason = format!(
-                "insurance failed ({e}) and the policy sets `backup_failure: deny` — an uninsured write does not run"
-            );
-            append_write_entry(
-                w,
-                &paths,
-                "hook",
-                "deny",
-                decision.matched_rule.clone(),
-                &subject,
-                &reason,
-                cost,
-                None,
-                None,
-                ModeFields {
-                    mode: Some(policy.mode_label(mode).to_string()),
-                    enforced: Some(true),
-                    floor: Some(false),
-                    coverage: Some("known-uninsured".to_string()),
-                },
-            );
-            return Outcome {
-                rendered: Some(render_response(
-                    w.dialect,
-                    "deny",
-                    &format!("[termaxa] {reason}"),
-                )),
-                exit_code: exit_for_deny,
-                audit_seq: None,
-            };
-        }
-    }
     let before = existing
         .first()
         .filter(|p| p.is_file())
@@ -931,7 +934,6 @@ fn gate_file_write(w: &FileWrite) -> Outcome {
         (Some(c), None) => Some(c.clone()),
         (None, b) => b,
     };
-    let copied = backup.is_some();
     append_write_entry(
         w,
         &paths,
@@ -943,16 +945,16 @@ fn gate_file_write(w: &FileWrite) -> Outcome {
         preview,
         backup,
         None,
-        fields(!observed, copied),
+        fields(decision.action, !observed, floor_holds, copied),
     );
     // Observe mode answers nothing outside the floor: not for a verdict it
     // let through, and not for an allow, here as on the shell path.
-    let quiet = observed || mode == crate::policy::Mode::Observe || is_silent(w.dialect, &decision);
+    let quiet = observing || is_silent(w.dialect, &decision);
     Outcome {
         rendered: if quiet {
             None
         } else {
-            Some(render_response(w.dialect, "allow", &reason_shown))
+            Some(render_response(w.dialect, "allow", &shown(&decision)))
         },
         exit_code: 0,
         audit_seq: None,
@@ -2088,6 +2090,11 @@ pub fn run(plugin: bool, hermes: bool) -> Result<()> {
 /// preview, the copy aside and the record, inside Codex's 15 seconds.
 const LONGEST_HOOK: std::time::Duration = std::time::Duration::from_secs(8);
 
+/// How long after the hook starts a copy aside is given up
+/// (`backup::finish_by`): what is left of `LONGEST_HOOK` is for the record
+/// and the answer.
+const LONGEST_COPY: std::time::Duration = std::time::Duration::from_secs(6);
+
 /// `decide`, answered with a refusal when it has not returned in
 /// `LONGEST_HOOK` (0.29.0). The judgement reads its clock between calls to
 /// the file system, so one call that did not return (a network share that
@@ -2096,7 +2103,12 @@ const LONGEST_HOOK: std::time::Duration = std::time::Duration::from_secs(8);
 /// not answer. A receipt after the command ran is left unanswered.
 fn decide_in_time(raw: &str) -> Result<Outcome> {
     let payload = raw.to_string();
-    match in_time(move || decide(&payload), LONGEST_HOOK) {
+    let copied_by = std::time::Instant::now() + LONGEST_COPY;
+    let judged = move || {
+        crate::backup::finish_by(copied_by);
+        decide(&payload)
+    };
+    match in_time(judged, LONGEST_HOOK) {
         Some(decided) => decided,
         None => Ok(late(raw)),
     }
@@ -2720,10 +2732,12 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
     // That misreading gets worse with every safeguard added later, so the
     // probe sees the policy verdict and enforcement sees the amplified one.
     // One reader, two questions, answered separately (#37).
+    let (mode, _mode_src) = policy.effective_mode();
+    let observing = mode == crate::policy::Mode::Observe;
     let (mut decision, uninsured_escalation) = if is_probe {
         (decision, false)
     } else {
-        crate::context::apply_insurance(decision, uninsurable)
+        crate::context::apply_insurance(decision, uninsurable, observing)
     };
 
     // OBSERVE MODE (decision #108). Records what enforcement would have
@@ -2735,7 +2749,6 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
     // still taken, and the hook stays silent so the harness's own prompts
     // are what they were without Termaxa. A probe is never observed: it
     // must see the policy's verdict. The would-be verdict is `observed`.
-    let (mode, _mode_src) = policy.effective_mode();
     let floor_rule = decision
         .matched_rule
         .as_deref()
@@ -2748,9 +2761,9 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
     // while fixing the `rm -r -f /` ask, Max Petrusenko's field report).
     // And a line that nests a command deeper than the gate reads: no rule
     // was asked about that command, the floor's among them.
-    let floor_holds = matches!(decision.action, Action::Deny)
+    let mut floor_holds = matches!(decision.action, Action::Deny)
         && (floor_rule || uninsured_escalation || uninsurable || decision.held_in_every_mode());
-    let observed: Option<Action> = if mode == crate::policy::Mode::Observe
+    let mut observed: Option<Action> = if observing
         && !is_probe
         && matches!(decision.action, Action::Ask | Action::Deny)
         && !floor_holds
@@ -2782,6 +2795,7 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
     // sentinel. An agent command cannot set its harness's env; a leaked env
     // var without the sentinel changes nothing.
     let mut backup_id: Option<String> = None;
+    let mut uncopied = false;
     if !is_probe && will_run {
         let taken = if input.cwd_known {
             judged.insure(&command, &paths.state_dir, std::path::Path::new(&input.cwd))
@@ -2790,32 +2804,29 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
                 unknown_dir_targets.iter().map(|(p, _)| p.clone()).collect();
             crate::backup::take_target(&paths.state_dir, &command, &files)
         };
-        match taken {
-            Ok(Some(rec)) => {
-                backup_id = Some(rec.id);
-                // Retention (#72): one eligible backup at most, so the hook
-                // never does a backlog's worth of deleting while the harness
-                // waits. Best effort, like the take itself.
-                let _ = crate::backup::prune(&paths.state_dir, policy.retention, Some(1));
-            }
-            Ok(None) => {}
-            // Best effort by default: the failure is not even reported here,
-            // because a hook has no terminal to report to. Under
-            // `backup_failure: deny` the verdict changes instead - an
-            // unattended run has nobody to read a warning, and an uninsured
-            // delete is the whole risk (#61 is the receipt).
-            Err(e) if policy.backup_failure == crate::policy::BackupFailure::Deny => {
-                decision = crate::policy::Decision {
-                    action: Action::Deny,
-                    matched_rule: decision.matched_rule.clone(),
-                    reason: format!(
-                        "insurance failed ({e}) and the policy sets `backup_failure: deny` \
-                         — an uninsured command does not run"
-                    ),
-                    source: decision.source,
-                };
-            }
-            Err(_) => {}
+        if let Some(rec) = &taken.record {
+            backup_id = Some(rec.id.clone());
+            // Retention (#72): one eligible backup at most, so the hook
+            // never does a backlog's worth of deleting while the harness
+            // waits. Best effort, like the take itself.
+            let _ = crate::backup::prune(&paths.state_dir, policy.retention, Some(1));
+        }
+        // What has no copy is said, and a command that was to run because it
+        // is copied first does not run unasked without one. Through 0.30.0
+        // the error was dropped here, "because a hook has no terminal to
+        // report to": the reason it answers with is one.
+        uncopied = taken.missing().is_some();
+        let held;
+        (decision, held) = crate::context::without_a_copy(
+            decision,
+            &taken,
+            observing,
+            policy.backup_failure,
+            preview_summary.as_deref(),
+        );
+        if held {
+            floor_holds = true;
+            observed = None;
         }
     }
 
@@ -2833,11 +2844,12 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
                     Some(
                         if floor_holds {
                             "floor"
-                        } else if backup_id.is_some() {
+                        } else if backup_id.is_some() && !uncopied {
                             "insured"
                         } else if decision.matched_rule.is_some()
                             || preview_summary.is_some()
                             || intent_label.is_some()
+                            || uncopied
                         {
                             "known-uninsured"
                         } else {
@@ -2904,8 +2916,7 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
     // leaned on that answer (a locked-down `claude -p`) gets its approvals
     // from the harness's own settings, or from enforce mode, where an allow
     // is an allow. A probe still sees the policy's verdict.
-    let observed_allow =
-        mode == crate::policy::Mode::Observe && !is_probe && decision.action == Action::Allow;
+    let observed_allow = observing && !is_probe && decision.action == Action::Allow;
     let silent = is_silent(input.dialect, &decision) || observed.is_some() || observed_allow;
 
     // Codex honours exactly one PreToolUse verdict: `deny`. An `ask` is
@@ -2948,7 +2959,9 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
             );
         }
     }
-    if let Some(id) = &backup_id {
+    // Not on a refusal: what was held for the file with no copy lost
+    // nothing, and the copy of the others is not what it is about.
+    if let Some(id) = backup_id.filter(|_| decision.action != Action::Deny) {
         reason.push_str(&format!(" | backup {}", id));
     }
     // Whose rule this was, in a project where nobody wrote one. Only in what
@@ -4721,6 +4734,17 @@ mod tests {
         }
     }
 
+    /// The last backup taken in `proj`: the paths it copied, `/` between
+    /// their components.
+    fn newest_backup(proj: &std::path::Path) -> String {
+        let paths = crate::paths::resolve_from(proj).expect("a project");
+        let record = crate::backup::list(&paths.state_dir)
+            .expect("the manifest reads")
+            .pop()
+            .expect("a copy was taken");
+        record.data["items"].to_string().replace("\\\\", "/")
+    }
+
     /// A guarded name spelled so that bash reads it and the walk did not:
     /// a backslash inside the name, `$'…'`, a `cd` into the escaped name, a
     /// string handed to a shell, and a program's name with a backslash in
@@ -4728,8 +4752,7 @@ mod tests {
     /// silently in observe mode (v0.14.2 to v0.21.10). Each is refused in
     /// both modes, as its plain spelling is; an ordinary line with a
     /// backslash in it is answered as before; and in observe mode a write
-    /// the copy aside cannot cover is held for the file bash would write,
-    /// while one it covers runs after the copy (#12).
+    /// off the floor runs after a copy of the file bash would write (#12).
     #[test]
     fn a_name_bash_reads_through_an_escape_is_refused_in_both_modes() {
         let env = crate::testutil::TestEnv::new("hook-readings");
@@ -4760,9 +4783,6 @@ mod tests {
                 "rm -r .cl\\aude",
                 "echo x > .ter\\maxa/policy.yaml",
                 "r\\m -rf /",
-                // Off the floor, and nothing can copy the file aside first:
-                // held for the `sub/.env` bash would write.
-                "cat notes.md | tee s\\ub/.env",
             ] {
                 let out = decide(&bash_payload(&proj, "r", cmd)).expect("judged");
                 assert_eq!(out.exit_code, 2, "{mode}: {cmd}");
@@ -4772,12 +4792,17 @@ mod tests {
                     "{mode}: {cmd}: {said}"
                 );
             }
-            // A copy over the same file is refused, and since #12 the file is
-            // copied aside first, so observe mode lets it run after the copy.
-            let cmd = "cp notes.md s\\ub/.env";
-            let out = decide(&bash_payload(&proj, "r", cmd)).expect("judged");
-            let held = if mode == "enforce" { 2 } else { 0 };
-            assert_eq!(out.exit_code, held, "{mode}: {cmd}");
+            // Off the floor: refused in enforce mode, and in observe mode run
+            // after the `sub/.env` bash writes is copied aside (a `cp` since
+            // #12, a `tee` since 0.30.1, which was held until then).
+            for cmd in ["cp notes.md s\\ub/.env", "cat notes.md | tee s\\ub/.env"] {
+                let out = decide(&bash_payload(&proj, "r", cmd)).expect("judged");
+                let held = if mode == "enforce" { 2 } else { 0 };
+                assert_eq!(out.exit_code, held, "{mode}: {cmd}");
+                if mode == "observe" {
+                    assert!(newest_backup(&proj).contains("sub/.env"), "{cmd}");
+                }
+            }
             // A backslash where no guarded name is: answered as before.
             for cmd in ["echo x > wt\\notes.md", "echo hello\\ world"] {
                 let out = decide(&bash_payload(&proj, "r", cmd)).expect("judged");
@@ -4789,8 +4814,8 @@ mod tests {
     /// A guarded name the shell opens a pattern or a brace into is refused
     /// in both modes, as its plain spelling is; an ordinary line with a
     /// bracket, a glob or a brace in it is answered as before; and in
-    /// observe mode a write the copy aside cannot cover is held for the
-    /// file the shell writes, while one it covers runs after the copy (#12).
+    /// observe mode a write off the floor runs after a copy of the file the
+    /// shell writes (#12).
     #[test]
     fn a_name_the_shell_opens_into_is_refused_in_both_modes() {
         let env = crate::testutil::TestEnv::new("hook-opened");
@@ -4821,9 +4846,6 @@ mod tests {
                 "cd .clau[d]e && echo x > settings.json",
                 "echo x > .claud(e)/settings.json",
                 "echo x > .termax[a]/policy.yaml",
-                // Off the floor, and nothing can copy the file aside first:
-                // held for the `sub/.env` the shell writes.
-                "cat notes.md | tee sub/.en[v]",
             ] {
                 let out = decide(&bash_payload(&proj, "o", cmd)).expect("judged");
                 assert_eq!(out.exit_code, 2, "{mode}: {cmd}");
@@ -4833,12 +4855,15 @@ mod tests {
                     "{mode}: {cmd}: {said}"
                 );
             }
-            // A copy over the same file is refused, and since #12 the file is
-            // copied aside first, so observe mode lets it run after the copy.
-            let cmd = "cp notes.md sub/.en[v]";
-            let out = decide(&bash_payload(&proj, "o", cmd)).expect("judged");
-            let held = if mode == "enforce" { 2 } else { 0 };
-            assert_eq!(out.exit_code, held, "{mode}: {cmd}");
+            // Off the floor, as above.
+            for cmd in ["cp notes.md sub/.en[v]", "cat notes.md | tee sub/.en[v]"] {
+                let out = decide(&bash_payload(&proj, "o", cmd)).expect("judged");
+                let held = if mode == "enforce" { 2 } else { 0 };
+                assert_eq!(out.exit_code, held, "{mode}: {cmd}");
+                if mode == "observe" {
+                    assert!(newest_backup(&proj).contains("sub/.env"), "{cmd}");
+                }
+            }
             // A bracket, a glob or a brace where no guarded name is.
             for cmd in [
                 "cat app/[id]/page.tsx",

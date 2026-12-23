@@ -410,7 +410,9 @@ fn dispatch(cli: Cli) -> Result<i32> {
                 decision.action != policy::Action::Deny,
             );
             let uninsurable = pv.as_ref().is_some_and(|p| p.uninsurable);
-            let (decision, uninsured_escalation) = context::apply_insurance(decision, uninsurable);
+            let observing = policy.effective_mode().0 == policy::Mode::Observe;
+            let (decision, uninsured_escalation) =
+                context::apply_insurance(decision, uninsurable, observing);
 
             println!();
             println!("{}", ui::field("command", &cmd));

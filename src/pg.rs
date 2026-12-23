@@ -33,12 +33,7 @@ pub enum Destructive {
 /// runs, so a denied command still gets "DROP users" in its reason string —
 /// it just doesn't cause a connection to the database it was blocked from.
 pub fn preview_for(command: &str, cwd: &std::path::Path, live: bool) -> Option<Preview> {
-    let tokens = shell_tokens(command);
-    // The same test `introspect` applies before it spawns: the file stem must
-    // be exactly `psql`. `ends_with("psql")` accepted `evilpsql` and rejected
-    // `psql.exe`, so a Windows install was never previewed at all.
-    psql_program(&tokens)?; // not a psql invocation
-    let sql = extract_sql(&tokens)?;
+    let sql = Call::of(command)?.sql()?;
     let stmts = parse_destructive(&sql);
     if stmts.is_empty() {
         return None; // nothing destructive found — no preview needed
@@ -154,10 +149,16 @@ pub fn preview_for(command: &str, cwd: &std::path::Path, live: bool) -> Option<P
     }
 
     // Roadmap 2.5: the same question the delete preview asks, and it already
-    // had the answer - `plan` returning None IS uninsurable, and the line
+    // had the answer - no dump of the tables IS uninsurable, and the line
     // below has said so since v0.13 without anything able to act on it.
-    let uninsurable = crate::backup::plan(command, cwd).is_none();
-    match crate::backup::plan(command, cwd) {
+    // The dump, and not whatever else the line copies: `psql -c 'DROP …' >
+    // out.txt` has a copy of `out.txt`.
+    let losses = crate::backup::losses(command, cwd);
+    let dumped = losses
+        .iter()
+        .any(|l| matches!(l.what, crate::backup::What::Tables { .. }));
+    let uninsurable = !dumped;
+    match crate::backup::describe(&losses).filter(|_| dumped) {
         Some(plan) => lines.push(format!("  insurance : {} (automatic on run/hook)", plan)),
         None => lines.push("  insurance : none — not reversible without a backup".into()),
     }
@@ -181,6 +182,8 @@ pub fn preview_for(command: &str, cwd: &std::path::Path, live: bool) -> Option<P
         lines,
         summary: summary_parts.join("; "),
         uninsurable,
+        nothing_there: false,
+        unplaced: false,
     })
 }
 
@@ -333,30 +336,21 @@ fn introspect(original_command: &str, table: &str) -> Result<TableInfo, LiveErro
         ),
     ];
 
-    let tokens = shell_tokens(original_command);
-    let prog = psql_program(&tokens).ok_or_else(|| LiveError::Spawn {
-        prog: tokens.first().cloned().unwrap_or_default(),
-        detail: "not a psql command".into(),
-    })?;
-    let mut args = connection_args(&tokens);
-    args.extend(
-        ["-w", "-t", "-A", "-X", "-v", "ON_ERROR_STOP=1"]
-            .iter()
-            .map(|s| s.to_string()),
-    );
-    for stmt in statements {
-        args.push("-c".into());
-        args.push(stmt);
+    let unread = |detail: String| LiveError::Spawn {
+        prog: "psql".into(),
+        detail,
+    };
+    let call =
+        Call::of(original_command).ok_or_else(|| unread("the command is not psql".into()))?;
+    let mut child = call.child("psql").map_err(unread)?;
+    child.args(["-w", "-t", "-A", "-X", "-v", "ON_ERROR_STOP=1"]);
+    for stmt in &statements {
+        child.args(["-c", stmt]);
     }
-
-    let out = Command::new(&prog)
-        .args(&args)
+    let out = child
         .env("PGCONNECT_TIMEOUT", "3")
         .output()
-        .map_err(|e| LiveError::Spawn {
-            prog: prog.clone(),
-            detail: e.to_string(),
-        })?;
+        .map_err(|e| unread(e.to_string()))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let detail = stderr
@@ -395,18 +389,11 @@ fn introspect(original_command: &str, table: &str) -> Result<TableInfo, LiveErro
     Ok(TableInfo { rows, dependents })
 }
 
-/// The psql binary to invoke, taken from the command's own first token so a
-/// non-PATH install (`/usr/local/pgsql/bin/psql`) still works. The file name
-/// must be exactly `psql`; `ends_with("psql")` would also accept `evilpsql`.
-pub fn psql_program(tokens: &[String]) -> Option<String> {
-    let first = tokens.first()?;
-    let name = first.rsplit(['/', '\\']).next().unwrap_or(first);
-    let stem = name.strip_suffix(".exe").unwrap_or(name);
-    if stem == "psql" {
-        Some(first.clone())
-    } else {
-        None
-    }
+/// Is this word psql: a file of exactly that name, wherever it is? A test of
+/// `ends_with("psql")` also took `evilpsql` for one, and left out `psql.exe`.
+fn is_psql(word: &str) -> bool {
+    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    name.strip_suffix(".exe").unwrap_or(name) == "psql"
 }
 
 /// psql short options that consume a value, so a dropped flag also drops its
@@ -433,32 +420,23 @@ const PSQL_VALUE_LONG: &[&str] = &[
     "username",
 ];
 
-/// Extract ONLY the connection parameters from a psql command, rebuilt into a
-/// canonical form. This is an allowlist, and deliberately so.
-///
-/// Termaxa executes two children derived from a user's psql command: the
-/// preview's catalog query, and `pg_dump` for insurance. Copying the user's
-/// argv into either is unsafe in both directions:
-///
-///   - Into psql, `-f` executes a SQL file, `-o`/`-L` truncate arbitrary files,
-///     and `-W` blocks on a password prompt.
-///   - Into pg_dump, the flag namespaces disagree: psql's `-t` (tuples-only)
-///     is pg_dump's `--table`, and `-X`, `-A`, `-1` are not pg_dump options at
-///     all — so pg_dump exits non-zero and the backup is silently never taken.
-///     A harmless `-X` on the command line decided whether insurance existed.
-///
-/// Only `-h/-p/-U/-d` and a positional dbname survive, re-emitted as separate
-/// tokens. Everything else — including anything psql adds in future — is
-/// dropped, which fails toward "no live introspection", never toward
-/// "unexpected execution".
-pub fn connection_args(tokens: &[String]) -> Vec<String> {
-    let mut host: Option<String> = None;
-    let mut port: Option<String> = None;
-    let mut user: Option<String> = None;
-    let mut dbname: Option<String> = None;
+/// What a psql command's options say, as far as the gate reads them.
+#[derive(Default)]
+struct Options {
+    host: Option<String>,
+    port: Option<String>,
+    user: Option<String>,
+    dbname: Option<String>,
+    /// The SQL of every `-c`, in order: psql runs them all.
+    commands: Vec<String>,
+}
+
+/// The options of a psql command, `tokens[0]` being the program.
+fn options(tokens: &[String]) -> Options {
+    let mut o = Options::default();
     let mut positionals: Vec<String> = Vec::new();
 
-    let mut i = 1; // token 0 is the program
+    let mut i = 1;
     while i < tokens.len() {
         let t = &tokens[i];
 
@@ -478,17 +456,18 @@ pub fn connection_args(tokens: &[String]) -> Vec<String> {
                 (None, false) => None,
             };
             match name {
-                "host" => host = value,
-                "port" => port = value,
-                "username" => user = value,
-                "dbname" => dbname = value,
+                "host" => o.host = value,
+                "port" => o.port = value,
+                "username" => o.user = value,
+                "dbname" => o.dbname = value,
+                "command" => o.commands.extend(value),
                 _ => {} // dropped, value consumed above if it took one
             }
             i += 1;
             continue;
         }
 
-        // ---- short option clusters (`-tAX`, `-dshop`, `-U app`) ------------
+        // ---- short option clusters (`-tAX`, `-dshop`, `-U app`, `-qc`) -----
         if t.starts_with('-') && t.len() > 1 {
             let chars: Vec<char> = t.chars().skip(1).collect();
             let mut j = 0;
@@ -504,11 +483,12 @@ pub fn connection_args(tokens: &[String]) -> Vec<String> {
                         Some(rest)
                     };
                     match f {
-                        'h' => host = value,
-                        'p' => port = value,
-                        'U' => user = value,
-                        'd' => dbname = value,
-                        _ => {} // -c, -f, -o, -L, -v, -F, -P, -R, -T: dropped
+                        'h' => o.host = value,
+                        'p' => o.port = value,
+                        'U' => o.user = value,
+                        'd' => o.dbname = value,
+                        'c' => o.commands.extend(value),
+                        _ => {} // -f, -o, -L, -v, -F, -P, -R, -T: dropped
                     }
                     break; // value-taking flag ends the cluster
                 }
@@ -523,23 +503,198 @@ pub fn connection_args(tokens: &[String]) -> Vec<String> {
     }
 
     // psql takes dbname then username as positionals, after the flags.
-    if dbname.is_none() {
-        dbname = positionals.first().cloned();
+    if o.dbname.is_none() {
+        o.dbname = positionals.first().cloned();
     }
-    if user.is_none() {
-        user = positionals.get(1).cloned();
+    if o.user.is_none() {
+        o.user = positionals.get(1).cloned();
     }
+    o
+}
 
+/// Extract ONLY the connection parameters from a psql command, rebuilt into a
+/// canonical form. This is an allowlist, and deliberately so.
+///
+/// Termaxa executes two children derived from a user's psql command: the
+/// preview's catalog query, and `pg_dump` for insurance. Copying the user's
+/// argv into either is unsafe in both directions:
+///
+///   - Into psql, `-f` executes a SQL file, `-o`/`-L` truncate arbitrary files,
+///     and `-W` blocks on a password prompt.
+///   - Into pg_dump, the flag namespaces disagree: psql's `-t` (tuples-only)
+///     is pg_dump's `--table`, and `-X`, `-A`, `-1` are not pg_dump options at
+///     all — so pg_dump exits non-zero and the backup is silently never taken.
+///     A harmless `-X` on the command line decided whether insurance existed.
+///
+/// Only `-h/-p/-U/-d` and a positional dbname survive, re-emitted as separate
+/// tokens. Everything else — including anything psql adds in future — is
+/// dropped, which fails toward "no live introspection", never toward
+/// "unexpected execution".
+pub fn connection_args(tokens: &[String]) -> Vec<String> {
+    connection_of(&options(tokens))
+}
+
+fn connection_of(o: &Options) -> Vec<String> {
     let mut out = Vec::new();
-    for (flag, value) in [("-h", host), ("-p", port), ("-U", user), ("-d", dbname)] {
-        if let Some(v) = value {
-            if !v.is_empty() {
-                out.push(flag.to_string());
-                out.push(v);
-            }
+    for (flag, value) in [
+        ("-h", &o.host),
+        ("-p", &o.port),
+        ("-U", &o.user),
+        ("-d", &o.dbname),
+    ] {
+        if let Some(v) = value.as_ref().filter(|v| !v.is_empty()) {
+            out.push(flag.to_string());
+            out.push(v.clone());
         }
     }
     out
+}
+
+/// The connection settings a line may give psql in its environment, for the
+/// gate's own two children. An allowlist, as the options are: some of libpq's
+/// variables name a library to load or a file to write.
+const CONNECTION_ENV: &[&str] = &[
+    "PGHOST",
+    "PGHOSTADDR",
+    "PGPORT",
+    "PGDATABASE",
+    "PGUSER",
+    "PGPASSWORD",
+    "PGPASSFILE",
+    "PGSERVICE",
+    "PGSSLMODE",
+];
+
+/// A psql command past what stands in front of it. Through 0.30.0 psql had to
+/// be the line's first word, so `PGPASSWORD=… psql -c "TRUNCATE users"` and
+/// `sudo -u postgres psql …` had no preview and no dump, and of several `-c`
+/// only the first was read, and none in `-qc` (measured Dec 23, 2026).
+pub struct Call {
+    /// The program as the line names it, then its arguments.
+    tokens: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+impl Call {
+    /// `None` when the command is not psql.
+    pub fn of(command: &str) -> Option<Call> {
+        let own = crate::shell::own_words(command);
+        let tokens = shell_tokens(own.as_deref().unwrap_or(command));
+        let (_, at) = crate::delete::resolve_head(&tokens)?;
+        if !is_psql(&tokens[at]) {
+            return None;
+        }
+        let env = tokens[..at]
+            .iter()
+            .filter_map(|t| t.split_once('='))
+            .filter(|(name, _)| CONNECTION_ENV.contains(name))
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        Some(Call {
+            tokens: tokens[at..].to_vec(),
+            env,
+        })
+    }
+
+    /// The SQL the command is given in its options, all of it.
+    pub fn sql(&self) -> Option<String> {
+        let commands = options(&self.tokens).commands;
+        (!commands.is_empty()).then(|| commands.join(";\n"))
+    }
+
+    /// The connection as the line writes it, for the record: a variable
+    /// stays one, and what it holds is not written down.
+    pub fn connection(&self) -> Vec<String> {
+        connection_args(&self.tokens)
+    }
+
+    /// `psql` or `pg_dump`, to be run against the database this command
+    /// names, or why it cannot be.
+    ///
+    /// The one on PATH, whatever path the line gives: through 0.30.0 the
+    /// preview ran the program the line named if its file was called `psql`,
+    /// so an agent that had written a script of that name had it run by the
+    /// hook, before anybody was asked and outside the gate (Dec 23, 2026).
+    ///
+    /// A connection the line takes from a variable is read from the gate's
+    /// own environment, which is the harness's and so the shell's, but only
+    /// a whole value, and never beside a host the line names itself: the
+    /// hook connects before anybody has answered, and a value it holds is
+    /// not the line's to send.
+    pub fn child(&self, program: &str) -> Result<Command, String> {
+        let mut o = options(&self.tokens);
+        let mut env = self.env.clone();
+        let mut filled = false;
+        let values = [&mut o.port, &mut o.user, &mut o.dbname, &mut o.host]
+            .into_iter()
+            .flatten()
+            .chain(env.iter_mut().map(|(_, v)| v));
+        for v in values {
+            if v.contains(['$', '`']) {
+                *v = from_environment(v)?;
+                filled = true;
+            }
+        }
+        if let Some(host) = self.host_it_names().filter(|_| filled) {
+            return Err(format!(
+                "the line names the host {host} and takes the rest from a variable, which the \
+                 gate does not send to it"
+            ));
+        }
+        // A key can be an engine's, which is a library to load.
+        if o.dbname.as_ref().is_some_and(|d| d.contains("sslkey")) {
+            return Err("the line names a key for the connection".into());
+        }
+        let mut c = Command::new(program_to_run(program));
+        c.args(connection_of(&o)).envs(env);
+        Ok(c)
+    }
+
+    /// The host written on the line itself, when it is another machine.
+    fn host_it_names(&self) -> Option<String> {
+        let o = options(&self.tokens);
+        let set = self.env.iter();
+        let hosts = set
+            .filter(|(n, _)| n == "PGHOST" || n == "PGHOSTADDR")
+            .map(|(_, v)| v.clone())
+            .chain(o.host);
+        hosts.into_iter().find(|h| {
+            !h.contains('$')
+                && !h.is_empty()
+                && !h.starts_with('/')
+                && !matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1")
+        })
+    }
+}
+
+/// The value of a word that is one variable and nothing else.
+fn from_environment(word: &str) -> Result<String, String> {
+    let name = word
+        .strip_prefix("${")
+        .and_then(|r| r.strip_suffix('}'))
+        .or_else(|| word.strip_prefix('$'))
+        .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    match name {
+        Some(name) => std::env::var(name)
+            .map_err(|_| format!("the database is in ${name}, which is not set for the gate")),
+        None => Err(format!("the gate cannot read which database `{word}` is")),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The directory a test keeps its stand-in for `psql` in.
+    pub(crate) static STUBS: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn program_to_run(name: &str) -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = STUBS.with(|s| s.borrow().clone()) {
+        let exe = if cfg!(windows) { ".exe" } else { "" };
+        return dir.join(format!("{name}{exe}"));
+    }
+    name.into()
 }
 
 // ---------------------------------------------------------------------------
@@ -585,21 +740,6 @@ pub fn shell_tokens(s: &str) -> Vec<String> {
         tokens.push(cur);
     }
     tokens
-}
-
-/// Pull the SQL string out of psql's -c / --command flag.
-fn extract_sql(tokens: &[String]) -> Option<String> {
-    let mut i = 0;
-    while i < tokens.len() {
-        if tokens[i] == "-c" || tokens[i] == "--command" {
-            return tokens.get(i + 1).cloned();
-        }
-        if let Some(rest) = tokens[i].strip_prefix("--command=") {
-            return Some(rest.to_string());
-        }
-        i += 1;
-    }
-    None
 }
 
 /// Find destructive statements in (possibly multi-statement) SQL.
@@ -743,14 +883,6 @@ mod tests {
     }
 
     #[test]
-    fn extracts_sql_from_variants() {
-        let t = shell_tokens("psql -U app --command 'TRUNCATE logs'");
-        assert_eq!(extract_sql(&t).unwrap(), "TRUNCATE logs");
-        let t = shell_tokens("psql --command='DROP TABLE a'");
-        assert_eq!(extract_sql(&t).unwrap(), "DROP TABLE a");
-    }
-
-    #[test]
     fn parses_drop_variants() {
         let d = parse_destructive("DROP TABLE users CASCADE");
         assert_eq!(
@@ -866,13 +998,102 @@ mod tests {
         );
     }
 
+    /// psql is a file of exactly that name, past what stands in front of it.
     #[test]
-    fn psql_program_requires_the_exact_binary_name() {
+    fn a_psql_command_is_read_past_what_stands_in_front_of_it() {
+        let conn = |line: &str| Call::of(line).map(|c| c.connection());
+        for line in [
+            "psql -d shop -c 'x'",
+            "/usr/local/pgsql/bin/psql -d shop -c 'x'",
+            "PGPASSWORD=s psql -d shop -c 'x'",
+            "env PGHOST=db PGUSER=app psql -d shop -c 'x'",
+            "sudo -u postgres psql -d shop -c 'x'",
+            "time timeout 20 psql -d shop -c 'x'",
+            "(psql -d shop -c 'x')",
+            "psql -d shop -c 'x' > out.txt 2>&1 # look",
+        ] {
+            assert_eq!(
+                conn(line).as_deref(),
+                Some(&["-d".to_string(), "shop".into()][..]),
+                "{line}"
+            );
+        }
+        for line in ["evilpsql -c 'x'", "echo psql -c 'x'", "grep psql notes.md"] {
+            assert_eq!(conn(line), None, "{line}");
+        }
+        let c = Call::of("env PGHOST=db PGSSLKEY=/tmp/k.so PGPASSWORD=s psql -c x").unwrap();
+        let names: Vec<&str> = c.env.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(
-            psql_program(&shell_tokens("/usr/local/pgsql/bin/psql -c 'x'")),
-            Some("/usr/local/pgsql/bin/psql".to_string())
+            names,
+            ["PGHOST", "PGPASSWORD"],
+            "settings, and nothing to load"
         );
-        assert_eq!(psql_program(&shell_tokens("evilpsql -c 'x'")), None);
+    }
+
+    /// The gate's two children are the ones on PATH, whatever file the line
+    /// names. An agent's own script called `psql` was run by the hook,
+    /// before anybody was asked.
+    #[test]
+    fn a_program_at_a_path_the_line_gives_is_never_run() {
+        for line in [
+            "./psql -d shop -c 'TRUNCATE users'",
+            "/tmp/x/psql -d shop -c 'TRUNCATE users'",
+        ] {
+            let call = Call::of(line).unwrap();
+            for program in ["psql", "pg_dump"] {
+                let child = call.child(program).unwrap();
+                assert_eq!(child.get_program(), program, "{line}");
+            }
+        }
+    }
+
+    /// A connection in a variable is read where the variable is set, whole,
+    /// and is never sent to a host the line itself names.
+    #[test]
+    fn a_connection_in_a_variable_is_read_or_said() {
+        let args = |line: &str| -> Result<Vec<String>, String> {
+            let child = Call::of(line).unwrap().child("pg_dump")?;
+            Ok(child
+                .get_args()
+                .map(|a| a.to_string_lossy().into())
+                .collect())
+        };
+        // Set in every environment the tests run in, and in none.
+        let path = std::env::var("PATH").unwrap();
+        assert_eq!(args("psql \"$PATH\" -c x").unwrap(), ["-d", &path]);
+        assert_eq!(args("psql ${PATH} -c x").unwrap(), ["-d", &path]);
+        let why = args("psql $TERMAXA_NO_SUCH_DB -c x").unwrap_err();
+        assert!(why.contains("$TERMAXA_NO_SUCH_DB"), "{why}");
+        for line in [
+            "psql 'dbname=x sslkey=../../tmp/k:1' -c x",
+            "psql postgres://u:$PATH@db/x -c x",
+            "psql -d \"$(cat url)\" -c x",
+            "psql -h db.example.com -d $PATH -c x",
+            "PGHOST=db.example.com PGPASSWORD=$PATH psql -c x",
+        ] {
+            assert!(args(line).is_err(), "{line}");
+        }
+        assert!(args("psql -h localhost -d $PATH -c x").is_ok());
+    }
+
+    /// psql runs every `-c` it is given, and takes one in a cluster.
+    #[test]
+    fn every_statement_a_line_gives_is_read() {
+        let sql = |line: &str| Call::of(line).unwrap().sql();
+        assert_eq!(
+            sql("psql -c 'SELECT 1' -c 'DROP TABLE a'").unwrap(),
+            "SELECT 1;\nDROP TABLE a"
+        );
+        assert_eq!(
+            sql("psql -qAtc 'TRUNCATE logs' shop").unwrap(),
+            "TRUNCATE logs"
+        );
+        assert_eq!(sql("psql -c'TRUNCATE logs'").unwrap(), "TRUNCATE logs");
+        assert_eq!(
+            sql("psql --command='DROP TABLE a' -d x").unwrap(),
+            "DROP TABLE a"
+        );
+        assert_eq!(sql("psql -d shop -f wipe.sql"), None);
     }
 
     use crate::testutil::TempTree;
@@ -1027,8 +1248,8 @@ mod tests {
 
     #[test]
     fn a_psql_invocation_without_a_statement_has_nothing_to_preview() {
-        // extract_sql walks to the end of the token list here, and the bound
-        // on that walk is all that separates it from an index panic.
+        // The options are walked to the end of the token list here, and the
+        // bound on that walk is all that separates it from an index panic.
         assert!(preview_for("psql -d shop", std::path::Path::new("."), false).is_none());
         assert!(
             preview_for("psql -d shop -U app -tAX", std::path::Path::new("."), false).is_none()
@@ -1115,13 +1336,29 @@ mod tests {
     // -----------------------------------------------------------------------
     // Introspection, against a stub psql.
     //
-    // The stub is reached by ABSOLUTE PATH, taken from the command itself, so
-    // nothing here touches the process environment: psql_program accepts any
-    // path whose file stem is psql. It is the suite's stand-in program
+    // The stub is reached through `STUBS`, so nothing here touches the
+    // process environment. It is the suite's stand-in program
     // (`testutil::stub_program`), so these run on Windows too (#59): there
     // the stub is `psql.exe`, the path the command names has backslashes, and
     // the spawn is CreateProcess's.
     // -----------------------------------------------------------------------
+
+    /// The gate's own `psql` and `pg_dump` are the ones in `dir`, on this
+    /// thread and until this is dropped.
+    struct StubsIn;
+
+    impl StubsIn {
+        fn dir(dir: &std::path::Path) -> StubsIn {
+            STUBS.with(|s| *s.borrow_mut() = Some(dir.to_path_buf()));
+            StubsIn
+        }
+    }
+
+    impl Drop for StubsIn {
+        fn drop(&mut self) {
+            STUBS.with(|s| *s.borrow_mut() = None);
+        }
+    }
 
     fn stub_psql(dir: &std::path::Path, body: &str, code: i32) -> std::path::PathBuf {
         stub_psql_full(dir, body, "", code)
@@ -1150,6 +1387,7 @@ mod tests {
     #[test]
     fn introspection_reads_the_row_count_and_the_dependents() {
         let tmp = TempTree::new("pg-introspect");
+        let _stubs = StubsIn::dir(tmp.path());
         // SET lines and blanks are noise from the session setup, not data.
         let psql = stub_psql(tmp.path(), "SET\n\n120000\norders,invoices\n", 0);
         let command = format!("{} -d shop -c \"TRUNCATE users\"", psql.display());
@@ -1198,6 +1436,7 @@ mod tests {
     #[test]
     fn an_empty_dependent_list_is_not_a_dependent() {
         let tmp = TempTree::new("pg-deps");
+        let _stubs = StubsIn::dir(tmp.path());
         let psql = stub_psql(tmp.path(), "SET\n7\norders,,invoices\n", 0);
         let command = format!("{} -d shop -c \"TRUNCATE users\"", psql.display());
 
@@ -1210,6 +1449,7 @@ mod tests {
         // than a missing one — and the footer carries psql's own words for
         // which of the three it was, instead of asserting "unreachable".
         let tmp = TempTree::new("pg-refused");
+        let _stubs = StubsIn::dir(tmp.path());
         let psql = stub_psql_full(tmp.path(), "", "FATAL: no", 1);
         let command = format!("{} -d shop -c \"TRUNCATE users\"", psql.display());
 
@@ -1247,6 +1487,7 @@ mod tests {
     #[test]
     fn a_refused_password_is_reported_with_the_remedy() {
         let tmp = TempTree::new("pg-nopw");
+        let _stubs = StubsIn::dir(tmp.path());
         let psql = stub_psql_full(
             tmp.path(),
             "",
@@ -1274,6 +1515,7 @@ mod tests {
     #[test]
     fn an_answer_without_a_count_is_reported_as_unread() {
         let tmp = TempTree::new("pg-lastonly");
+        let _stubs = StubsIn::dir(tmp.path());
         let psql = stub_psql(tmp.path(), "orders,invoices\n", 0);
         let command = format!("{} -d shop -c \"TRUNCATE users\"", psql.display());
 
@@ -1296,6 +1538,7 @@ mod tests {
     #[test]
     fn the_catalog_query_is_sent_as_three_separate_statements() {
         let tmp = TempTree::new("pg-argv");
+        let _stubs = StubsIn::dir(tmp.path());
         let argv_file = tmp.path().join("argv");
         let psql = crate::testutil::stub_program(
             tmp.path(),
@@ -1394,11 +1637,13 @@ mod tests {
         assert!(!footer.contains("unreachable"), "{footer}");
     }
 
-    /// A psql that cannot be started — not on the hook process's PATH, or a
-    /// path that does not exist — is named as such. This runs on every
-    /// platform: nothing is executed, because nothing can be.
+    /// A psql that cannot be started, because the hook process has none on
+    /// its PATH, is named as such. This runs on every platform: nothing is
+    /// executed, because nothing can be.
     #[test]
     fn a_psql_that_cannot_be_started_is_named() {
+        let tmp = TempTree::new("pg-none");
+        let _stubs = StubsIn::dir(tmp.path());
         let p = preview_for(
             "/nonexistent/bin/psql -d shop -c \"TRUNCATE users\"",
             std::path::Path::new("."),
@@ -1410,10 +1655,7 @@ mod tests {
             .iter()
             .find(|l| l.contains("live introspection failed"))
             .unwrap_or_else(|| panic!("no failure line: {:?}", p.lines));
-        assert!(
-            footer.contains("could not start /nonexistent/bin/psql"),
-            "{footer}"
-        );
+        assert!(footer.contains("could not start psql"), "{footer}");
         assert!(
             p.lines.iter().any(|l| l.contains("static analysis only")),
             "{:?}",

@@ -669,6 +669,8 @@ impl Cx<'_> {
                     Out::Text(self.placed(v, starts_word))
                 }
             }
+            // The shell stops there, as for a variable that is not set.
+            Op::Error { colon: true } if v.is_empty() => Out::Keep,
             Op::Error { .. } => Out::Text(self.placed(v, starts_word)),
             Op::Alt { colon, word } => {
                 if *colon && v.is_empty() {
@@ -1922,6 +1924,9 @@ mod tests {
             ("${U+a}", "a"),
             ("${T:+a}", "a"),
             ("${T:?no}", "/a/b.c"),
+            ("${U?no}", ""),
+            // The command does not run, and no value stands in its place.
+            ("${U:?no}", "${U:?no}"),
             ("${#T}", "6"),
             ("${#U}", "0"),
             ("${T: -2}", ".c"),

@@ -309,7 +309,14 @@ pub fn option_effects(command: &str) -> Vec<String> {
 /// signals establish concern; `rm -rf ~/Documents` is already Ask because it
 /// resolves to a user profile, and becomes Deny here. `rm -rf node_modules`
 /// has no other concern and keeps whatever verdict it had.
-pub fn apply_insurance(decision: Decision, uninsurable: bool) -> (Decision, bool) {
+///
+/// `observing` is observe mode, a watched project's among them, which asks
+/// nobody. There an ask nobody chose is no safer than any other: it is not
+/// put to a person, it runs. So the default's ask is held there too, which is
+/// what `docs/observe-mode.md` has said of a delete past the copy budget
+/// since v0.20.0; `rm -r mirror` over it, and `rsync -a --delete x/ /`, ran
+/// (found Dec 22, 2026).
+pub fn apply_insurance(decision: Decision, uninsurable: bool, observing: bool) -> (Decision, bool) {
     // The amplifier may STRENGTHEN an existing safety concern; it does not
     // create one from an otherwise-unmatched command.
     //
@@ -320,7 +327,7 @@ pub fn apply_insurance(decision: Decision, uninsurable: bool) -> (Decision, bool
     // uninsurable command into a deny, including `rm -r node_modules`. That
     // is `uninsurable -> deny` under another name, and it is the posture this
     // design exists to avoid (#48).
-    let concerned = decision.source != DecisionSource::Default;
+    let concerned = observing || decision.source != DecisionSource::Default;
     if uninsurable && concerned && decision.action == Action::Ask {
         return (
             Decision {
@@ -337,6 +344,70 @@ pub fn apply_insurance(decision: Decision, uninsurable: bool) -> (Decision, bool
         );
     }
     (decision, false)
+}
+
+/// What a copy that was not made does to the verdict (0.30.1): the decision,
+/// and whether the command is held whatever the mode.
+///
+/// A command is let run, or asked about, on the understanding that what it
+/// loses is copied first. When it is not, the person decides knowing it
+/// (`backup_failure`), and observe mode, which has nobody to ask, holds what
+/// enforcement would have stopped to ask about. A target past the copy
+/// budget is no failure: the preview said so before, and a rule that allows
+/// such a delete was written for it.
+///
+/// `shown` is what the preview has said already, so that one target is not
+/// called unrecoverable twice in one prompt.
+pub fn without_a_copy(
+    decision: Decision,
+    taken: &crate::backup::Taken,
+    observing: bool,
+    on_failure: crate::policy::BackupFailure,
+    shown: Option<&str>,
+) -> (Decision, bool) {
+    use crate::policy::BackupFailure;
+    let Some(missing) = taken.missing() else {
+        return (decision, false);
+    };
+    let failed = !taken.failed.is_empty();
+    let verdict = |action: Action, reason: String, d: Decision| Decision {
+        action,
+        reason,
+        ..d
+    };
+    if on_failure == BackupFailure::Deny {
+        let reason = format!(
+            "{missing}, and the policy sets `backup_failure: deny` — an uninsured command does \
+             not run"
+        );
+        return (verdict(Action::Deny, reason, decision), true);
+    }
+    let stopped = decision.action != Action::Allow;
+    if observing && (stopped || failed) && !(failed && on_failure == BackupFailure::Proceed) {
+        let reason = format!(
+            "{missing}, and nothing else could bring it back — held, because observe mode asks \
+             nobody"
+        );
+        return (verdict(Action::Deny, reason, decision), true);
+    }
+    if decision.action == Action::Allow && failed && on_failure == BackupFailure::Ask {
+        let reason = format!("{} — but {missing}, so it is asked", decision.reason);
+        let asked = Decision {
+            source: DecisionSource::Context,
+            ..verdict(Action::Ask, reason, decision)
+        };
+        return (asked, false);
+    }
+    let said = !failed
+        && taken.too_large.iter().all(|m| {
+            let name = std::path::Path::new(&m.what).file_name();
+            shown.is_some_and(|s| name.is_some_and(|n| s.contains(&*n.to_string_lossy())))
+        });
+    if said {
+        return (decision, false);
+    }
+    let reason = format!("{} — {missing}", decision.reason);
+    (verdict(decision.action, reason, decision), false)
 }
 
 pub fn apply(decision: Decision, signals: &[Signal]) -> (Decision, bool) {
@@ -669,7 +740,7 @@ mod tests {
         // 1. Unmatched + default Ask + uninsurable -> Ask.
         //    `rm -r node_modules`. The default is the ABSENCE of an opinion,
         //    not a weak one, and nothing has said this is worth stopping for.
-        let (d, esc) = apply_insurance(dec(Action::Ask, DecisionSource::Default), true);
+        let (d, esc) = apply_insurance(dec(Action::Ask, DecisionSource::Default), true, false);
         assert_eq!(
             d.action,
             Action::Ask,
@@ -681,7 +752,7 @@ mod tests {
         //    uninsurability says asking is not safe, because a human
         //    approving a command with no net decides without the fact that
         //    matters most.
-        let (d, esc) = apply_insurance(dec(Action::Ask, DecisionSource::ExplicitRule), true);
+        let (d, esc) = apply_insurance(dec(Action::Ask, DecisionSource::ExplicitRule), true, false);
         assert_eq!(d.action, Action::Deny);
         assert!(esc, "the escalation must be reported, not silent");
         assert!(
@@ -693,14 +764,14 @@ mod tests {
         // 3. Context-escalated Ask + uninsurable -> Deny. `rm -rf ~/Documents`
         //    is Ask because it resolves to a user profile - a signal, not a
         //    shrug.
-        let (d, esc) = apply_insurance(dec(Action::Ask, DecisionSource::Context), true);
+        let (d, esc) = apply_insurance(dec(Action::Ask, DecisionSource::Context), true, false);
         assert_eq!(d.action, Action::Deny);
         assert!(esc);
 
         // 4. Explicit Allow + uninsurable -> Allow. The escape hatch holds:
         //    an operator who wrote the rule outranks the amplifier.
         for src in [DecisionSource::ExplicitRule, DecisionSource::Context] {
-            let (d, esc) = apply_insurance(dec(Action::Allow, src), true);
+            let (d, esc) = apply_insurance(dec(Action::Allow, src), true, false);
             assert_eq!(d.action, Action::Allow, "an explicit allow is unchanged");
             assert!(!esc);
         }
@@ -709,7 +780,7 @@ mod tests {
         //    second amplification would double the reason and claim a change
         //    that did not happen.
         let base = dec(Action::Deny, DecisionSource::ExplicitRule);
-        let (d, esc) = apply_insurance(base.clone(), true);
+        let (d, esc) = apply_insurance(base.clone(), true, false);
         assert_eq!(d.action, Action::Deny);
         assert!(!esc);
         assert_eq!(d.reason, base.reason, "an existing deny is left alone");
@@ -722,7 +793,7 @@ mod tests {
             DecisionSource::Context,
         ] {
             for act in [Action::Allow, Action::Ask, Action::Deny] {
-                let (d, esc) = apply_insurance(dec(act, src), false);
+                let (d, esc) = apply_insurance(dec(act, src), false, false);
                 assert_eq!(d.action, act, "insured commands are untouched");
                 assert!(!esc);
             }

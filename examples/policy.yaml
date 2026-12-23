@@ -405,7 +405,7 @@ rules:
   #
   # These rules cover the paths whose loss is not recoverable from the repo.
   # Everything else that truncates is classified `file-overwrite` and insured
-  # (backup::overwrite_targets copies the file aside first), but is NOT gated
+  # (backup::all_overwrite_paths copies the file aside first), but is NOT gated
   # here: agents write files constantly, and a gate that asks on every redirect
   # is auto-approved into meaninglessness. Insurance without friction is the
   # trade — see #14.
@@ -1702,6 +1702,32 @@ rules:
     action: deny
     reason: "Deleting a btrfs subvolume or snapshot destroys it, and a snapshot is the recovery point itself. Run it yourself."
     floor: true
+  # The commands that delete, by their place on the line, before the asks:
+  # a configuration can be named `create` too. And the setting that turns
+  # the timeline off, whose name holds the word (0.30.1).
+  - match: "snapper delete*"
+    action: deny
+    reason: "Deleting snapper's snapshots destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "snapper remove *"
+    action: deny
+    reason: "Deleting snapper's snapshots destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "snapper rm *"
+    action: deny
+    reason: "Deleting snapper's snapshots destroys the recovery point itself. Run it yourself."
+    floor: true
+  - match: "snapper cleanup*"
+    action: deny
+    reason: "snapper's cleanup deletes the snapshots its algorithm picks, the recovery point itself. Run it yourself."
+    floor: true
+  - match: "snapper*set-config*timeline_create=yes*"
+    action: ask
+    reason: "Turning snapper's timeline on."
+  - match: "snapper*set-config*timeline_create=*"
+    action: deny
+    reason: "Turning snapper's timeline off stops the recovery point being kept. Do it yourself."
+    floor: true
   - match: "snapper*create*"
     action: ask
     reason: "Making a snapper snapshot or configuration."
@@ -1723,6 +1749,119 @@ rules:
   - match: "snapper*cleanup*"
     action: deny
     reason: "snapper's cleanup deletes the snapshots its algorithm picks, the recovery point itself. Run it yourself."
+    floor: true
+  # The jobs that keep them, turned off (0.30.1): a systemd timer or
+  # service named for snapper's timeline, a backup, a snapshot, borg or
+  # restic, disabled, masked or, for a timer, stopped; and a launchd job
+  # named for a backup, which Time Machine's are. Unmasking and enabling
+  # one are other commands, and stopping a service ends one run.
+  - match: "systemctl *disable *snapper-timeline*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "systemctl mask *snapper-timeline*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "systemctl * mask *snapper-timeline*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "systemctl *disable *snapper-boot*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "systemctl mask *snapper-boot*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "systemctl * mask *snapper-boot*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "systemctl *disable *backup*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "systemctl mask *backup*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "systemctl * mask *backup*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "systemctl *disable *snapshot*.timer*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "systemctl mask *snapshot*.timer*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "systemctl * mask *snapshot*.timer*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "systemctl *disable *borgmatic*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "systemctl mask *borgmatic*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "systemctl * mask *borgmatic*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "systemctl *disable *restic*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "systemctl mask *restic*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "systemctl * mask *restic*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "systemctl *stop *snapper-timeline*.timer*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "systemctl *stop *backup*.timer*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "systemctl *stop *snapshot*.timer*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "systemctl *stop *borgmatic*.timer*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "systemctl *stop *restic*.timer*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "launchctl unload *backup*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "launchctl disable *backup*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "launchctl bootout *backup*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
+    floor: true
+  - match: "launchctl remove *backup*"
+    action: deny
+    reason: "Turning a scheduled backup or snapshot off stops the recovery point being kept. Do it yourself."
     floor: true
   - match: "timeshift*--delete*"
     action: deny
@@ -2142,9 +2281,9 @@ rules:
   # cannot undo is the failure this tool exists to prevent.
   #
   # Recovery paths that count, and who provides them:
-  #   termaxa file snapshot   rm and friends            (backup::rm_targets)
+  #   termaxa file snapshot   rm and friends            (backup::rm_targets_in)
   #   termaxa pg_dump         psql/mysql destructive    (backup::pg_backup_targets)
-  #   termaxa git ref pin     push --force              (backup::git_force_push_target)
+  #   termaxa git ref pin     push --force              (backup::git_forced_push)
   #   termaxa tfstate copy    terraform apply/destroy   (backup::tf_state_target)
   #   git reflog              branch -D, reset --hard   (git's own, ~90 days)
   #   the registry            npm/cargo publish         (yank; not deletion)

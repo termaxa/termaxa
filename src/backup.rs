@@ -1,24 +1,32 @@
 use crate::audit::now;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 /// The insurance engine.
 ///
 /// Doctrine:
 ///   - Backups fire BEFORE execution, on enforcement paths only (run, hook).
 ///   - Never on deny — nothing will execute, nothing needs insuring.
-///   - Best-effort: a failed backup is reported, never blocks an approved
-///     command. Insurance failing to bind must not cancel the flight.
+///   - A backup holds everything the line loses, or says what it does not
+///     hold (`Taken`), and the caller decides what a command with no copy
+///     does. Through 0.30.0 this was best effort and quiet about it: the
+///     copy stopped at the first command of a line that had something to
+///     copy, and one that failed was an error the hook dropped, so `rm a.txt
+///     && rm b.txt` kept `a.txt`, and a delete on a full disk ran with no
+///     copy and no word (measured Dec 23, 2026).
 ///   - Every backup is recorded in an append-only manifest, restorable by id.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupRecord {
     pub id: String,
     pub ts: String,
-    /// "git-ref" | "pg-dump" | "files"
+    /// "git-ref" | "git-stash" | "git-stash-entries" | "pg-dump" | "files",
+    /// or "several", whose `data["parts"]` are records of those kinds.
     pub kind: String,
     /// The command this backup insures against.
     pub command: String,
@@ -28,26 +36,152 @@ pub struct BackupRecord {
     pub note: String,
 }
 
-/// What WOULD be backed up for this command — used by previews.
-/// Takes an explicit `cwd` because it filters candidate paths by `exists()`:
-/// resolved against the wrong directory, an insurable command reports as
-/// uninsurable and the preview tells a human "not reversible without a
-/// backup" about a file that would in fact be copied aside. A preview whose
-/// lines are meant to be facts cannot resolve against the process cwd.
-pub fn plan(command: &str, cwd: &Path) -> Option<String> {
-    // Every segment, including the ones inside a POSIX shell's -c string
-    // (#62); the first with a plan is the plan. Each segment is judged from
-    // the split's own reading of it, never by splitting its text again —
-    // a wrapper segment's text splits into the wrapper and its string,
-    // without end.
-    crate::shell::split_segments_deep(command)
+/// One thing a command of the line loses that the gate knows how to keep,
+/// and the command that loses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loss {
+    pub command: String,
+    pub what: What,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum What {
+    /// A branch or a tag on a remote that a push moves by force or deletes.
+    Remote {
+        dir: PathBuf,
+        remote: String,
+        name: String,
+    },
+    /// A set of refs a push moves by force without naming them (`--all`),
+    /// which is not kept.
+    RemoteSet { remote: String },
+    /// Uncommitted changes to tracked files, which a git command discards.
+    Discard {
+        dir: PathBuf,
+        scope: Discard,
+        files: Vec<String>,
+    },
+    /// Stash entries a git command drops.
+    Stash {
+        dir: PathBuf,
+        dropped: Dropped,
+        entries: usize,
+    },
+    /// Rows, or whole tables.
+    Tables {
+        tables: Vec<String>,
+        data_only: bool,
+    },
+    /// Files, for the reason `how` gives. `rebuilt` are the directories a
+    /// build rebuilds that are past the copy budget: not copied, and no loss.
+    Files {
+        how: How,
+        paths: Vec<PathBuf>,
+        rebuilt: Vec<PathBuf>,
+    },
+}
+
+/// How a file is lost, which is what a preview says of its copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    Deleted,
+    WrittenOver,
+    TerraformState,
+}
+
+/// Something a line loses that no copy holds, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Missed {
+    pub what: String,
+    pub why: String,
+}
+
+/// What was taken for a line, and what was not.
+#[derive(Debug, Default)]
+pub struct Taken {
+    pub record: Option<BackupRecord>,
+    /// Past the copy budget, or a set nothing pins: known before anything
+    /// was tried.
+    pub too_large: Vec<Missed>,
+    /// Tried, and failed: a full disk, a file that cannot be read, a
+    /// database that does not answer.
+    pub failed: Vec<Missed>,
+}
+
+impl Taken {
+    /// What has no copy, in words, or `None` when everything has one.
+    pub fn missing(&self) -> Option<String> {
+        let all: Vec<&Missed> = self.failed.iter().chain(&self.too_large).collect();
+        let first = all.first()?;
+        let same: Vec<&str> = all
+            .iter()
+            .filter(|m| m.why == first.why)
+            .map(|m| m.what.as_str())
+            .collect();
+        let named = same.iter().take(3).copied().collect::<Vec<_>>().join(", ");
+        let more = match all.len() - same.len().min(3) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        Some(format!(
+            "no copy could be made of {named}{more} ({})",
+            first.why
+        ))
+    }
+}
+
+/// Everything a line loses that the gate knows how to keep, command by
+/// command, the ones inside a POSIX shell's `-c` string among them (#62).
+///
+/// Takes an explicit `cwd` because it filters candidate paths by whether
+/// they are there: resolved against the wrong directory, an insurable
+/// command reports as uninsurable and the preview tells a human "not
+/// reversible without a backup" about a file that would in fact be copied
+/// aside. A preview whose lines are meant to be facts cannot resolve against
+/// the process cwd.
+///
+/// Each segment is judged from the split's own reading of it, never by
+/// splitting its text again — a wrapper segment's text splits into the
+/// wrapper and its string, without end.
+pub fn losses(command: &str, cwd: &Path) -> Vec<Loss> {
+    let mut out: Vec<Loss> = Vec::new();
+    let loose = crate::words::loosened(command);
+    for segment in crate::shell::split_segments_deep(command)
         .iter()
         // A heredoc body line the shell never runs names nothing to insure.
         .filter(|s| !s.body_line && !s.elsewhere)
-        .find_map(|s| plan_segment(s, cwd))
+    {
+        for loss in segment_losses(segment, cwd, loose) {
+            if !out.contains(&loss) {
+                out.push(loss);
+            }
+        }
+    }
+    out
 }
 
-fn plan_segment(segment: &crate::shell::Segment, cwd: &Path) -> Option<String> {
+/// Git's own words in a command, `git` first, past what runs it, or none
+/// when it runs no git. Through 0.30.0 a delete was read that way, and a
+/// push, a stash or a reset only as the line's first word, so
+/// `GIT_SSH_COMMAND=… git push --force` and `time git clean -fd` had no
+/// copy (Dec 23, 2026). None either for a git pointed at a repository other
+/// than the one where it runs, which is not the one that would be asked.
+pub fn git_words(command: &str) -> Vec<String> {
+    let tokens = crate::pg::shell_tokens(command);
+    match crate::delete::resolve_head(&tokens) {
+        Some((head, at)) if head == "git" && crate::gitread::pointed(command, &[]).is_none() => {
+            let own = tokens[at + 1..].iter().cloned();
+            std::iter::once(head).chain(own).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn segment_losses(
+    segment: &crate::shell::Segment,
+    cwd: &Path,
+    loose: crate::words::Loose,
+) -> Vec<Loss> {
     let command: &str = segment;
     // Tokens of the segment's own words. Tokenizing the full text put
     // `/dev/null` among rm's operands — it exists, so it was planned, and
@@ -59,67 +193,67 @@ fn plan_segment(segment: &crate::shell::Segment, cwd: &Path) -> Option<String> {
     // which file it is.
     let shell = segment.run_dir(cwd);
     let operands = crate::delete::operand_base(segment, cwd);
-    if let Some((remote, branch)) = operands
-        .as_deref()
-        .and_then(|dir| git_force_push_target(&tokens, dir))
-    {
-        return Some(format!(
-            "snapshot {}/{} to a local backup branch before it is overwritten",
-            remote, branch
-        ));
-    }
-    if let Some((dir, scope)) = operands
-        .as_deref()
-        .and_then(|dir| git_discard_target(&tokens, dir).map(|s| (dir, s)))
-    {
-        // Nothing uncommitted under the scope means nothing to lose, and no
-        // plan: the command then carries whatever verdict it had.
-        return match git_discard_losses(dir, &scope) {
-            Some(files) if !files.is_empty() => Some(format!(
-                "snapshot the uncommitted changes in {} file(s) with git stash before they are discarded",
-                files.len()
-            )),
-            _ => None,
-        };
-    }
-    if let Some((dir, dropped)) = operands.as_deref().zip(git_stash_drop_target(&tokens)) {
-        // An empty stash, or an entry that is not there, drops nothing.
-        let n = stash_entries(dir, &dropped).len();
-        return (n > 0).then(|| {
-            format!(
-                "pin {} stash entr{} under refs/termaxa/backup/ before {} dropped",
-                n,
-                if n == 1 { "y" } else { "ies" },
-                if n == 1 { "it is" } else { "they are" }
-            )
-        });
+    let mut out: Vec<What> = Vec::new();
+    let git = git_words(segment.command());
+
+    if let Some(dir) = operands.as_deref().filter(|_| !git.is_empty()) {
+        match git_forced_push(&git, dir) {
+            Some(Forced::Names { remote, names }) => {
+                out.extend(names.into_iter().map(|name| What::Remote {
+                    dir: dir.to_path_buf(),
+                    remote: remote.clone(),
+                    name,
+                }))
+            }
+            Some(Forced::Set { remote }) => out.push(What::RemoteSet { remote }),
+            None => {}
+        }
+        if let Some(scope) = git_discard_target(&git, dir) {
+            // Nothing uncommitted under the scope means nothing to lose, and
+            // no plan: the command then carries whatever verdict it had.
+            let files = git_discard_losses(dir, &scope).unwrap_or_default();
+            if !files.is_empty() {
+                out.push(What::Discard {
+                    dir: dir.to_path_buf(),
+                    scope,
+                    files,
+                });
+            }
+        }
+        if let Some(dropped) = git_stash_drop_target(&git) {
+            // An empty stash, or an entry that is not there, drops nothing.
+            let entries = stash_entries(dir, &dropped).len();
+            if entries > 0 {
+                out.push(What::Stash {
+                    dir: dir.to_path_buf(),
+                    dropped,
+                    entries,
+                });
+            }
+        }
     }
     if let Some((tables, data_only)) = pg_backup_targets(command) {
-        return Some(format!(
-            "pg_dump {}{} before execution",
-            tables.join(", "),
-            if data_only {
-                " (data)"
-            } else {
-                " (schema+data)"
-            }
-        ));
+        out.push(What::Tables { tables, data_only });
     }
-    if let Some(paths) = rm_targets_in(&tokens, operands.as_deref()) {
-        // The count `take` will copy: a reproducible directory past the
-        // budget is left out there, so it is left out here.
+    // What a `git clean` removes was in no commit, no stash and no copy.
+    let cleaned = operands
+        .as_deref()
+        .map(|dir| crate::resolve::git_cleaned(&git, dir))
+        .filter(|paths| !paths.is_empty());
+    if let Some(paths) = rm_targets_in(&tokens, operands.as_deref(), loose).or(cleaned) {
+        // A directory a build rebuilds, past the budget, is not copied and
+        // not a failure: the preview said "not copied" for it, and the
+        // other operands still get their copy. Before v0.21.3 the budget
+        // refused the whole take, so `rm -rf node_modules src` left `src`
+        // uninsured because of a directory nobody needed back.
         let root = project_root_of(cwd);
-        let copied = paths
-            .iter()
-            .filter(|p| !skipped_as_reproducible(p, root.as_deref()))
-            .count();
-        return Some(if copied == 0 {
-            "nothing to copy — every target is rebuilt by a build".into()
-        } else {
-            format!(
-                "copy {} path(s) to .termaxa/backups before deletion",
-                copied
-            )
+        let (rebuilt, paths) = paths
+            .into_iter()
+            .partition(|p| skipped_as_reproducible(p, root.as_deref()));
+        out.push(What::Files {
+            how: How::Deleted,
+            paths,
+            rebuilt,
         });
     }
     // Overwrites. `take` has insured these since v0.15 (#14) and `plan` never
@@ -129,17 +263,130 @@ fn plan_segment(segment: &crate::shell::Segment, cwd: &Path) -> Option<String> {
     // keeps finding; found by roadmap 2.2, which is the first caller to ask
     // `plan` about a write.
     if let Some(paths) = all_overwrite_paths(segment, shell.as_deref(), operands.as_deref(), cwd) {
-        return Some(format!(
+        out.push(What::Files {
+            how: How::WrittenOver,
+            paths,
+            rebuilt: Vec::new(),
+        });
+    }
+    if let Some(state) = tf_state_target(&tokens, shell.as_deref()) {
+        out.push(What::Files {
+            how: How::TerraformState,
+            paths: vec![state],
+            rebuilt: Vec::new(),
+        });
+    }
+    out.into_iter()
+        .map(|what| Loss {
+            command: command.to_string(),
+            what,
+        })
+        .collect()
+}
+
+/// What WOULD be backed up for this command, as the tests ask it.
+#[cfg(test)]
+pub fn plan(command: &str, cwd: &Path) -> Option<String> {
+    describe(&losses(command, cwd))
+}
+
+/// What WOULD be backed up for these losses — used by previews. Every
+/// command of the line is in it, as every command is in the backup.
+pub fn describe(losses: &[Loss]) -> Option<String> {
+    let mut said: Vec<String> = Vec::new();
+    // Each path once, however many commands of the line name it.
+    let mut deleted: HashSet<&PathBuf> = HashSet::new();
+    let mut written: HashSet<&PathBuf> = HashSet::new();
+    let (mut state, mut rebuilt) = (false, false);
+    for loss in losses {
+        match &loss.what {
+            What::Remote { remote, name, .. } => said.push(format!(
+                "snapshot {remote}/{name} to a local backup branch before it is overwritten"
+            )),
+            What::RemoteSet { .. } => {}
+            What::Discard { files, .. } => said.push(format!(
+                "snapshot the uncommitted changes in {} file(s) with git stash before they are discarded",
+                files.len()
+            )),
+            What::Stash { entries, .. } => said.push(format!(
+                "pin {} stash entr{} under refs/termaxa/backup/ before {} dropped",
+                entries,
+                if *entries == 1 { "y" } else { "ies" },
+                if *entries == 1 { "it is" } else { "they are" }
+            )),
+            What::Tables { tables, data_only } => said.push(format!(
+                "pg_dump {}{} before execution",
+                tables.join(", "),
+                if *data_only {
+                    " (data)"
+                } else {
+                    " (schema+data)"
+                }
+            )),
+            What::Files {
+                how,
+                paths,
+                rebuilt: left,
+            } => {
+                rebuilt |= !left.is_empty();
+                match how {
+                    How::Deleted => deleted.extend(paths),
+                    How::WrittenOver => written.extend(paths),
+                    How::TerraformState => state = true,
+                }
+            }
+        }
+    }
+    if !deleted.is_empty() {
+        said.push(format!(
+            "copy {} path(s) to .termaxa/backups before deletion",
+            deleted.len()
+        ));
+    } else if rebuilt {
+        said.push("nothing to copy — every target is rebuilt by a build".into());
+    }
+    if !written.is_empty() {
+        said.push(format!(
             "copy {} path(s) to .termaxa/backups before they are overwritten",
-            paths.len()
+            written.len()
         ));
     }
-    if tf_state_target(&tokens, shell.as_deref()).is_some() {
-        return Some(
+    if state {
+        said.push(
             "copy local terraform.tfstate before apply/destroy (remote state not covered)".into(),
         );
     }
-    None
+    (!said.is_empty()).then(|| said.join("; "))
+}
+
+/// Whether the copies of these losses hold every one of `files`: each, or a
+/// directory it is in. What a preview says of a file is asked of that file,
+/// and not of whether the line has anything to copy at all.
+pub fn holds(losses: &[Loss], files: &[PathBuf]) -> bool {
+    let copied: HashSet<&Path> = losses
+        .iter()
+        .filter_map(|l| match &l.what {
+            What::Files { paths, .. } => Some(paths),
+            _ => None,
+        })
+        .flatten()
+        .map(PathBuf::as_path)
+        .collect();
+    // By another name of the same place, when not by its own: `/tmp` and
+    // `/private/tmp` on macOS.
+    let real = std::cell::OnceCell::new();
+    files.iter().all(|f| {
+        f.ancestors().any(|a| copied.contains(a))
+            || f.canonicalize().is_ok_and(|f| {
+                let real: &HashSet<PathBuf> = real.get_or_init(|| {
+                    copied
+                        .iter()
+                        .filter_map(|p| p.canonicalize().ok())
+                        .collect()
+                });
+                f.ancestors().any(|a| real.contains(a))
+            })
+    })
 }
 
 /// The project root the command runs under, for the reproducible-directory
@@ -189,170 +436,198 @@ fn tf_state_target(tokens: &[String], dir: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
-/// Take the backup. Returns the record on success, a printable error string
-/// on a failed attempt, or Ok(None) when the command needs no insurance.
-pub fn take(termaxa_dir: &Path, command: &str, cwd: &Path) -> Result<Option<BackupRecord>> {
-    for segment in crate::shell::split_segments_deep(command)
-        .into_iter()
-        .filter(|s| !s.body_line && !s.elsewhere)
-    {
-        if let Some(rec) = take_segment(termaxa_dir, &segment, cwd)? {
-            return Ok(Some(rec)); // insure the first insurable segment
-        }
-    }
-    Ok(None)
-}
-
-/// The files `take` copies aside before a delete, worked out without
-/// copying anything: `Some` for the first segment `take` insures, holding
-/// what it copies there when that segment is a delete, and `None` when the
-/// line has nothing to copy, where `policy::Judged::insure` goes on to the
-/// line's next spelling. Empty when what is taken is not a delete's files
-/// (a ref, a stash, a dump, a state file, an overwrite): no entry of a
-/// pattern is among them. A stash is counted as taken without asking git
-/// whether there is anything to stash, which can only leave a pattern's
-/// entries out, never put them in.
-///
-/// The copy budget is not asked here: past it the whole take fails, and a
-/// caller that needs to know asks `delete::scan_budgeted` of these paths,
-/// as `backup_files` does before it copies.
-pub fn deleted_copies(command: &str, cwd: &Path) -> Option<Vec<PathBuf>> {
-    for segment in crate::shell::split_segments_deep(command)
-        .into_iter()
-        .filter(|s| !s.body_line && !s.elsewhere)
-    {
-        // The readings `take_segment` makes, in its order.
-        let text: &str = &segment;
-        let tokens = crate::pg::shell_tokens(segment.command());
-        let shell = segment.run_dir(cwd);
-        let operands = crate::delete::operand_base(&segment, cwd);
-        let git_dir = operands.as_deref();
-        if git_dir.is_some_and(|d| {
-            git_force_push_target(&tokens, d).is_some()
-                || git_discard_target(&tokens, d).is_some()
-                || git_stash_drop_target(&tokens).is_some()
-        }) || pg_backup_targets(text).is_some()
-        {
-            return Some(Vec::new());
-        }
-        if let Some(paths) = rm_targets_in(&tokens, operands.as_deref()) {
-            let root = project_root_of(cwd);
-            let copied: Vec<PathBuf> = paths
-                .into_iter()
-                .filter(|p| !skipped_as_reproducible(p, root.as_deref()))
-                .collect();
-            if copied.is_empty() {
+/// Take the backup of what a line loses: one record for the line, holding
+/// every part of it, and what no copy holds. `command` is the line; a
+/// record of one command's losses names that command.
+pub fn take(termaxa_dir: &Path, command: &str, losses: Vec<Loss>) -> Taken {
+    let mut taken = Taken::default();
+    let mut records: Vec<BackupRecord> = Vec::new();
+    let mut files = Aside::default();
+    for Loss { command, what } in losses {
+        // What is named when it cannot be kept, and the keeping of it.
+        let (named, kept) = match what {
+            What::Remote { dir, remote, name } => (
+                format!("{remote}/{name}"),
+                claim(termaxa_dir).and_then(|(id, ts)| {
+                    backup_git_ref(termaxa_dir, &id, &ts, &command, &dir, &remote, &name)
+                }),
+            ),
+            What::RemoteSet { remote } => {
+                taken.too_large.push(Missed {
+                    what: format!("what {remote} has"),
+                    why: "a push of a set of refs is not pinned ref by ref — NOT recoverable"
+                        .into(),
+                });
                 continue;
             }
-            return Some(copied);
-        }
-        if tf_state_target(&tokens, shell.as_deref()).is_some()
-            || all_overwrite_paths(&segment, shell.as_deref(), operands.as_deref(), cwd).is_some()
-        {
-            return Some(Vec::new());
+            What::Discard {
+                dir,
+                scope,
+                files: changed,
+            } => {
+                let snapshot = claim(termaxa_dir).and_then(|(id, ts)| {
+                    backup_git_stash(termaxa_dir, &id, &ts, &command, &dir, &scope)
+                });
+                match snapshot {
+                    // Git makes no stash in the middle of a merge, or before
+                    // the first commit. The files are there to be copied all
+                    // the same: `git reset --hard` in a conflicted merge
+                    // threw the half-resolved files away with no copy
+                    // (0.30.0, Dec 23, 2026).
+                    Err(_) if discarded_files(&dir, &changed).is_some() => {
+                        let paths = discarded_files(&dir, &changed).unwrap_or_default();
+                        files.add(&command, &paths, &[]);
+                        continue;
+                    }
+                    kept => (
+                        format!("the uncommitted changes in {} file(s)", changed.len()),
+                        kept,
+                    ),
+                }
+            }
+            What::Stash { dir, dropped, .. } => (
+                "the stash".to_string(),
+                claim(termaxa_dir).and_then(|(id, ts)| {
+                    backup_git_stash_entries(termaxa_dir, &id, &ts, &command, &dir, &dropped)
+                }),
+            ),
+            What::Tables { tables, data_only } => (
+                tables.join(", "),
+                claim(termaxa_dir).and_then(|(id, ts)| {
+                    backup_pg(termaxa_dir, &id, &ts, &command, &tables, data_only).map(Some)
+                }),
+            ),
+            What::Files { paths, rebuilt, .. } => {
+                files.add(&command, &paths, &rebuilt);
+                continue;
+            }
+        };
+        match kept {
+            Ok(Some(record)) => records.push(record),
+            Ok(None) => {}
+            Err(e) => taken.failed.push(Missed {
+                what: named,
+                why: e.to_string(),
+            }),
         }
     }
-    None
+    records.extend(files.copy(termaxa_dir, command, &mut taken));
+    taken.record = recorded(termaxa_dir, command, records, &mut taken.failed);
+    taken
+}
+
+/// The line's one record, on the manifest: the only part there is, or the
+/// parts together, which `restore` puts back from the last to the first.
+fn recorded(
+    termaxa_dir: &Path,
+    command: &str,
+    mut records: Vec<BackupRecord>,
+    failed: &mut Vec<Missed>,
+) -> Option<BackupRecord> {
+    let record = if records.len() > 1 {
+        let notes: Vec<&str> = records.iter().map(|r| r.note.as_str()).collect();
+        let note = notes.join("; ");
+        claim(termaxa_dir).map(|(id, ts)| BackupRecord {
+            id,
+            ts,
+            kind: "several".into(),
+            command: command.into(),
+            data: serde_json::json!({ "parts": records }),
+            note,
+        })
+    } else {
+        Ok(records.pop()?)
+    };
+    let kept = record.and_then(|r| append_manifest(termaxa_dir, &r).map(|()| r));
+    match kept {
+        Ok(record) => Some(record),
+        // A copy no list names is one `rollback` cannot find.
+        Err(e) => {
+            failed.push(Missed {
+                what: "the backup's own record".into(),
+                why: e.to_string(),
+            });
+            None
+        }
+    }
+}
+
+/// Past the copy budget. A link is one entry, whatever is behind it.
+fn too_large(p: &Path) -> bool {
+    !is_link(p) && crate::delete::scan_budgeted(p).capped
+}
+
+fn is_link(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
 }
 
 /// Insurance for a native file write (#95): the paths the harness is about
 /// to overwrite, edit or delete, copied aside under `subject` as the record's
 /// command. Paths that do not exist yet have nothing to insure and are
-/// skipped; `Ok(None)` when nothing existed. Same store, same manifest, same
-/// `rollback`, same budget as a shell delete.
-pub fn take_target(
-    termaxa_dir: &Path,
-    subject: &str,
-    paths: &[PathBuf],
-) -> Result<Option<BackupRecord>> {
-    let existing: Vec<PathBuf> = paths.iter().filter(|p| p.exists()).cloned().collect();
-    if existing.is_empty() {
-        return Ok(None);
+/// skipped. Same store, same manifest, same `rollback`, same budget as a
+/// shell delete.
+pub fn take_target(termaxa_dir: &Path, subject: &str, paths: &[PathBuf]) -> Taken {
+    let existing: Vec<PathBuf> = paths
+        .iter()
+        .filter(|p| fs::symlink_metadata(p).is_ok())
+        .cloned()
+        .collect();
+    let mut taken = Taken::default();
+    let mut files = Aside::default();
+    files.add(subject, &existing, &[]);
+    let records = files.copy(termaxa_dir, subject, &mut taken);
+    taken.record = recorded(
+        termaxa_dir,
+        subject,
+        records.into_iter().collect(),
+        &mut taken.failed,
+    );
+    taken
+}
+
+/// An id no other backup has, claimed by making its directory: `b-` and the
+/// millisecond, or the first free one after it. Two hooks in one
+/// millisecond, which two agents in one project have, were given one id
+/// between them, and the second's copy could land on the first's (11 of 96
+/// calls made eight at a time, on 0.30.0, Dec 23, 2026).
+fn claim(termaxa_dir: &Path) -> Result<(String, String)> {
+    let dir = backups_dir(termaxa_dir)?;
+    let (mut ms, ts) = now();
+    loop {
+        let id = format!("b-{ms}");
+        let at = dir.join(&id);
+        match fs::create_dir(&at) {
+            Ok(()) => {
+                make_private(&at, true)?;
+                return Ok((id, ts));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => ms += 1,
+            Err(e) => {
+                return Err(e).with_context(|| format!("cannot make {}", at.display()));
+            }
+        }
     }
-    let (ts_ms, ts) = now();
-    let id = format!("b-{}", ts_ms);
-    let record = backup_files(termaxa_dir, &id, &ts, subject, &existing)?;
-    append_manifest(termaxa_dir, &record)?;
-    Ok(Some(record))
-}
-
-fn take_segment(
-    termaxa_dir: &Path,
-    segment: &crate::shell::Segment,
-    cwd: &Path,
-) -> Result<Option<BackupRecord>> {
-    let command: &str = segment;
-    // The segment's own words for the operand readers, its redirects for
-    // the overwrite reader — both from the one split (#61).
-    let tokens = crate::pg::shell_tokens(segment.command());
-    let (ts_ms, ts) = now();
-    let id = format!("b-{}", ts_ms);
-    // The same directories `plan_segment` reads: what the preview promised
-    // is what is copied.
-    let shell = segment.run_dir(cwd);
-    let operands = crate::delete::operand_base(segment, cwd);
-    let git_dir = operands.as_deref();
-
-    let record = if let Some((dir, (remote, branch))) =
-        git_dir.and_then(|d| git_force_push_target(&tokens, d).map(|t| (d, t)))
-    {
-        backup_git_ref(termaxa_dir, &id, &ts, command, dir, &remote, &branch)?
-    } else if let Some((dir, scope)) =
-        git_dir.and_then(|d| git_discard_target(&tokens, d).map(|s| (d, s)))
-    {
-        match backup_git_stash(termaxa_dir, &id, &ts, command, dir, &scope)? {
-            Some(record) => record,
-            None => return Ok(None),
-        }
-    } else if let Some((dir, dropped)) = git_dir.zip(git_stash_drop_target(&tokens)) {
-        match backup_git_stash_entries(termaxa_dir, &id, &ts, command, dir, &dropped)? {
-            Some(record) => record,
-            None => return Ok(None),
-        }
-    } else if let Some((tables, data_only)) = pg_backup_targets(command) {
-        backup_pg(termaxa_dir, &id, &ts, command, &tokens, &tables, data_only)?
-    } else if let Some(paths) = rm_targets_in(&tokens, operands.as_deref()) {
-        // A directory a build rebuilds, past the budget, is not copied and
-        // not a failure: the preview said "not copied" for it, and the
-        // other operands still get their copy. Before v0.21.3 the budget
-        // refused the whole take, so `rm -rf node_modules src` left `src`
-        // uninsured because of a directory nobody needed back.
-        let root = project_root_of(cwd);
-        let (skipped, copied): (Vec<PathBuf>, Vec<PathBuf>) = paths
-            .into_iter()
-            .partition(|p| skipped_as_reproducible(p, root.as_deref()));
-        if copied.is_empty() {
-            return Ok(None);
-        }
-        let mut record = backup_files(termaxa_dir, &id, &ts, command, &copied)?;
-        if !skipped.is_empty() {
-            let names: Vec<String> = skipped.iter().map(|p| p.display().to_string()).collect();
-            record.note = format!(
-                "{}; not copied (rebuilt by a build): {}",
-                record.note,
-                names.join(", ")
-            );
-        }
-        record
-    } else if let Some(state) = tf_state_target(&tokens, shell.as_deref()) {
-        backup_files(termaxa_dir, &id, &ts, command, &[state])?
-    } else if let Some(paths) =
-        all_overwrite_paths(segment, shell.as_deref(), operands.as_deref(), cwd)
-    {
-        backup_files(termaxa_dir, &id, &ts, command, &paths)?
-    } else {
-        return Ok(None);
-    };
-
-    append_manifest(termaxa_dir, &record)?;
-    Ok(Some(record))
 }
 
 // ---------------------------------------------------------------------------
-// git: pin the remote ref about to be clobbered by a force push
+// git: pin the remote refs about to be clobbered by a force push
 // ---------------------------------------------------------------------------
 
-fn git_force_push_target(tokens: &[String], dir: &Path) -> Option<(String, String)> {
+/// What a push moves by force, or deletes, on its remote.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Forced {
+    /// These, each by its name on the remote: `main`, `refs/tags/v1`.
+    Names { remote: String, names: Vec<String> },
+    /// Every branch or tag there is (`--all`, `--tags`, `refs/heads/*`).
+    Set { remote: String },
+}
+
+/// Every ref a push names and moves by force. Through 0.30.0 the pin was of
+/// the second word after `push`, as written: `git push -f origin HEAD:main`
+/// looked for a branch called `HEAD:main`, `git push origin +main` was no
+/// force push, and of `git push --force origin main feat` only `main` was
+/// kept (measured Dec 23, 2026).
+pub fn git_forced_push(tokens: &[String], dir: &Path) -> Option<Forced> {
     // Read past git's global options, as the policy does: `git -C ../wt
     // push --force` is a force push of `../wt`'s branch, and until Oct 2026
     // it pinned nothing because its second word is `-C`.
@@ -363,37 +638,146 @@ fn git_force_push_target(tokens: &[String], dir: &Path) -> Option<(String, Strin
     {
         return None;
     }
-    // A push that deletes one remote branch is insured the way a force push
-    // is: the ref it removes is pinned first. Several deletions, a prune
-    // or a mirror are not pinned, and their preview says so (Tim Schipper,
-    // Sep 27, 2026: nothing was pinned and the preview described an
-    // ordinary push).
+    let mut names: Vec<String> = Vec::new();
+    // A push that deletes remote branches is insured the way a force push
+    // is: each ref it names is pinned first. A prune or a mirror is not,
+    // and its preview says so (Tim Schipper, Sep 27, 2026: nothing was
+    // pinned and the preview described an ordinary push).
     if let Some(fx) = crate::preview::push_ref_effects(tokens) {
-        if fx.deletes.len() == 1 && fx.prune.is_empty() && !fx.mirror {
-            let name = fx.deletes[0].trim_start_matches("refs/heads/").to_string();
-            return Some((fx.remote, name));
+        if !fx.prune.is_empty() || fx.mirror {
+            return None;
         }
-        return None;
+        names.extend(fx.deletes.iter().map(|d| branch_name(d)));
     }
-    let force = tokens
-        .iter()
-        .any(|t| t == "--force" || t == "-f" || t == "--force-with-lease");
-    if !force {
-        return None;
+    let (mut force, mut set) = (false, false);
+    let mut remote: Option<String> = None;
+    let mut words: Vec<&str> = Vec::new();
+    let mut i = 2;
+    while i < tokens.len() {
+        let a = tokens[i].as_str();
+        i += 1;
+        match a {
+            "--force" | "--force-with-lease" => force = true,
+            "--all" | "--branches" | "--tags" => set = true,
+            "--dry-run" => return None,
+            "--repo" => {
+                remote = tokens.get(i).cloned();
+                i += 1;
+            }
+            // Their value is the next word.
+            "-o" | "--push-option" | "--receive-pack" | "--exec" => i += 1,
+            _ if a.starts_with("--force-with-lease=") => force = true,
+            _ if a.starts_with("--repo=") => remote = Some(a["--repo=".len()..].to_string()),
+            _ if a.starts_with("--") => {}
+            // A cluster of short options, `-fu` among them. `-o` takes the
+            // rest of its cluster, and `-n` is a dry run.
+            _ if a.len() > 1 && a.starts_with('-') => {
+                for c in a[1..].chars() {
+                    match c {
+                        'f' => force = true,
+                        'n' => return None,
+                        'o' => break,
+                        _ => {}
+                    }
+                }
+            }
+            _ => words.push(a),
+        }
     }
-    let positional: Vec<&String> = tokens[2..].iter().filter(|t| !t.starts_with('-')).collect();
-    let remote = positional
-        .first()
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "origin".into());
-    let branch = positional
-        .get(1)
-        .map(|s| s.to_string())
-        .or_else(|| current_branch(dir))
-        .unwrap_or_else(|| "main".into());
-    Some((remote, branch))
+    let mut words = words.into_iter();
+    if let Some(named) = words.next() {
+        remote = Some(named.to_string());
+    }
+    let mut specs = 0usize;
+    while let Some(word) = words.next() {
+        specs += 1;
+        // `tag v1` is `refs/tags/v1`.
+        if word == "tag" {
+            if let Some(tag) = words.next().filter(|_| force) {
+                names.push(format!("refs/tags/{tag}"));
+            }
+            continue;
+        }
+        if !force && !word.starts_with('+') {
+            continue;
+        }
+        let spec = word.trim_start_matches('+');
+        let (from, to) = spec.split_once(':').unwrap_or((spec, spec));
+        if from.is_empty() {
+            continue; // `:old` is the deletion read above, and `:` is a set
+        }
+        if to.contains('*') {
+            set = true;
+        } else if to == "HEAD" {
+            names.extend(current_branch(dir));
+        } else {
+            let name = branch_name(to);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    let origin = |remote: Option<String>| remote.unwrap_or_else(|| "origin".into());
+    if set && (force || names.is_empty()) {
+        // `--all` forces nothing on its own.
+        return force.then(|| Forced::Set {
+            remote: origin(remote),
+        });
+    }
+    if force && specs == 0 && names.is_empty() {
+        // Nothing named: the branch this repository is on, where its own
+        // configuration pushes it.
+        if git_out(dir, &["config", "--get", "push.default"]).as_deref() == Some("matching") {
+            return Some(Forced::Set {
+                remote: origin(remote),
+            });
+        }
+        let branch = current_branch(dir).unwrap_or_else(|| "main".into());
+        let configured = git_out(
+            dir,
+            &[
+                "for-each-ref",
+                "--format=%(push:remotename)%09%(push:remoteref)",
+                &format!("refs/heads/{branch}"),
+            ],
+        );
+        let configured = configured
+            .as_deref()
+            .and_then(|l| l.split_once('\t'))
+            .filter(|(r, to)| !to.is_empty() && remote.as_deref().is_none_or(|given| given == *r));
+        match configured {
+            Some((r, to)) => {
+                remote = Some(r.to_string());
+                names.push(branch_name(to));
+            }
+            None => names.push(branch),
+        }
+    }
+    (!names.is_empty()).then(|| Forced::Names {
+        remote: origin(remote),
+        names,
+    })
 }
 
+/// A branch by its short name; a tag, or any other ref, in full.
+fn branch_name(name: &str) -> String {
+    name.strip_prefix("refs/heads/").unwrap_or(name).to_string()
+}
+
+/// git, answering in the language its messages are read in here, and never
+/// waiting at a terminal for a password nobody is there to type.
+fn git(dir: &Path) -> Command {
+    let mut c = Command::new("git");
+    c.current_dir(dir)
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "C")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    c
+}
+
+/// Pin what a remote has at `name`, a branch or a tag, before a push moves
+/// it. `Ok(None)` when the remote has nothing by that name: a first push
+/// has nothing to lose, by force or not.
 fn backup_git_ref(
     termaxa_dir: &Path,
     id: &str,
@@ -401,54 +785,131 @@ fn backup_git_ref(
     command: &str,
     dir: &Path,
     remote: &str,
-    branch: &str,
-) -> Result<BackupRecord> {
+    name: &str,
+) -> Result<Option<BackupRecord>> {
     // In the repository the push runs in: the hook's own process directory
     // is the harness's, and a `cd` or `-C` may name another repository.
-    // Best effort: refresh our view of the remote first.
-    let _ = Command::new("git")
-        .current_dir(dir)
-        .args(["fetch", remote, branch])
-        .output();
-    let sha = git_out(dir, &["rev-parse", &format!("{}/{}", remote, branch)])
-        .context("cannot resolve remote branch — is it pushed?")?;
-    let backup_branch = format!("termaxa/backup/{}", id);
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(["branch", &backup_branch, &sha])
-        .output()?;
-    if !out.status.success() {
-        bail!(
-            "git branch failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+    //
+    // A remote this repository does not have is one the push fails on.
+    let named = !remote.contains(['/', ':', '\\']) && !dir.join(remote).exists();
+    if named && !git_out(dir, &["remote"]).is_some_and(|all| all.lines().any(|r| r == remote)) {
+        return Ok(None);
     }
+    let backup_branch = format!("termaxa/backup/{id}");
+    let branch_pin = format!("refs/heads/{backup_branch}");
+    // A branch cannot hold an annotated tag, so a tag is pinned beside the
+    // stash snapshots.
+    let tag_pin = format!("refs/termaxa/backup/{id}");
+    let tries: Vec<(String, &str)> = if name.starts_with("refs/tags/") {
+        vec![(name.to_string(), &tag_pin)]
+    } else if name.starts_with("refs/") {
+        vec![(name.to_string(), &branch_pin)]
+    } else {
+        vec![
+            (format!("refs/heads/{name}"), &branch_pin),
+            (format!("refs/tags/{name}"), &tag_pin),
+        ]
+    };
+    // Never over a pin that is there: it holds what another push would
+    // have lost.
+    for pin in [&branch_pin, &tag_pin] {
+        if git_out(dir, &["rev-parse", "--verify", "--quiet", pin]).is_some() {
+            bail!("{pin} is a backup already");
+        }
+    }
+    // What the remote has now, straight into the pin.
+    let mut pinned: Option<(String, &str)> = None;
+    let mut unanswered: Option<String> = None;
+    for (full, pin) in tries {
+        let out = git(dir)
+            .args(["fetch", "--quiet", "--no-tags", "--no-prune", remote])
+            .arg(format!("{full}:{pin}"))
+            .output()?;
+        if out.status.success() {
+            pinned = Some((full, pin));
+            break;
+        }
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if !err.contains("find remote ref") {
+            unanswered = Some(err);
+            break;
+        }
+    }
+    let mut as_fetched = "";
+    if let (None, Some(err)) = (&pinned, &unanswered) {
+        // The remote did not answer. What it had when it last did is here
+        // under its remote-tracking name, or nowhere.
+        let seen = format!("refs/remotes/{remote}/{name}");
+        let kept = git(dir)
+            // Made, and never moved: the last word is what it must be now.
+            .args(["update-ref", &branch_pin, &seen, &"0".repeat(40)])
+            .output()?;
+        if !kept.status.success() {
+            bail!("{remote} did not answer: {err}");
+        }
+        as_fetched = ", as last fetched: the remote did not answer";
+        pinned = Some((format!("refs/heads/{name}"), &branch_pin));
+    }
+    let Some((full, pin)) = pinned else {
+        return Ok(None);
+    };
+    let sha = git_out(dir, &["rev-parse", "--verify", "--quiet", pin])
+        .with_context(|| format!("{pin} was not made"))?;
     let mut data = serde_json::json!({
-        "branch": backup_branch, "sha": sha, "remote": remote, "target": branch,
+        "sha": sha, "remote": remote, "target": name, "full": full, "pin": pin,
         "repo": dir.display().to_string()
     });
-    let kept = write_bundle(
-        termaxa_dir,
-        id,
-        dir,
-        &[format!("refs/heads/{backup_branch}")],
-        &mut data,
-    );
-    Ok(BackupRecord {
+    let shown = if pin == branch_pin {
+        data["branch"] = serde_json::json!(backup_branch);
+        backup_branch.as_str()
+    } else {
+        pin
+    };
+    let kept = write_bundle(termaxa_dir, id, dir, &[pin.to_string()], &mut data);
+    Ok(Some(BackupRecord {
         id: id.into(),
         ts: ts.into(),
         kind: "git-ref".into(),
         command: command.into(),
-        data,
         note: format!(
-            "{}/{} @ {} pinned to {}{}",
+            "{}/{} @ {} pinned to {}{}{}",
             remote,
-            branch,
+            name,
             &sha[..8.min(sha.len())],
-            backup_branch,
+            shown,
+            as_fetched,
             kept
         ),
-    })
+        data,
+    }))
+}
+
+/// What `remote` has at `full` now: `None` when it has nothing there.
+fn remote_tip(dir: &Path, remote: &str, full: &str) -> Result<Option<String>> {
+    let out = git(dir).args(["ls-remote", remote, full]).output()?;
+    if !out.status.success() {
+        bail!(
+            "{remote} did not answer: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .find(|(_, name)| *name == full)
+        .map(|(sha, _)| sha.to_string()))
+}
+
+/// The files `git_discard_losses` names, where they are: `None` when none
+/// of them is there, or the repository's root cannot be had.
+fn discarded_files(dir: &Path, changed: &[String]) -> Option<Vec<PathBuf>> {
+    let root = PathBuf::from(git_out(dir, &["rev-parse", "--show-toplevel"])?);
+    let there: Vec<PathBuf> = changed
+        .iter()
+        .map(|f| root.join(f))
+        .filter(|p| fs::symlink_metadata(p).is_ok())
+        .collect();
+    (!there.is_empty()).then_some(there)
 }
 
 /// Keep what pinned refs hold in the gate's own directory as well
@@ -488,7 +949,6 @@ fn write_bundle(
             let err = String::from_utf8_lossy(&out.stderr);
             // `HEAD` reaches everything the refs do.
             if err.contains("empty bundle") {
-                let _ = fs::remove_dir(&dir);
                 return Ok(None);
             }
             bail!("git bundle create failed: {}", err.trim());
@@ -551,7 +1011,7 @@ fn ensure_pinned(repo: &str, sha: &str, data: &serde_json::Value, refs: &[&str])
 
 /// What a discarding git command throws away: every uncommitted change to a
 /// tracked file in the working tree, or only the ones under some paths.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Discard {
     WholeTree,
     Paths(Vec<String>),
@@ -776,7 +1236,7 @@ fn backup_git_stash(
 // ---------------------------------------------------------------------------
 
 /// The stash entries a git command drops.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dropped {
     /// One entry, as `git stash drop` names it (`stash@{0}` when it names
     /// none).
@@ -919,18 +1379,10 @@ fn backup_git_stash_entries(
 /// truncates also empty FK dependents, so those join the dump list: the
 /// insurance must cover the same blast radius the preview measures.
 fn pg_backup_targets(command: &str) -> Option<(Vec<String>, bool)> {
-    let tokens = crate::pg::shell_tokens(command);
-    // Same test the preview and the spawn apply: the file stem must be
-    // exactly `psql`. `ends_with("psql")` insured `evilpsql` and left
-    // `psql.exe` — every Windows install — without insurance.
-    crate::pg::psql_program(&tokens)?;
-    let sql = tokens
-        .iter()
-        .position(|t| t == "-c" || t == "--command")
-        .and_then(|i| tokens.get(i + 1))?;
+    let sql = crate::pg::Call::of(command)?.sql()?;
     let mut tables = Vec::new();
     let mut any_drop = false;
-    for stmt in crate::pg::parse_destructive(sql) {
+    for stmt in crate::pg::parse_destructive(&sql) {
         match stmt {
             crate::pg::Destructive::DropTable { tables: t, .. } => {
                 any_drop = true;
@@ -960,35 +1412,39 @@ fn backup_pg(
     id: &str,
     ts: &str,
     command: &str,
-    tokens: &[String],
     tables: &[String],
     data_only: bool,
 ) -> Result<BackupRecord> {
-    let dir = backups_dir(termaxa_dir)?;
-    let file = dir.join(format!("{}-pg.sql", id));
+    // In the backup's own directory, where retention removes it with the
+    // rest. Through 0.30.0 it lay beside it and stayed when the backup was
+    // pruned.
+    let dir = backups_dir(termaxa_dir)?.join(id);
+    fs::create_dir_all(&dir)?;
+    make_private(&dir, true)?;
+    let file = dir.join("dump.sql");
 
-    // Take ONLY the connection parameters, rebuilt (see pg::connection_args).
+    // ONLY the connection parameters, rebuilt (see pg::connection_args).
     // Copying the psql argv verbatim used to void insurance silently: psql's
     // `-t` is pg_dump's `--table`, and `-X`/`-A`/`-1` are not pg_dump options,
-    // so pg_dump exited non-zero, `take` returned Err, and `hook` ignores Err.
+    // so pg_dump exited non-zero, `take` returned Err, and `hook` ignored it.
     // `psql -X -d shop -c "TRUNCATE users"` got no backup while the same
     // command without `-X` did.
-    let mut args: Vec<String> = crate::pg::connection_args(tokens);
+    let call = crate::pg::Call::of(command).context("not a psql command")?;
+    let mut dump = call.child("pg_dump").map_err(anyhow::Error::msg)?;
     for t in tables {
-        args.push("-t".into());
-        args.push(t.clone());
+        dump.args(["-t", t]);
     }
     if data_only {
-        args.push("--data-only".into());
+        dump.arg("--data-only");
     } else {
-        args.extend(["--clean", "--if-exists"].iter().map(|s| s.to_string()));
+        dump.args(["--clean", "--if-exists"]);
     }
-    args.push("-f".into());
-    args.push(file.display().to_string());
-
-    let out = Command::new("pg_dump")
-        .args(&args)
+    let out = dump
+        .arg("-w")
+        .arg("-f")
+        .arg(&file)
         .env("PGCONNECT_TIMEOUT", "5")
+        .env("LC_ALL", "C")
         .output()
         .context("pg_dump not found on PATH — cannot insure this operation")?;
     if !out.status.success() {
@@ -997,13 +1453,17 @@ fn backup_pg(
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    let conn: Vec<String> = crate::pg::connection_args(tokens);
+    make_private(&file, false)?;
+    let conn = call.connection();
     Ok(BackupRecord {
         id: id.into(),
         ts: ts.into(),
         kind: "pg-dump".into(),
         command: command.into(),
-        data: serde_json::json!({ "file": file.display().to_string(), "tables": tables, "conn": conn }),
+        data: serde_json::json!({
+            "file": file.display().to_string(), "tables": tables, "conn": conn,
+            "data_only": data_only,
+        }),
         note: format!("pg_dump {} → {}", tables.join(", "), file.display()),
     })
 }
@@ -1061,7 +1521,7 @@ fn option_overwrite_paths(tokens: &[String], cwd: Option<&Path>) -> Option<Vec<P
         .iter()
         .filter(|p| !p.is_empty())
         .filter_map(|p| resolve_in(p, cwd))
-        .filter(|p| p.is_file())
+        .flat_map(|p| crate::resolve::lost_at(tokens, p))
         .collect();
     if paths.is_empty() {
         None
@@ -1088,9 +1548,16 @@ fn all_overwrite_paths(
     let more = option_overwrite_paths(&words, operands)
         .unwrap_or_default()
         .into_iter()
-        .chain(replaced_paths(segment, operands, cwd));
+        .chain(replaced_paths(segment, operands, cwd))
+        // `tee`, `dd`, `truncate`, `sort -o` and the rest that name the file
+        // they write: previewed since v0.16, and copied since 0.30.1.
+        .chain(crate::resolve::written_over_by_name(
+            segment,
+            &crate::resolve::EvalContext::at(cwd),
+        ));
+    let mut named: HashSet<PathBuf> = paths.iter().cloned().collect();
     for p in more {
-        if !paths.contains(&p) {
+        if named.insert(p.clone()) {
             paths.push(p);
         }
     }
@@ -1104,9 +1571,13 @@ fn all_overwrite_paths(
 /// What a copy, a move or an unpacking writes over, and what an `rsync
 /// --delete` removes, that its preview reports (#12): the file it lands on,
 /// when its destination is a file, and when it lands in a directory, the
-/// files there it replaces or removes, if the delete preview's warning signs
-/// are on them (`resolve::Replacement::signs`). Past the budget none of a
+/// files there it replaces, if the delete preview's warning signs are on
+/// them (`resolve::Replacement::signs`). Past the budget none of a
 /// directory's are copied, and the preview says it is not recoverable.
+///
+/// A mirror that removes anything is copied for with no such sign (0.30.1),
+/// as `rm` is, unless a build rebuilds what is there: `rsync -a --delete
+/// tpl/ docs/` took `docs/`'s own files with no copy, and nothing said so.
 ///
 /// Until #12 a `cp` or a `mv` onto an existing file was previewed as a loss
 /// with "no backup covers this command — NOT recoverable", while the
@@ -1121,8 +1592,16 @@ fn replaced_paths(
     let root = project_root_of(cwd);
     crate::resolve::segment_replacements(segment, &ctx)
         .into_iter()
-        .filter(|r| !r.into_directory || (!r.capped && !r.signs(root.as_deref()).is_empty()))
-        .flat_map(|r| r.files.into_iter().chain(r.removed))
+        .filter(|r| !r.into_directory || !r.capped)
+        .flat_map(|r| {
+            let rebuilt =
+                crate::delete::reproducible_within(&r.destination, root.as_deref()).is_some();
+            let lost = !r.into_directory
+                || (!r.removed.is_empty() && !rebuilt)
+                || !r.signs(root.as_deref()).is_empty();
+            let all = r.files.into_iter().chain(r.removed).chain(r.moved);
+            all.filter(|_| lost).collect::<Vec<_>>()
+        })
         .collect()
 }
 
@@ -1135,6 +1614,15 @@ fn overwrite_paths_in(
         .filter(|o| o.truncates)
         .filter_map(|o| resolve_in(&o.target, cwd))
         .filter(|p| p.is_file())
+        // The shell writes through a link: until 0.30.1 the link alone was
+        // copied, and the file it leads to was gone.
+        .map(|p| {
+            if is_link(&p) {
+                p.canonicalize().unwrap_or(p)
+            } else {
+                p
+            }
+        })
         .collect();
     if paths.is_empty() {
         None
@@ -1155,28 +1643,46 @@ fn resolve_in(raw: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
-fn rm_targets_in(tokens: &[String], cwd: Option<&Path>) -> Option<Vec<PathBuf>> {
+/// The paths a delete takes. `None` when it names none that is there, or
+/// opens into more than the copy can hold (`delete::Opens::Unread`), which
+/// the preview says of it.
+fn rm_targets_in(
+    tokens: &[String],
+    cwd: Option<&Path>,
+    loose: crate::words::Loose,
+) -> Option<Vec<PathBuf>> {
     // Same head resolution the classifier and the preview use. When these
     // disagreed, a command could be CLASSIFIED destructive and take no
     // insurance - gated without a net, which is worse than missing both.
     let (head, at) = crate::delete::delete_head(tokens)?;
-    let paths: Vec<PathBuf> = tokens[at + 1..]
-        .iter()
-        .filter(|t| !crate::delete::is_flag(&head, t))
-        .filter_map(|t| {
-            let p = resolve_in(t, cwd)?;
+    let words = &tokens[at + 1..];
+    let operands = crate::delete::operands(&head, words);
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for (word, _) in words.iter().zip(operands).filter(|(_, operand)| *operand) {
+        let Some(p) = resolve_in(word, cwd) else {
+            continue;
+        };
+        let opened = crate::delete::opens(word, cwd.unwrap_or(Path::new("/")), loose);
+        let taken = match opened {
+            crate::delete::Opens::Into(opened) => opened,
+            // `rm -r 'a*'` takes the file of that name, quotes and all.
+            _ => vec![p],
+        };
+        let ends = if word.ends_with('/') { "/" } else { "" };
+        paths.extend(taken.into_iter().map(|p| {
             // #7: what is copied is what the preview counts. `rm -r link/`
             // removes what the link points to, and so may a command whose
             // handling of links is unmeasured: that is copied. `rm -r link`
-            // removes only the link, copied as one by `copy_recursive`.
-            Some(match crate::delete::link_reach(&head, t, &p) {
+            // removes only the link, copied as one by `Copier`.
+            let named = format!("{}{ends}", p.display());
+            match crate::delete::link_reach(&head, &named, &p) {
                 crate::delete::LinkReach::Through(behind)
                 | crate::delete::LinkReach::Unmeasured { behind, .. } => behind,
                 _ => p,
-            })
-        })
-        .filter(|p| p.exists())
-        .collect();
+            }
+        }));
+    }
+    paths.retain(|p| fs::symlink_metadata(p).is_ok());
     if paths.is_empty() {
         None
     } else {
@@ -1184,106 +1690,345 @@ fn rm_targets_in(tokens: &[String], cwd: Option<&Path>) -> Option<Vec<PathBuf>> 
     }
 }
 
-fn backup_files(
-    termaxa_dir: &Path,
-    id: &str,
-    ts: &str,
-    command: &str,
-    paths: &[PathBuf],
-) -> Result<BackupRecord> {
-    // The same budget the preview counts under, checked before a single
-    // byte is copied: above it the preview has already said "NOT
-    // recoverable", and a copy that then runs for minutes inside the hook -
-    // and lands on disk, uncapped - was the Jul 9 receipt (#72). Refusing
-    // here is a backup failure like any other, so `backup_failure` decides.
-    for p in paths {
-        if crate::delete::scan_budgeted(p).capped {
-            bail!("{} — {}", p.display(), crate::delete::too_large_to_copy());
-        }
-    }
-    let dir = backups_dir(termaxa_dir)?.join(id);
-    fs::create_dir_all(&dir)?;
-    let mut saved = Vec::new();
-    let mut longest = 0usize;
-    // The names taken at the top of the copy, in lower case: a
-    // case-insensitive filesystem holds one `Config.json` and `config.json`.
-    let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for p in paths {
-        let name = p
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "item".into());
-        // Each path is copied to a place of its own. Two with one name
-        // (`rm a/config.json b/config.json`) were both copied to
-        // `<id>/config.json`, the second over the first, and `rollback`
-        // put the second's content back in both places: 0.24.0 reported
-        // "2 path(s) copied" and restored `b`'s file over `a` (measured Nov
-        // 24, 2026). A name already taken goes into a numbered directory.
-        let dest = if taken.insert(name.to_lowercase()) {
-            dir.join(&name)
-        } else {
-            let mut n = 2usize;
-            while !taken.insert(n.to_string()) {
-                n += 1;
-            }
-            dir.join(n.to_string()).join(&name)
-        };
-        copy_recursive(p, &dest, &mut longest, true)?;
-        // The original modes, recorded beside the copy: the copy itself is
-        // made private, so a restore has nothing else to read them from.
-        // Max Petrusenko's field report (Oct 9, 2026): a 755 script came
-        // back from rollback without its executable bit.
-        let mut modes = serde_json::Map::new();
-        record_modes(p, Path::new(""), &mut modes);
-        saved.push(serde_json::json!({
-            "original": p.canonicalize().unwrap_or_else(|_| p.clone()).display().to_string(),
-            "saved_as": dest.display().to_string(),
-            "modes": modes,
-        }));
-    }
-    Ok(BackupRecord {
-        id: id.into(),
-        ts: ts.into(),
-        kind: "files".into(),
-        command: command.into(),
-        // `longest_path` is the length of the longest path the copy wrote,
-        // so `backups` can say when a backup exceeds Windows' 260-character
-        // limit and only `rollback` can read it (Rust writes and reads
-        // extended-length paths; Explorer and PowerShell do not walk them).
-        data: serde_json::json!({ "items": saved, "longest_path": longest }),
-        note: format!("{} path(s) copied to {}", paths.len(), dir.display()),
-    })
+/// The files a line loses, gathered from every command of it and copied
+/// aside together, each once.
+#[derive(Default)]
+struct Aside {
+    /// The commands that lose them.
+    commands: Vec<String>,
+    paths: Vec<PathBuf>,
+    rebuilt: Vec<PathBuf>,
+    /// What is in either list.
+    named: HashSet<PathBuf>,
 }
 
-/// The permission bits of `src` and everything under it, keyed by the path
-/// relative to `src` (`""` for `src` itself), as octal strings. Links are
-/// skipped: their bits are the target's. Unix only; on Windows the map
-/// stays empty and a restore keeps what the copy produced.
-fn record_modes(src: &Path, rel: &Path, out: &mut serde_json::Map<String, serde_json::Value>) {
+impl Aside {
+    fn add(&mut self, command: &str, paths: &[PathBuf], rebuilt: &[PathBuf]) {
+        if paths.is_empty() && rebuilt.is_empty() {
+            return;
+        }
+        if !self.commands.iter().any(|c| c == command) {
+            self.commands.push(command.to_string());
+        }
+        for (new, into) in [(paths, &mut self.paths), (rebuilt, &mut self.rebuilt)] {
+            for p in new {
+                if self.named.insert(p.clone()) {
+                    into.push(p.clone());
+                }
+            }
+        }
+    }
+
+    /// Copy them under one id. What could not be copied is told to `taken`,
+    /// and does not cost the rest its copy: one file nobody could read used
+    /// to leave a whole directory without one.
+    fn copy(self, termaxa_dir: &Path, line: &str, taken: &mut Taken) -> Option<BackupRecord> {
+        // The same budget the preview counts under, checked before a single
+        // byte is copied: above it the preview has already said "NOT
+        // recoverable", and a copy that then runs for minutes inside the hook -
+        // and lands on disk, uncapped - was the Jul 9 receipt (#72).
+        let (large, small): (Vec<PathBuf>, Vec<PathBuf>) =
+            self.paths.into_iter().partition(|p| too_large(p));
+        taken.too_large.extend(large.iter().map(|p| Missed {
+            what: p.display().to_string(),
+            why: crate::delete::too_large_to_copy(),
+        }));
+        // What lies in a directory copied whole is in that copy.
+        let whole: HashSet<&Path> = small.iter().map(PathBuf::as_path).collect();
+        let paths: Vec<&PathBuf> = small
+            .iter()
+            .filter(|p| {
+                !p.ancestors()
+                    .skip(1)
+                    .any(|d| whole.contains(d) && !is_link(d))
+            })
+            .collect();
+        // What a build makes again goes last, and what of it cannot be copied
+        // is no loss: `rm -rf node_modules` on a slow disk is not held for
+        // it, and does not take the time from the files that are.
+        let root = paths.first()?.parent().and_then(project_root_of);
+        let made = |p: &Path| crate::delete::reproducible_within(p, root.as_deref()).is_some();
+        let (made, own): (Vec<&PathBuf>, Vec<&PathBuf>) = paths.into_iter().partition(|p| made(p));
+        // None of them is copied, for one reason.
+        let none = |why: &str| -> Vec<Missed> {
+            own.iter()
+                .map(|p| Missed {
+                    what: p.display().to_string(),
+                    why: why.to_string(),
+                })
+                .collect()
+        };
+        let (id, ts) = match claim(termaxa_dir) {
+            Ok(claimed) => claimed,
+            Err(e) => {
+                taken.failed.extend(none(&format!("{e:#}")));
+                return None;
+            }
+        };
+        let dir = termaxa_dir.join("backups").join(&id);
+        let mut copier = Copier {
+            until: FINISH_BY.with(std::cell::Cell::get),
+            ..Copier::default()
+        };
+        let mut rebuilt: Vec<String> = self
+            .rebuilt
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        let mut items: Vec<serde_json::Value> = Vec::new();
+        // The names taken at the top of the copy, in lower case: a
+        // case-insensitive filesystem holds one `Config.json` and `config.json`.
+        let mut names: HashSet<String> = HashSet::new();
+        for (k, &p) in own.iter().chain(&made).enumerate() {
+            let name = p
+                .file_name()
+                .map(|n| n.to_os_string())
+                .unwrap_or_else(|| "item".into());
+            // Each path is copied to a place of its own. Two with one name
+            // (`rm a/config.json b/config.json`) were both copied to
+            // `<id>/config.json`, the second over the first, and `rollback`
+            // put the second's content back in both places: 0.24.0 reported
+            // "2 path(s) copied" and restored `b`'s file over `a` (measured Nov
+            // 24, 2026). A name already taken goes into a numbered directory.
+            let dest = if names.insert(name.to_string_lossy().to_lowercase()) {
+                dir.join(&name)
+            } else {
+                let mut n = 2usize;
+                while !names.insert(n.to_string()) {
+                    n += 1;
+                }
+                dir.join(n.to_string()).join(&name)
+            };
+            let missed = copier.missed.len();
+            copier.copy(p, &dest);
+            let is_made = k >= own.len();
+            if is_made && copier.stopped.take().is_some() {
+                copier.missed.truncate(missed);
+                let _ = fs::remove_dir_all(&dest);
+                rebuilt.push(p.display().to_string());
+                continue;
+            } else if is_made {
+                rebuilt.extend(copier.missed.drain(missed..).map(|m| m.what));
+            } else if copier.stopped.is_some() {
+                break;
+            }
+            if fs::symlink_metadata(&dest).is_err() {
+                continue; // nothing of it was copied, or there was nothing to copy
+            }
+            // The original modes, recorded beside the copy: the copy itself is
+            // made private, so a restore has nothing else to read them from.
+            // Max Petrusenko's field report (Oct 9, 2026): a 755 script came
+            // back from rollback without its executable bit.
+            let mut beside = Beside::default();
+            beside.record(p, Path::new(""));
+            match digest(&dest) {
+                Ok(digest) => {
+                    let mut item = serde_json::json!({
+                        "original": path_value(&place_of(p)),
+                        "saved_as": path_value(&dest),
+                        "link": is_link(&dest),
+                        "digest": digest,
+                        "modes": beside.modes,
+                    });
+                    if !beside.shared.is_empty() {
+                        item["shared"] = beside.shared.into();
+                    }
+                    items.push(item);
+                }
+                Err(e) => copier.miss(p, &format!("its copy cannot be read back: {e}")),
+            }
+        }
+        // Stopped before the end, what was copied is taken away again: the
+        // line is asked about or held, and part of what it takes is no copy
+        // of it and holds the disk, once more for every try.
+        if let Some(why) = copier.stopped {
+            let _ = fs::remove_dir_all(&dir);
+            taken.failed.extend(none(why));
+            return None;
+        }
+        let (longest, links_left) = (copier.longest, copier.links_left);
+        taken.failed.append(&mut copier.missed);
+        if items.is_empty() {
+            let _ = fs::remove_dir_all(&dir);
+            return None;
+        }
+        let mut note = format!("{} path(s) copied to {}", items.len(), dir.display());
+        if !rebuilt.is_empty() {
+            let more = match rebuilt.len().saturating_sub(3) {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            rebuilt.truncate(3);
+            note.push_str(&format!(
+                "; not copied (rebuilt by a build): {}{more}",
+                rebuilt.join(", ")
+            ));
+        }
+        if links_left > 0 {
+            note.push_str(&format!(
+                "; {links_left} link(s) left out: this system lets only an administrator make one"
+            ));
+        }
+        if let Some(missing) = taken.missing() {
+            note.push_str(&format!("; {missing}"));
+        }
+        Some(BackupRecord {
+            id,
+            ts,
+            kind: "files".into(),
+            command: match self.commands.as_slice() {
+                [one] => one.clone(),
+                _ => line.to_string(),
+            },
+            // `longest_path` is the length of the longest path the copy wrote,
+            // so `backups` can say when a backup exceeds Windows' 260-character
+            // limit and only `rollback` can read it (Rust writes and reads
+            // extended-length paths; Explorer and PowerShell do not walk them).
+            data: serde_json::json!({ "items": items, "longest_path": longest }),
+            note,
+        })
+    }
+}
+
+/// Where `p` is, with every link on the way to it resolved. A link itself is
+/// where it stands, not where it leads: through 0.30.0 it was recorded as
+/// the file it led to, and `rollback` then tried to make a link in that
+/// file's place, so a deleted link never came back (Dec 23, 2026).
+fn place_of(p: &Path) -> PathBuf {
+    if is_link(p) {
+        let dir = match p.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => Path::new("."),
+        };
+        if let (Ok(dir), Some(name)) = (dir.canonicalize(), p.file_name()) {
+            return dir.join(name);
+        }
+    }
+    p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// A path as the manifest holds it: its text, or its bytes when it has none.
+fn path_value(p: &Path) -> serde_json::Value {
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
+    if p.to_str().is_none() {
+        use std::os::unix::ffi::OsStrExt;
+        return serde_json::json!({ "bytes": p.as_os_str().as_bytes() });
+    }
+    serde_json::json!(p.display().to_string())
+}
+
+fn path_of(v: &serde_json::Value) -> Option<PathBuf> {
+    #[cfg(unix)]
+    if let Some(bytes) = v["bytes"].as_array() {
+        use std::os::unix::ffi::OsStringExt;
+        let bytes = bytes
+            .iter()
+            .map(|b| b.as_u64().and_then(|b| u8::try_from(b).ok()))
+            .collect::<Option<Vec<u8>>>()?;
+        return Some(std::ffi::OsString::from_vec(bytes).into());
+    }
+    v.as_str().map(PathBuf::from)
+}
+
+/// Which file this is, when it has another name too (a hard link): its
+/// place on the disk and when it was made, since a place is used again.
+/// `None` for a file with one name.
+#[cfg(unix)]
+fn identity(_: &Path, meta: &fs::Metadata) -> io::Result<Option<String>> {
+    use std::os::unix::fs::MetadataExt;
+    if meta.nlink() < 2 {
+        return Ok(None);
+    }
+    let made = meta
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Ok(Some(format!("{}:{}:{made}", meta.dev(), meta.ino())))
+}
+
+/// Windows counts a file's names, and the standard library reads the count
+/// without giving it out (`number_of_links` is not stable). A place on NTFS
+/// has the number of times it was used in it, so it is one file's alone.
+#[cfg(windows)]
+fn identity(p: &Path, _: &fs::Metadata) -> io::Result<Option<String>> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    /// `BY_HANDLE_FILE_INFORMATION`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Info {
+        attributes: u32,
+        made: [u32; 2],
+        read: [u32; 2],
+        written: [u32; 2],
+        volume: u32,
+        size: [u32; 2],
+        names: u32,
+        place: [u32; 2],
+    }
+    extern "system" {
+        fn GetFileInformationByHandle(file: *mut core::ffi::c_void, info: *mut Info) -> i32;
+    }
+    /// The link and not what it leads to.
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    // Opened for no access, which is what asking about a file takes: one
+    // that another program holds open answers too.
+    let file = fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(p)?;
+    let mut info = Info::default();
+    // SAFETY: the handle is open for as long as `file` is, and `info` is as
+    // long as the structure the call fills, which it does or returns 0.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let [high, low] = info.place;
+    Ok((info.names > 1).then(|| format!("{}:{high}:{low}", info.volume)))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn identity(_: &Path, _: &fs::Metadata) -> io::Result<Option<String>> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// What a copy does not hold of the files in it, keyed by the path relative
+/// to its top (`""` for the top itself).
+#[derive(Default)]
+struct Beside {
+    /// The permission bits, as octal strings. Windows has none, and a
+    /// restore there keeps what the copy produced.
+    modes: serde_json::Map<String, serde_json::Value>,
+    /// The `identity` of each file that has another name.
+    shared: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Beside {
+    /// Of `src` and everything under it. Links are skipped: their bits are
+    /// the target's.
+    fn record(&mut self, src: &Path, rel: &Path) {
         let Ok(meta) = fs::symlink_metadata(src) else {
             return;
         };
         if meta.file_type().is_symlink() {
             return;
         }
-        out.insert(
-            rel.to_string_lossy().to_string(),
-            serde_json::Value::String(format!("{:o}", meta.permissions().mode() & 0o7777)),
-        );
-        if meta.is_dir() {
-            if let Ok(entries) = fs::read_dir(src) {
-                for entry in entries.flatten() {
-                    record_modes(&entry.path(), &rel.join(entry.file_name()), out);
-                }
+        let key = rel.to_string_lossy();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bits = format!("{:o}", meta.permissions().mode() & 0o7777);
+            self.modes.insert(key.to_string(), bits.into());
+        }
+        if meta.is_file() {
+            if let Ok(Some(id)) = identity(src, &meta) {
+                self.shared.insert(key.to_string(), id.into());
+            }
+        } else if let Ok(entries) = fs::read_dir(src) {
+            for entry in entries.flatten() {
+                self.record(&entry.path(), &rel.join(entry.file_name()));
             }
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (src, rel, out);
     }
 }
 
@@ -1294,7 +2039,9 @@ fn restore_modes(root: &Path, modes: &serde_json::Map<String, serde_json::Value>
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for (rel, mode) in modes {
+        // The last first, which is what a directory holds before the
+        // directory: one that nobody may enter is closed when it is done.
+        for (rel, mode) in modes.iter().rev() {
             let Some(bits) = mode.as_str().and_then(|m| u32::from_str_radix(m, 8).ok()) else {
                 continue;
             };
@@ -1318,88 +2065,176 @@ fn restore_modes(root: &Path, modes: &serde_json::Map<String, serde_json::Value>
     }
 }
 
-/// `private` is true for the copy aside, which belongs to the record, and
-/// false for a restore, which belongs to the project again and gets its
-/// recorded modes back afterwards (`restore_modes`).
-fn copy_recursive(src: &Path, dst: &Path, longest: &mut usize, private: bool) -> Result<()> {
-    *longest = (*longest).max(dst.as_os_str().len());
-    // A link is copied as a link, never followed. The preview counts a
-    // link as one entry and does not walk into it; the copy used to branch
-    // on `is_dir()`, which follows links, so a directory holding a link into
-    // a large live tree passed the size cap as a handful of files and then
-    // copied the whole live tree behind the link - the Sep 20, 2026
-    // junction incident's mechanism, inside the insurance (found Sep 21).
-    // On restore the same rule recreates the link rather than a directory.
-    let meta =
-        fs::symlink_metadata(src).with_context(|| format!("cannot stat {}", src.display()))?;
-    if meta.file_type().is_symlink() {
-        #[cfg(unix)]
-        {
-            let target = fs::read_link(src)?;
-            std::os::unix::fs::symlink(&target, dst)
-                .with_context(|| format!("cannot recreate link {}", dst.display()))?;
+/// Why a copy given up at its end was not made (`finish_by`).
+const NO_TIME: &str = "too large to copy in the time a hook has";
+
+/// Copies trees aside, and remembers what it could not copy.
+#[derive(Default)]
+struct Copier {
+    /// The longest path written.
+    longest: usize,
+    missed: Vec<Missed>,
+    /// Links this system does not let the hook make.
+    links_left: usize,
+    /// Why nothing more is tried: the disk is full, or the time is over.
+    stopped: Option<&'static str>,
+    /// When the copying ends, finished or not (`finish_by`).
+    until: Option<Instant>,
+}
+
+thread_local! {
+    static FINISH_BY: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// The copies this thread takes from now on are given up at `at`. A hook
+/// answers inside its own time (`hook::LONGEST_HOOK`), and through 0.30.0 a
+/// file too large to be copied in it was refused in every mode, in words
+/// about a network share, with half a copy left on the disk. Given up in
+/// time it is a copy that could not be made, and is asked about or held as
+/// any other is (`context::without_a_copy`). `termaxa run`, which nothing
+/// waits for but a person, sets no end.
+pub fn finish_by(at: Instant) {
+    FINISH_BY.with(|f| f.set(Some(at)));
+}
+
+/// `fs::copy`, given up at `until`. A file larger than a piece is copied
+/// piece by piece, which on Linux still clones it where the disk can
+/// (`copy_file_range`); on macOS a file on the same disk is cloned whole
+/// and at once.
+fn copy_file(src: &Path, dst: &Path, until: Option<Instant>) -> io::Result<()> {
+    const PIECE: u64 = 16 << 20;
+    let whole = fs::metadata(src)?.len() <= PIECE || cloned_whole(src, dst);
+    let Some(until) = until.filter(|_| !whole) else {
+        return fs::copy(src, dst).map(|_| ());
+    };
+    let mut from = fs::File::open(src)?;
+    let mut to = fs::File::create(dst)?;
+    while Instant::now() < until {
+        if io::copy(&mut (&mut from).take(PIECE), &mut to)? == 0 {
+            return Ok(());
         }
-        // On Windows a junction or symlink needs a privilege the hook may
-        // not have; it is left out of the copy rather than followed, which
-        // is the safe side: nothing behind it is touched or duplicated.
-        return Ok(());
     }
-    if meta.is_dir() {
-        fs::create_dir_all(dst)?;
-        if private {
-            make_private(dst, true)?;
+    Err(io::ErrorKind::TimedOut.into())
+}
+
+#[cfg(target_os = "macos")]
+fn cloned_whole(src: &Path, dst: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let disk = |p: &Path| fs::metadata(p).ok().map(|m| m.dev());
+    disk(src).is_some() && disk(src) == dst.parent().and_then(disk)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn cloned_whole(_: &Path, _: &Path) -> bool {
+    false
+}
+
+impl Copier {
+    fn miss(&mut self, src: &Path, why: &str) {
+        self.missed.push(Missed {
+            what: src.display().to_string(),
+            why: why.to_string(),
+        });
+    }
+
+    /// Copy `src` and what is under it to `dst`, made private: the copy
+    /// belongs to the record (`make_private`).
+    fn copy(&mut self, src: &Path, dst: &Path) {
+        if self.until.is_some_and(|until| Instant::now() >= until) {
+            self.stopped.get_or_insert(NO_TIME);
         }
-        for entry in fs::read_dir(src)? {
-            let entry = entry?;
-            copy_recursive(
-                &entry.path(),
-                &dst.join(entry.file_name()),
-                longest,
-                private,
-            )?;
+        if let Some(why) = self.stopped {
+            return self.miss(src, why);
         }
-    } else {
-        // Only a regular file is copied. `fs::copy` on a FIFO opens it for
-        // reading and blocks until a writer appears - inside a hook, that is
-        // a harness waiting forever on a backup of a build directory that
-        // happened to hold a named pipe. A socket or a device fails the same
-        // check `fs::copy` would apply, one open() earlier. The failure is
-        // reported like any other: the command proceeds or is refused by
-        // `backup_failure`.
-        let kind = fs::metadata(src)
-            .with_context(|| format!("cannot stat {}", src.display()))?
-            .file_type();
-        if !kind.is_file() {
-            bail!(
-                "{} is not a regular file (a pipe, socket or device cannot be copied)",
-                src.display()
-            );
-        }
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
-            if private {
-                make_private(parent, true)?;
+        self.longest = self.longest.max(dst.as_os_str().len());
+        let done = fs::symlink_metadata(src).and_then(|meta| {
+            // A link is copied as a link, never followed. The preview counts a
+            // link as one entry and does not walk into it; the copy used to branch
+            // on `is_dir()`, which follows links, so a directory holding a link into
+            // a large live tree passed the size cap as a handful of files and then
+            // copied the whole live tree behind the link - the Sep 20, 2026
+            // junction incident's mechanism, inside the insurance (found Sep 21).
+            // On restore the same rule recreates the link rather than a directory.
+            if meta.file_type().is_symlink() {
+                self.copy_link(src, dst)
+            } else if meta.is_dir() {
+                fs::create_dir_all(dst)?;
+                make_private(dst, true)?;
+                for entry in fs::read_dir(src)? {
+                    let entry = entry?;
+                    self.copy(&entry.path(), &dst.join(entry.file_name()));
+                    if self.stopped.is_some() {
+                        break;
+                    }
+                }
+                Ok(())
+            } else if meta.is_file() {
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                    make_private(parent, true)?;
+                }
+                // `fs::copy` PRESERVES the source's permission bits, so a
+                // world-readable file stays world-readable once copied aside. That is
+                // the wrong default for a backup: the copy lives in the state
+                // directory and is the record's private property, whatever the
+                // original was. Set after the copy because `fs::copy` writes the mode
+                // itself.
+                let copied =
+                    copy_file(src, dst, self.until).and_then(|()| make_private(dst, false));
+                if copied.is_err() {
+                    // Half a file is not a copy of it.
+                    let _ = fs::remove_file(dst);
+                }
+                copied
+            } else {
+                // A pipe, a socket or a device: nothing in it to lose, and
+                // opening a FIFO blocks until a writer appears - inside a hook,
+                // that is a harness waiting forever on a backup of a build
+                // directory that happened to hold a named pipe. Until 0.30.1
+                // one of them failed the copy of all the rest.
+                Ok(())
+            }
+        });
+        match done {
+            Ok(()) => {}
+            // Gone since it was listed: nothing of it is left to lose.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(src).is_err() => {
+            }
+            Err(e) => {
+                self.stopped = match e.kind() {
+                    io::ErrorKind::StorageFull => Some("the disk is full"),
+                    io::ErrorKind::TimedOut => Some(NO_TIME),
+                    _ => None,
+                };
+                let why = self.stopped.map_or_else(|| e.to_string(), String::from);
+                self.miss(src, &why);
             }
         }
-        fs::copy(src, dst)?;
-        // `fs::copy` PRESERVES the source's permission bits, so a
-        // world-readable file stays world-readable once copied aside. That is
-        // the wrong default for a backup: the copy lives in the state
-        // directory and is the record's private property, whatever the
-        // original was. Set after the copy because `fs::copy` writes the mode
-        // itself. A restore copies the other way and is not made private:
-        // the file is the project's again.
-        if private {
-            make_private(dst, false)?;
-        }
     }
-    Ok(())
+
+    #[cfg(unix)]
+    fn copy_link(&mut self, src: &Path, dst: &Path) -> io::Result<()> {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        std::os::unix::fs::symlink(fs::read_link(src)?, dst)
+    }
+
+    /// On Windows a junction or symlink needs a privilege the hook may
+    /// not have; it is left out of the copy rather than followed, which
+    /// is the safe side: nothing behind it is touched or duplicated. The
+    /// record's note says how many were (0.30.1).
+    #[cfg(not(unix))]
+    fn copy_link(&mut self, _: &Path, _: &Path) -> io::Result<()> {
+        self.links_left += 1;
+        Ok(())
+    }
 }
 
 /// `0600` for a file, `0700` for a directory. No-op on Windows, which has a
 /// different permission model that this cannot express - see SECURITY.md for
 /// what that means for the Windows boundary story.
-fn make_private(path: &Path, is_dir: bool) -> Result<()> {
+fn make_private(path: &Path, is_dir: bool) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1412,6 +2247,96 @@ fn make_private(path: &Path, is_dir: bool) -> Result<()> {
         let _ = (path, is_dir);
     }
     Ok(())
+}
+
+/// What a copy holds, in one value: every entry's place below it, its kind,
+/// and a file's content. `rollback` works it out again before it puts
+/// anything back: through 0.30.0 a copy somebody had written over was put
+/// back as if it were the file (Dec 23, 2026).
+///
+/// Quick rather than cryptographic, because a hook waits for it and what it
+/// tells is damage. Whoever can write the copy can write its record too, and
+/// what keeps both from an agent is where they are kept. A file of more than
+/// `SUMMED` is summed by its length and as much of it in pieces from end to
+/// end: read whole, a file of 3 GB took the hook from 1.4 seconds to 5.1.
+fn digest(root: &Path) -> io::Result<String> {
+    const SUMMED: u64 = 16 << 20;
+    const PIECES: u64 = 64;
+    fn walk(at: &Path, below: &Path, sum: &mut Sum) -> io::Result<()> {
+        let meta = fs::symlink_metadata(at)?;
+        sum.add(below.to_string_lossy().as_bytes());
+        if meta.file_type().is_symlink() {
+            sum.add(b"link");
+            sum.add(fs::read_link(at)?.to_string_lossy().as_bytes());
+        } else if meta.is_dir() {
+            sum.add(b"directory");
+            let mut names: Vec<_> = fs::read_dir(at)?
+                .map(|e| e.map(|e| e.file_name()))
+                .collect::<io::Result<_>>()?;
+            names.sort();
+            for name in names {
+                walk(&at.join(&name), &below.join(&name), sum)?;
+            }
+        } else {
+            sum.add(b"file");
+            let mut file = fs::File::open(at)?;
+            if meta.len() > SUMMED {
+                sum.add(&meta.len().to_le_bytes());
+                let mut piece = vec![0u8; (SUMMED / PIECES) as usize];
+                let last = meta.len() - piece.len() as u64;
+                for k in 0..PIECES {
+                    file.seek(io::SeekFrom::Start(last / (PIECES - 1) * k))?;
+                    file.read_exact(&mut piece)?;
+                    sum.add(&piece);
+                }
+                file.seek(io::SeekFrom::Start(last))?;
+                file.read_exact(&mut piece)?;
+                sum.add(&piece);
+                return Ok(());
+            }
+            let mut buf = vec![0u8; 1 << 16];
+            loop {
+                let mut n = 0;
+                // Whole buffers, so the same content is read in the same
+                // pieces whatever a single read returns.
+                while n < buf.len() {
+                    match file.read(&mut buf[n..])? {
+                        0 => break,
+                        got => n += got,
+                    }
+                }
+                sum.add(&buf[..n]);
+                if n < buf.len() {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut sum = Sum(0xcbf2_9ce4_8422_2325);
+    walk(root, Path::new(""), &mut sum)?;
+    Ok(format!("{:016x}", sum.0))
+}
+
+/// FNV-1a over eight bytes at a time. Each step is one-to-one in the word it
+/// takes, so a change to one word always changes the result.
+struct Sum(u64);
+
+impl Sum {
+    fn add(&mut self, bytes: &[u8]) {
+        let mut step = |word: u64| {
+            self.0 = (self.0 ^ word).wrapping_mul(0x0000_0100_0000_01b3);
+            self.0 ^= self.0 >> 32;
+        };
+        let (words, rest) = bytes.as_chunks::<8>();
+        for w in words {
+            step(u64::from_le_bytes(*w));
+        }
+        let mut last = [0u8; 8];
+        last[..rest.len()].copy_from_slice(rest);
+        step(u64::from_le_bytes(last));
+        step(bytes.len() as u64);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1430,7 +2355,7 @@ fn append_manifest(termaxa_dir: &Path, record: &BackupRecord) -> Result<()> {
         .create(true)
         .append(true)
         .open(path)?;
-    writeln!(f, "{}", serde_json::to_string(record)?)?;
+    crate::audit::add_line(&mut f, &serde_json::to_string(record)?)?;
     Ok(())
 }
 
@@ -1439,16 +2364,23 @@ pub fn list(termaxa_dir: &Path) -> Result<Vec<BackupRecord>> {
     if !path.exists() {
         return Ok(Vec::new());
     }
+    // Several records on one line are several records: two hooks that wrote
+    // at one moment left some that way (`audit::add_line`).
     Ok(fs::read_to_string(path)?
         .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
+        .flat_map(|l| {
+            serde_json::Deserializer::from_str(l)
+                .into_iter()
+                .map_while(Result::ok)
+                .collect::<Vec<BackupRecord>>()
+        })
         .collect())
 }
 
 /// The ids of backups a prune record says were removed. The manifest stays
 /// append-only: a prune is one more record, of kind `prune`, and this is
 /// how the listing and `restore` know what is gone.
-pub fn pruned_ids(records: &[BackupRecord]) -> std::collections::HashSet<String> {
+pub fn pruned_ids(records: &[BackupRecord]) -> HashSet<String> {
     records
         .iter()
         .filter(|r| r.kind == "prune")
@@ -1506,10 +2438,21 @@ pub fn prune(
     let remaining = eligible.len() - take_n;
     let mut removed = Vec::new();
     for r in eligible.into_iter().take(take_n) {
-        let dir = backups_dir(termaxa_dir)?.join(&r.id);
-        if dir.exists() {
-            fs::remove_dir_all(&dir).with_context(|| format!("cannot remove {}", dir.display()))?;
+        let backups = backups_dir(termaxa_dir)?;
+        let parts = r.data["parts"].as_array().into_iter().flatten();
+        // A pinned ref's bundle outlives the rest, as it does on its own.
+        let parts = parts
+            .filter(|p| p["kind"] != "git-ref")
+            .filter_map(|p| p["id"].as_str());
+        for id in std::iter::once(r.id.as_str()).chain(parts) {
+            let dir = backups.join(id);
+            if dir.exists() {
+                fs::remove_dir_all(&dir)
+                    .with_context(|| format!("cannot remove {}", dir.display()))?;
+            }
         }
+        // Where a dump was kept through 0.30.0, and left when it was pruned.
+        let _ = fs::remove_file(backups.join(format!("{}-pg.sql", r.id)));
         removed.push(r.id.clone());
     }
     if !removed.is_empty() {
@@ -1540,6 +2483,16 @@ pub fn prune(
 
 /// Restore a backup by id. `confirm` is the caller's y/N gate result —
 /// restores are writes and get the same respect as any other write.
+///
+/// A restore makes nothing worse. The copy is looked at before anything is
+/// touched; what is there now and would be written over becomes a backup of
+/// its own first, or nothing is put back; a link that stands where a file
+/// was is taken away, never written through; and what was put back is
+/// compared with the copy before it is called restored. Through 0.30.0 it
+/// copied the copy over whatever was at the path (all measured Dec 23,
+/// 2026): after `ln -sf app.py notes.md`, rolling the notes back wrote them
+/// over `app.py`, a link to `~/.ssh/authorized_keys` in their place took
+/// them there, a file written since was gone, and each said "✓ restored".
 pub fn restore(termaxa_dir: &Path, id: &str) -> Result<String> {
     let records = list(termaxa_dir)?;
     if pruned_ids(&records).contains(id) {
@@ -1552,37 +2505,34 @@ pub fn restore(termaxa_dir: &Path, id: &str) -> Result<String> {
         .into_iter()
         .find(|r| r.id == id)
         .with_context(|| format!("no backup with id `{}` — see `termaxa backups`", id))?;
+    restore_record(termaxa_dir, &record)
+}
 
+fn restore_record(termaxa_dir: &Path, record: &BackupRecord) -> Result<String> {
     match record.kind.as_str() {
-        "git-ref" => {
-            let sha = record.data["sha"].as_str().context("bad record")?;
-            let remote = record.data["remote"].as_str().context("bad record")?;
-            let target = record.data["target"].as_str().context("bad record")?;
-            let refspec = format!("{}:refs/heads/{}", sha, target);
-            // From the repository the pin was taken in. Records written
-            // before the repository was recorded push from here, as they
-            // always did.
-            let mut push = Command::new("git");
-            if let Some(repo) = record.data["repo"].as_str() {
-                push.current_dir(repo);
-                if let Some(branch) = record.data["branch"].as_str() {
-                    ensure_pinned(repo, sha, &record.data, &[&format!("refs/heads/{branch}")])?;
+        "several" => {
+            let parts: Vec<BackupRecord> =
+                serde_json::from_value(record.data["parts"].clone()).context("bad record")?;
+            // From the line's last command back to its first. One that
+            // cannot be undone does not keep the others from it.
+            let (mut said, mut failed) = (Vec::new(), Vec::new());
+            for part in parts.iter().rev() {
+                match restore_record(termaxa_dir, part) {
+                    Ok(m) => said.push(m),
+                    Err(e) => failed.push(format!("`{}`: {e:#}", part.command)),
                 }
             }
-            let out = push.args(["push", "--force", remote, &refspec]).output()?;
-            if !out.status.success() {
-                bail!(
-                    "restore push failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
+            if failed.is_empty() {
+                return Ok(said.join("; "));
             }
-            Ok(format!(
-                "{}/{} restored to {}",
-                remote,
-                target,
-                &sha[..8.min(sha.len())]
-            ))
+            let done = if said.is_empty() {
+                String::new()
+            } else {
+                format!(" ({} was)", said.join("; "))
+            };
+            bail!("not undone: {}{done}", failed.join("; "))
         }
+        "git-ref" => restore_git_ref(termaxa_dir, record),
         "git-stash" => {
             let sha = record.data["sha"].as_str().context("bad record")?;
             let repo = record.data["repo"].as_str().context("bad record")?;
@@ -1594,7 +2544,8 @@ pub fn restore(termaxa_dir: &Path, id: &str) -> Result<String> {
                 ensure_pinned(repo, sha, &record.data, &[reference])?;
             }
             // `--index` also restores what was staged; if the index refuses,
-            // the text still comes back without it.
+            // the text still comes back without it. Git itself refuses to
+            // write over a change made since.
             let apply = |index: bool| {
                 let mut args = vec!["stash", "apply"];
                 if index {
@@ -1645,48 +2596,576 @@ pub fn restore(termaxa_dir: &Path, id: &str) -> Result<String> {
                 if entries.len() == 1 { "y" } else { "ies" }
             ))
         }
-        "pg-dump" => {
-            let file = record.data["file"].as_str().context("bad record")?;
-            // Derive the connection from the ORIGINAL command every time,
-            // through the same allowlist used to take the backup. Two reasons:
-            // the stored `conn` of a pre-0.14.1 record is the user's raw argv,
-            // which would carry `-f`/`-o` into this psql call; and indexing
-            // conn[0]/conn[1..] panicked on an empty array.
-            let tokens = crate::pg::shell_tokens(&record.command);
-            let prog = crate::pg::psql_program(&tokens).unwrap_or_else(|| "psql".to_string());
-            let mut args: Vec<String> = crate::pg::connection_args(&tokens);
-            args.extend(
-                ["-w", "-X", "-v", "ON_ERROR_STOP=1", "-f"]
-                    .iter()
-                    .map(|s| s.to_string()),
-            );
-            args.push(file.to_string());
-            let out = Command::new(&prog).args(&args).output()?;
-            if !out.status.success() {
-                bail!(
-                    "psql restore failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
-            Ok(format!("restored from {}", file))
-        }
-        "files" => {
-            let items = record.data["items"].as_array().context("bad record")?;
-            let mut n = 0;
-            for item in items {
-                let original = PathBuf::from(item["original"].as_str().context("bad record")?);
-                let saved = PathBuf::from(item["saved_as"].as_str().context("bad record")?);
-                let mut longest = 0usize;
-                copy_recursive(&saved, &original, &mut longest, false)?;
-                if let Some(modes) = item["modes"].as_object() {
-                    restore_modes(&original, modes);
-                }
-                n += 1;
-            }
-            Ok(format!("{} path(s) restored to original locations", n))
-        }
+        "pg-dump" => restore_pg(termaxa_dir, record),
+        "files" => restore_files(termaxa_dir, record),
         other => bail!("unknown backup kind `{}`", other),
     }
+}
+
+/// What a restore keeps before it writes, and how the person is told.
+fn kept_as(kept: &Option<String>) -> String {
+    match kept {
+        Some(id) => {
+            format!("; what was there is backup {id}, and `termaxa rollback {id}` puts it back")
+        }
+        None => String::new(),
+    }
+}
+
+/// Push a pinned ref back. What the remote has at that name now is pinned
+/// first, and the push goes through only while it still has it.
+fn restore_git_ref(termaxa_dir: &Path, record: &BackupRecord) -> Result<String> {
+    let sha = record.data["sha"].as_str().context("bad record")?;
+    let remote = record.data["remote"].as_str().context("bad record")?;
+    let target = record.data["target"].as_str().context("bad record")?;
+    let full = match record.data["full"].as_str() {
+        Some(full) => full.to_string(),
+        None => format!("refs/heads/{target}"),
+    };
+    // From the repository the pin was taken in. Records written before the
+    // repository was recorded push from here, as they always did.
+    let repo = record.data["repo"].as_str().unwrap_or(".");
+    let dir = Path::new(repo);
+    let pin = record.data["pin"]
+        .as_str()
+        .map(String::from)
+        .or_else(|| Some(format!("refs/heads/{}", record.data["branch"].as_str()?)));
+    if let Some(pin) = &pin {
+        ensure_pinned(repo, sha, &record.data, &[pin])?;
+    }
+    let short = &sha[..8.min(sha.len())];
+    let there = remote_tip(dir, remote, &full)?;
+    if there.as_deref() == Some(sha) {
+        return Ok(format!("{remote}/{target} is at {short} already"));
+    }
+    let mut kept = None;
+    if there.is_some() {
+        let subject = format!("termaxa rollback {}", record.id);
+        let present = claim(termaxa_dir).and_then(|(id, ts)| {
+            backup_git_ref(termaxa_dir, &id, &ts, &subject, dir, remote, &full)
+        });
+        let present = present
+            .and_then(|r| r.context("it moved while it was read"))
+            .and_then(|r| append_manifest(termaxa_dir, &r).map(|()| r))
+            .with_context(|| {
+                format!("nothing was pushed: what {remote}/{target} has now could not be kept")
+            })?;
+        kept = Some(present.id);
+    }
+    let out = git(dir)
+        .arg("push")
+        .arg(format!(
+            "--force-with-lease={full}:{}",
+            there.as_deref().unwrap_or("")
+        ))
+        .args([remote, &format!("{sha}:{full}")])
+        .output()?;
+    if !out.status.success() {
+        bail!(
+            "restore push failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(format!(
+        "{remote}/{target} restored to {short}{}",
+        kept_as(&kept)
+    ))
+}
+
+/// Replay a dump. A dump of rows puts back the ones that are missing and
+/// leaves the rest as they are now (`merge_script`); a dump of whole tables
+/// drops each before it makes it again, so a table that is there now is
+/// dumped first. Either way in one transaction: all of it, or none.
+fn restore_pg(termaxa_dir: &Path, record: &BackupRecord) -> Result<String> {
+    let file = PathBuf::from(record.data["file"].as_str().context("bad record")?);
+    if !file.is_file() {
+        bail!("nothing was changed: the dump {} is gone", file.display());
+    }
+    // Derive the connection from the ORIGINAL command every time,
+    // through the same allowlist used to take the backup. Two reasons:
+    // the stored `conn` of a pre-0.14.1 record is the user's raw argv,
+    // which would carry `-f`/`-o` into this psql call; and indexing
+    // conn[0]/conn[1..] panicked on an empty array.
+    let call = crate::pg::Call::of(&record.command).context("bad record")?;
+    let mut psql = call
+        .child("psql")
+        .map_err(|why| anyhow::anyhow!("nothing was changed: {why}"))?;
+    let data_only = record.data["data_only"].as_bool().unwrap_or_else(|| {
+        pg_backup_targets(&record.command).is_some_and(|(_, data_only)| data_only)
+    });
+    let mut script = file.clone();
+    let mut kept = None;
+    if data_only {
+        script = file.with_extension("restore.sql");
+        merge_script(&file, &script).with_context(|| {
+            format!(
+                "nothing was changed: cannot read the dump {}",
+                file.display()
+            )
+        })?;
+        make_private(&script, false)?;
+    } else {
+        let tables: Vec<String> = record.data["tables"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|t| t.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let present = claim(termaxa_dir).and_then(|(id, ts)| {
+            let mut r = backup_pg(termaxa_dir, &id, &ts, &record.command, &tables, false)?;
+            r.note = format!(
+                "what was there before the rollback of {}: {}",
+                record.id, r.note
+            );
+            append_manifest(termaxa_dir, &r)?;
+            Ok(r.id)
+        });
+        match present {
+            Ok(id) => kept = Some(id),
+            // Dropped, and not made again since: nothing is there to keep.
+            Err(e) if e.to_string().contains("no matching tables") => {}
+            Err(e) => bail!("nothing was changed: what is there now could not be kept: {e:#}"),
+        }
+    }
+    let out = psql
+        .args(["-w", "-X", "--single-transaction"])
+        .args(["-v", "ON_ERROR_STOP=1", "-f"])
+        .arg(&script)
+        .output();
+    if script != file {
+        let _ = fs::remove_file(&script);
+    }
+    let out = out?;
+    if !out.status.success() {
+        bail!(
+            "psql restore failed, and nothing was changed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    if data_only {
+        let rows: u64 = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.strip_prefix("INSERT 0 ")?.trim().parse::<u64>().ok())
+            .sum();
+        return Ok(format!(
+            "{rows} row(s) put back from {}; the rows that were there were left as they are",
+            file.display()
+        ));
+    }
+    Ok(format!(
+        "restored from {}{}",
+        file.display(),
+        kept_as(&kept)
+    ))
+}
+
+/// Turn a dump of rows into one that puts back only what is missing. Each
+/// `COPY` goes into a table of its own for the length of the transaction,
+/// and from there the rows the real table does not have, counted, so two
+/// equal rows are two; a row whose key is taken by a newer one stays out. A
+/// sequence is moved forward and never back. Every name the script makes
+/// begins `termaxa_`: a row is compared by its table's alias, and an alias a
+/// column shares is the column.
+///
+/// Replayed as it is, a dump taken before `DELETE FROM users WHERE id = 2`
+/// stopped at the first row still there when the table has a key, and
+/// without one added every other row a second time and said "✓ restored"
+/// (0.30.0, Dec 23, 2026).
+fn merge_script(dump: &Path, script: &Path) -> io::Result<()> {
+    use std::io::BufRead;
+    let mut from = io::BufReader::new(fs::File::open(dump)?);
+    let mut to = io::BufWriter::new(fs::File::create(script)?);
+    let mut line: Vec<u8> = Vec::new();
+    let mut tables = 0usize;
+    // Past a `COPY`, until its `\.`: rows, whatever they look like.
+    let mut rows_of: Option<(String, String)> = None;
+    loop {
+        line.clear();
+        if from.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if let Some((table, columns)) = &rows_of {
+            to.write_all(&line)?;
+            if line.trim_ascii_end() == b"\\." {
+                let was = format!("pg_temp.termaxa_was_{tables}");
+                writeln!(
+                    to,
+                    "INSERT INTO {table} ({columns}) OVERRIDING SYSTEM VALUE \
+                     SELECT {columns} FROM (SELECT termaxa_a.*, \
+                     termaxa_a::pg_catalog.text AS termaxa_row, \
+                     pg_catalog.row_number() OVER (PARTITION BY termaxa_a::pg_catalog.text) \
+                     AS termaxa_nth FROM {was} termaxa_a) termaxa_was WHERE NOT EXISTS \
+                     (SELECT 1 FROM (SELECT termaxa_b::pg_catalog.text AS termaxa_row, \
+                     pg_catalog.row_number() OVER (PARTITION BY termaxa_b::pg_catalog.text) \
+                     AS termaxa_nth FROM (SELECT {columns} FROM {table}) termaxa_b) termaxa_now \
+                     WHERE termaxa_now.termaxa_row = termaxa_was.termaxa_row \
+                     AND termaxa_now.termaxa_nth = termaxa_was.termaxa_nth) \
+                     ON CONFLICT DO NOTHING;"
+                )?;
+                rows_of = None;
+            }
+            continue;
+        }
+        let text = String::from_utf8_lossy(&line);
+        if let Some((table, columns)) = copied_into(text.trim_end()) {
+            tables += 1;
+            writeln!(
+                to,
+                "CREATE TEMPORARY TABLE termaxa_was_{tables} ON COMMIT DROP AS \
+                 SELECT {columns} FROM {table} WITH NO DATA;"
+            )?;
+            writeln!(
+                to,
+                "COPY pg_temp.termaxa_was_{tables} ({columns}) FROM stdin;"
+            )?;
+            rows_of = Some((table, columns));
+        } else if let Some((sequence, value, called)) = sequence_set(text.trim_end()) {
+            writeln!(
+                to,
+                "SELECT pg_catalog.setval('{sequence}', {value}, {called}) FROM {} \
+                 WHERE last_value < {value};",
+                sequence.replace("''", "'")
+            )?;
+        } else {
+            to.write_all(&line)?;
+        }
+    }
+    to.flush()
+}
+
+/// `COPY public.users (id, email) FROM stdin;` as `pg_dump` writes it: the
+/// table and its columns.
+fn copied_into(line: &str) -> Option<(String, String)> {
+    let rest = line.strip_prefix("COPY ")?.strip_suffix(") FROM stdin;")?;
+    // The first bracket outside quotes: a table may be called "a (b)".
+    let mut quoted = false;
+    let at = rest.char_indices().find_map(|(i, c)| {
+        if c == '"' {
+            quoted = !quoted;
+        }
+        (c == '(' && !quoted).then_some(i)
+    })?;
+    Some((
+        rest[..at].trim_end().to_string(),
+        rest[at + 1..].to_string(),
+    ))
+}
+
+/// `SELECT pg_catalog.setval('public.users_id_seq', 3, true);` as `pg_dump`
+/// writes it: the sequence, as it stands between the quotes, its value, and
+/// whether that value was given out.
+fn sequence_set(line: &str) -> Option<(&str, &str, &str)> {
+    let rest = line
+        .strip_prefix("SELECT pg_catalog.setval('")?
+        .strip_suffix(");")?;
+    let (rest, called) = rest.rsplit_once(", ")?;
+    let (sequence, value) = rest.rsplit_once("', ")?;
+    (value.parse::<i64>().is_ok() && matches!(called, "true" | "false"))
+        .then_some((sequence, value, called))
+}
+
+/// One path of a files backup.
+struct Item {
+    original: PathBuf,
+    saved: PathBuf,
+    modes: serde_json::Map<String, serde_json::Value>,
+    /// Which files in it had another name too (`identity`).
+    shared: serde_json::Map<String, serde_json::Value>,
+}
+
+fn restore_files(termaxa_dir: &Path, record: &BackupRecord) -> Result<String> {
+    let mut items: Vec<Item> = Vec::new();
+    for item in record.data["items"].as_array().context("bad record")? {
+        let original = path_of(&item["original"]).context("bad record")?;
+        let saved = path_of(&item["saved_as"]).context("bad record")?;
+        if fs::symlink_metadata(&saved).is_err() {
+            bail!(
+                "nothing was put back: the copy of {} is gone from {}",
+                original.display(),
+                saved.display()
+            );
+        }
+        // Backups made before 0.30.1 have no digest, and are taken as they are.
+        if let Some(was) = item["digest"].as_str() {
+            let now = digest(&saved).with_context(|| {
+                format!(
+                    "nothing was put back: the copy of {} cannot be read",
+                    original.display()
+                )
+            })?;
+            if now != was {
+                bail!(
+                    "nothing was put back: the copy of {} in {} is not what was saved — it was \
+                     changed or damaged since",
+                    original.display(),
+                    saved.display()
+                );
+            }
+        }
+        if is_link(&saved) && item["link"].as_bool() != Some(true) {
+            bail!(
+                "nothing was put back: {} was a link to {}, and a backup made before 0.30.1 does \
+                 not say where it stood. Make the link again with `ln -s`",
+                saved.file_name().unwrap_or_default().to_string_lossy(),
+                original.display()
+            );
+        }
+        if let Some(link) = original.ancestors().skip(1).find(|a| is_link(a)) {
+            bail!(
+                "nothing was put back: {} is a link now, and {} would be written where it leads. \
+                 Take the link away, and roll back again",
+                link.display(),
+                original.display()
+            );
+        }
+        let stands = |a: &&Path| fs::metadata(a).is_ok_and(|m| !m.is_dir());
+        if let Some(file) = original.ancestors().skip(1).find(stands) {
+            bail!(
+                "nothing was put back: {} is a file now, and {} goes in a directory of that \
+                 name. Move the file away, and roll back again",
+                file.display(),
+                original.display()
+            );
+        }
+        items.push(Item {
+            original,
+            saved,
+            modes: item["modes"].as_object().cloned().unwrap_or_default(),
+            shared: item["shared"].as_object().cloned().unwrap_or_default(),
+        });
+    }
+
+    // What stands where they go and is not what they hold is somebody's
+    // work too, and is kept first or nothing is touched.
+    let mut present: Vec<PathBuf> = Vec::new();
+    for i in &items {
+        differing(&i.saved, &i.original, &mut present).with_context(|| {
+            format!(
+                "nothing was put back: what is at {} now cannot be read",
+                i.original.display()
+            )
+        })?;
+    }
+    let mut kept = None;
+    if !present.is_empty() {
+        let subject = format!("termaxa rollback {}", record.id);
+        let taken = take_target(termaxa_dir, &subject, &present);
+        if let Some(missing) = taken.missing() {
+            bail!("nothing was put back: {missing}, and what is there now would be lost");
+        }
+        kept = taken.record.map(|r| r.id);
+    }
+    // Windows gives no copy of a link (`Copier::copy_link`), so where one
+    // led that stood there is said.
+    let led: String = present
+        .iter()
+        .filter(|_| cfg!(windows))
+        .filter_map(|p| Some((p, fs::read_link(p).ok()?)))
+        .map(|(p, to)| format!("; {} was a link to {}", p.display(), to.display()))
+        .collect();
+
+    for i in &items {
+        put_back(&i.saved, &i.original, Path::new(""), &i.shared).with_context(|| {
+            format!(
+                "{} was not put back whole, and its copy is still in {}{}",
+                i.original.display(),
+                i.saved.display(),
+                kept_as(&kept)
+            )
+        })?;
+        restore_modes(&i.original, &i.modes);
+    }
+    for i in &items {
+        let mut left = Vec::new();
+        let _ = differing(&i.saved, &i.original, &mut left);
+        let missing = fs::symlink_metadata(&i.original).is_err() && !is_link(&i.saved);
+        if let Some(p) = left.first().or(missing.then_some(&i.original)) {
+            bail!(
+                "{} is not what its copy in {} holds, after the restore{}",
+                p.display(),
+                i.saved.display(),
+                kept_as(&kept)
+            );
+        }
+    }
+    Ok(format!(
+        "{} path(s) restored to original locations{}{led}",
+        items.len(),
+        kept_as(&kept)
+    ))
+}
+
+/// What stands at `dest`, and under it, that is not what the copy holds
+/// there: what putting the copy back writes over or takes out of the way.
+fn differing(saved: &Path, dest: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    let there = match fs::symlink_metadata(dest) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        // Under something that is not a directory now, which is itself
+        // among what differs.
+        Err(e) if e.kind() == io::ErrorKind::NotADirectory => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let was = fs::symlink_metadata(saved)?;
+    let same = if was.file_type().is_symlink() {
+        there.file_type().is_symlink() && fs::read_link(saved)? == fs::read_link(dest)?
+    } else if was.is_dir() {
+        if there.is_dir() {
+            for entry in fs::read_dir(saved)? {
+                let entry = entry?;
+                differing(&entry.path(), &dest.join(entry.file_name()), out)?;
+            }
+        }
+        there.is_dir()
+    } else {
+        there.is_file() && same_content(saved, dest)?
+    };
+    if !same {
+        out.push(dest.to_path_buf());
+    }
+    Ok(())
+}
+
+fn same_content(a: &Path, b: &Path) -> io::Result<bool> {
+    let (mut a, mut b) = (fs::File::open(a)?, fs::File::open(b)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut x, mut y) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    loop {
+        let n = a.read(&mut x)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        b.read_exact(&mut y[..n])?;
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+/// Put a copy back at `dest`. Whatever stands there and is not of its kind
+/// goes first (it has been kept, or there was nothing in it to keep); a file
+/// that is a file still is written in place, so that its owner stays as it
+/// is and so do its other names, if it is the file that was copied; and no
+/// link is followed.
+///
+/// If it is another file, its other names are not this one's: after `mv
+/// new.txt a.txt`, with `new.txt` a hard link of `draft.txt`, writing the
+/// copy into `a.txt` wrote it into `draft.txt` (found by a random test
+/// before 0.30.1). `shared` says which had another name, by `rel`, the
+/// place below the copy's top.
+fn put_back(
+    saved: &Path,
+    dest: &Path,
+    rel: &Path,
+    shared: &serde_json::Map<String, serde_json::Value>,
+) -> io::Result<()> {
+    let was = fs::symlink_metadata(saved)?;
+    let there = fs::symlink_metadata(dest).ok();
+    let made_room = |stays: bool| -> io::Result<()> {
+        match &there {
+            Some(_) if stays => return Ok(()),
+            Some(m) if m.is_dir() => fs::remove_dir_all(dest)?,
+            // On Windows a link to a directory is removed as one.
+            Some(_) => fs::remove_file(dest).or_else(|_| fs::remove_dir(dest))?,
+            None => {}
+        }
+        match dest.parent() {
+            Some(parent) => fs::create_dir_all(parent),
+            None => Ok(()),
+        }
+    };
+    if was.file_type().is_symlink() {
+        let to = fs::read_link(saved)?;
+        if fs::read_link(dest).is_ok_and(|now| now == to) {
+            return Ok(());
+        }
+        made_room(false)?;
+        return make_link(&to, dest);
+    }
+    if was.is_dir() {
+        let stays = there.as_ref().is_some_and(|m| m.is_dir());
+        made_room(stays)?;
+        if !stays {
+            fs::create_dir(dest)?;
+        }
+        for entry in fs::read_dir(saved)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            put_back(&entry.path(), &dest.join(&name), &rel.join(&name), shared)?;
+        }
+        return Ok(());
+    }
+    // One that cannot be asked about is taken for another's.
+    let stays = there.as_ref().is_some_and(|m| {
+        m.is_file()
+            && identity(dest, m).is_ok_and(|now| {
+                now.is_none()
+                    || now.as_deref()
+                        == shared.get(&*rel.to_string_lossy()).and_then(|v| v.as_str())
+            })
+    });
+    // Asked before the content, since the permissions are put back too, and
+    // another file with the same content has its own.
+    if stays && same_content(saved, dest)? {
+        return Ok(());
+    }
+    made_room(stays)?;
+    write_file(saved, dest, stays)
+}
+
+#[cfg(unix)]
+fn make_link(to: &Path, at: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(to, at)
+}
+
+/// No link is in a copy made on Windows (`Copier::copy_link`).
+#[cfg(not(unix))]
+fn make_link(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Write `saved` at `dest`: over the file there when `stays`, and as a new
+/// file otherwise, which fails if anything came to stand there meanwhile.
+#[cfg(unix)]
+fn write_file(saved: &Path, dest: &Path, stays: bool) -> io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut how = fs::OpenOptions::new();
+    how.write(true).custom_flags(libc::O_NOFOLLOW);
+    if stays {
+        how.truncate(true);
+    } else {
+        how.create_new(true);
+    }
+    let mut to = match how.open(dest) {
+        // A read-only file of one's own; its mode is put back after.
+        Err(e) if stays && e.kind() == io::ErrorKind::PermissionDenied => {
+            let mode = fs::symlink_metadata(dest)?.permissions().mode();
+            fs::set_permissions(dest, fs::Permissions::from_mode(mode | 0o200))?;
+            how.open(dest)?
+        }
+        opened => opened?,
+    };
+    io::copy(&mut fs::File::open(saved)?, &mut to)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_file(saved: &Path, dest: &Path, stays: bool) -> io::Result<()> {
+    if stays {
+        let mut p = fs::metadata(dest)?.permissions();
+        if p.readonly() {
+            // The read-only attribute, which stops a write to the file. The
+            // lint is about Unix, where this makes a file writable by all.
+            #[allow(clippy::permissions_set_readonly_false)]
+            p.set_readonly(false);
+            fs::set_permissions(dest, p)?;
+        }
+    }
+    fs::copy(saved, dest).map(|_| ())
 }
 
 fn current_branch(dir: &Path) -> Option<String> {
@@ -1722,7 +3201,7 @@ fn overwrite_paths(redirects: &[crate::shell::Overwrite], cwd: &Path) -> Option<
 
 #[cfg(test)]
 fn rm_targets(tokens: &[String], cwd: &Path) -> Option<Vec<PathBuf>> {
-    rm_targets_in(tokens, Some(cwd))
+    rm_targets_in(tokens, Some(cwd), crate::words::Loose::default())
 }
 
 #[cfg(test)]
@@ -1734,6 +3213,19 @@ mod tests {
     /// point of the parameter is that PRODUCTION never uses this.
     fn test_cwd() -> std::path::PathBuf {
         std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+    }
+
+    /// The backup of what a line loses, and an error when anything it loses
+    /// has no copy.
+    pub(super) fn take(state: &Path, line: &str, cwd: &Path) -> Result<Option<BackupRecord>> {
+        whole(super::take(state, line, losses(line, cwd)))
+    }
+
+    fn whole(taken: Taken) -> Result<Option<BackupRecord>> {
+        match taken.missing() {
+            Some(missing) => bail!(missing),
+            None => Ok(taken.record),
+        }
     }
     /// #14. The insurance half: an overwrite that is not denied must still be
     /// recoverable, because "agents write files constantly" is exactly why the
@@ -1789,54 +3281,53 @@ mod tests {
         overwrite_paths(&redirects, cwd)
     }
 
-    /// `deleted_copies` is `take` worked out without copying: a line has
-    /// something to copy in one exactly when it has in the other, and the
-    /// files of a delete are the files `take` copies. A preview that says a
-    /// pattern's entries are copied first stands on this.
+    /// Every file every command of the line loses is in the copy, and
+    /// nothing else: a second delete, one after a `cd`, one through a
+    /// pattern or a brace list, and what another command writes over.
     #[test]
-    fn what_a_delete_would_copy_is_what_take_copies() {
-        let tmp = TempTree::new("bk-deleted-copies");
+    fn a_copy_holds_what_every_command_of_the_line_loses() {
+        let tmp = TempTree::new("bk-every-loss");
         tmp.file(".termaxa/policy.yaml", "default: ask\nrules: []\n");
         tmp.file("a.txt", "a");
         tmp.file("b.txt", "b");
         tmp.file("dir/c.txt", "c");
+        tmp.file("dir/.d.txt", "d");
+        tmp.file("other/c.txt", "c");
         tmp.file("notes.md", "n");
         let cwd = tmp.path();
         let state = cwd.join(".termaxa");
-        for line in [
-            "rm a.txt",
-            "rm a.txt b.txt",
-            "rm -r dir",
-            "rm missing.txt",
-            "rm missing.txt && rm b.txt",
-            "rm a*.txt",
-            "cd dir && rm c.txt",
-            "echo x > notes.md && rm a.txt",
-            "ls",
+        for (line, lost) in [
+            ("rm a.txt", &["a.txt"][..]),
+            ("rm a.txt b.txt", &["a.txt", "b.txt"]),
+            ("rm -r dir", &["dir"]),
+            ("rm missing.txt", &[]),
+            ("rm missing.txt && rm b.txt", &["b.txt"]),
+            ("rm a.txt && rm b.txt", &["a.txt", "b.txt"]),
+            ("rm a.txt && cd dir && rm c.txt", &["a.txt", "dir/c.txt"]),
+            ("cd dir && rm c.txt", &["dir/c.txt"]),
+            ("rm a*.txt", &["a.txt"]),
+            ("rm {a,b,z}.txt", &["a.txt", "b.txt"]),
+            ("rm */c.txt", &["dir/c.txt", "other/c.txt"]),
+            ("rm dir/*", &["dir/c.txt"]),
+            ("shopt -s dotglob; rm dir/*", &["dir/.d.txt", "dir/c.txt"]),
+            ("rm *.zip", &[]),
+            ("echo x > notes.md && rm a.txt", &["a.txt", "notes.md"]),
+            ("rm -r dir dir/c.txt", &["dir"]),
+            ("ls", &[]),
         ] {
-            let would = deleted_copies(line, cwd);
             let took = take(&state, line, cwd).expect("the take runs");
-            assert_eq!(would.is_some(), took.is_some(), "{line}");
-            let (Some(would), Some(took)) = (would, took) else {
-                continue;
-            };
-            if took.kind != "files" || took.command.starts_with("echo") {
-                assert!(would.is_empty(), "{line}: {would:?}");
-                continue;
-            }
-            let mut would: Vec<String> = would
+            let mut copied: Vec<PathBuf> = took
                 .iter()
-                .map(|p| p.canonicalize().unwrap().display().to_string())
+                .flat_map(|r| r.data["items"].as_array().cloned().unwrap_or_default())
+                .map(|i| PathBuf::from(i["original"].as_str().unwrap_or_default()))
                 .collect();
-            let mut copied: Vec<String> = took.data["items"]
-                .as_array()
-                .expect("a files record lists its items")
-                .iter()
-                .map(|i| i["original"].as_str().unwrap_or_default().to_string())
-                .collect();
-            would.sort();
             copied.sort();
-            assert_eq!(would, copied, "{line}");
+            let mut lost: Vec<PathBuf> = lost
+                .iter()
+                .map(|f| cwd.join(f).canonicalize().unwrap())
+                .collect();
+            lost.sort();
+            assert_eq!(copied, lost, "{line}");
         }
     }
 
@@ -2186,80 +3677,151 @@ mod tests {
         assert_eq!(plan("find . -name '*.txt' -print", &dir), None);
     }
 
-    /// A push that deletes one remote branch pins it, the way a force
-    /// push does; several deletions, a prune or a mirror do not claim to.
-    #[test]
-    fn a_single_remote_branch_delete_is_pinned_and_a_set_is_not() {
-        for c in [
-            "git push --delete origin old",
-            "git push origin :old",
-            "git push -d origin refs/heads/old",
-        ] {
-            assert_eq!(
-                git_force_push_target(&tokens_of(c), &test_cwd()),
-                Some(("origin".to_string(), "old".to_string())),
-                "{c}"
-            );
-        }
-        for c in [
-            "git push --delete origin a b",
-            "git push --mirror origin",
-            "git push --prune origin main",
-        ] {
-            assert_eq!(
-                git_force_push_target(&tokens_of(c), &test_cwd()),
-                None,
-                "{c}"
-            );
+    /// The remote a push moves refs on by force, and which.
+    fn forced(line: &str) -> Option<(String, Vec<String>)> {
+        match git_forced_push(&tokens_of(line), &test_cwd())? {
+            Forced::Names { remote, names } => Some((remote, names)),
+            Forced::Set { remote } => Some((remote, vec!["(a set)".into()])),
         }
     }
 
+    fn on(remote: &str, names: &[&str]) -> Option<(String, Vec<String>)> {
+        Some((remote.into(), names.iter().map(|n| n.to_string()).collect()))
+    }
+
+    /// A push that deletes remote branches pins each it names, the way a
+    /// force push does; a prune or a mirror does not claim to.
     #[test]
-    fn a_forced_push_names_the_ref_it_would_overwrite() {
-        assert_eq!(
-            git_force_push_target(&tokens_of("git push --force origin main"), &test_cwd()),
-            Some(("origin".to_string(), "main".to_string()))
-        );
-        // Flags are not positional arguments: reading them as one would pin
-        // `--force-with-lease` instead of the branch about to be lost.
-        assert_eq!(
-            git_force_push_target(
-                &tokens_of("git push origin main --force-with-lease"),
-                &test_cwd()
+    fn every_remote_branch_a_push_deletes_is_pinned_and_a_set_is_not() {
+        for (c, names) in [
+            ("git push --delete origin old", &["old"][..]),
+            ("git push origin :old", &["old"]),
+            ("git push -d origin refs/heads/old", &["old"]),
+            ("git push --delete origin a b", &["a", "b"]),
+            ("git push origin :a :b", &["a", "b"]),
+        ] {
+            assert_eq!(forced(c), on("origin", names), "{c}");
+        }
+        for c in ["git push --mirror origin", "git push --prune origin main"] {
+            assert_eq!(forced(c), None, "{c}");
+        }
+    }
+
+    /// Every ref the push names, by its name on the remote, whatever flags
+    /// stand around it and whichever way it is forced.
+    #[test]
+    fn a_forced_push_names_every_ref_it_would_overwrite() {
+        for (c, names) in [
+            ("git push --force origin main", &["main"][..]),
+            // Flags are not positional arguments: reading them as one would
+            // pin `--force-with-lease` instead of the branch about to be lost.
+            ("git push origin main --force-with-lease", &["main"]),
+            (
+                "git push --force-with-lease=main:abc origin main",
+                &["main"],
             ),
-            Some(("origin".to_string(), "main".to_string()))
+            ("git push -fu origin main", &["main"]),
+            ("git push -o ci.skip -f origin main", &["main"]),
+            ("git push -f origin HEAD:main", &["main"]),
+            ("git push -f origin main:refs/heads/release", &["release"]),
+            ("git push origin +main", &["main"]),
+            ("git push origin dev +main:prod", &["prod"]),
+            ("git push -f origin main feat", &["main", "feat"]),
+            ("git push -f origin tag v1", &["refs/tags/v1"]),
+            ("git push -f origin refs/tags/v1", &["refs/tags/v1"]),
+            ("git -C . push -f origin main", &["main"]),
+            // A set is not pinned ref by ref, and says so.
+            ("git push -f --all origin", &["(a set)"]),
+            ("git push -f --tags origin", &["(a set)"]),
+            (
+                "git push -f origin 'refs/heads/*:refs/heads/*'",
+                &["(a set)"],
+            ),
+        ] {
+            assert_eq!(forced(c), on("origin", names), "{c}");
+        }
+        assert_eq!(
+            forced("git push -f git@github.com:me/site.git HEAD:gh-pages"),
+            on("git@github.com:me/site.git", &["gh-pages"])
         );
     }
 
     #[test]
-    fn every_spelling_of_force_counts_and_an_ordinary_push_does_not() {
-        for flag in ["--force", "-f", "--force-with-lease"] {
+    fn an_ordinary_push_and_a_dry_run_move_nothing_by_force() {
+        for c in [
+            "git push origin main",
+            "git push",
+            "git push --all origin",
+            "git push --tags",
+            "git push -u origin feature",
+            "git push -f -n origin main",
+            "git push --force --dry-run origin main",
+            // Not git's push at all.
+            "git commit --force",
+            "hub push --force origin main",
+        ] {
+            assert_eq!(forced(c), None, "{c}");
+        }
+    }
+
+    /// A dump of rows is put back without the rows that are there: each
+    /// table's rows go into one of the script's own, and from there the
+    /// missing ones. What looks like SQL among the rows is a row, a name in
+    /// quotes keeps its brackets, a sequence only moves forward, and the
+    /// rest of the dump is passed on as it is.
+    #[test]
+    fn a_dump_of_rows_becomes_a_script_that_adds_the_missing_ones() {
+        let tmp = TempTree::new("bk-merge");
+        let dump = tmp.file(
+            "dump.sql",
+            concat!(
+                "SET search_path = '';\n",
+                "COPY public.users (id, n) FROM stdin;\n",
+                "1\ta\n",
+                "COPY public.fake (x) FROM stdin;\n",
+                "\\.\n",
+                "COPY public.\"odd (name)\" (\"a b\") FROM stdin;\n",
+                "\\.\n",
+                "SELECT pg_catalog.setval('public.users_id_seq', 3, true);\n",
+                "-- done\n",
+            ),
+        );
+        let script = tmp.path().join("restore.sql");
+        merge_script(&dump, &script).unwrap();
+        let text = std::fs::read_to_string(&script).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "SET search_path = '';");
+        assert_eq!(
+            lines[1],
+            "CREATE TEMPORARY TABLE termaxa_was_1 ON COMMIT DROP AS SELECT id, n FROM \
+             public.users WITH NO DATA;"
+        );
+        assert_eq!(lines[2], "COPY pg_temp.termaxa_was_1 (id, n) FROM stdin;");
+        assert_eq!(
+            lines[3..6],
+            ["1\ta", "COPY public.fake (x) FROM stdin;", "\\."]
+        );
+        assert!(
+            lines[6].starts_with("INSERT INTO public.users (id, n) OVERRIDING SYSTEM VALUE")
+                && lines[6].ends_with("ON CONFLICT DO NOTHING;"),
+            "{}",
+            lines[6]
+        );
+        assert!(lines[7].contains("SELECT \"a b\" FROM public.\"odd (name)\""));
+        assert_eq!(
+            lines[11],
+            "SELECT pg_catalog.setval('public.users_id_seq', 3, true) FROM \
+             public.users_id_seq WHERE last_value < 3;"
+        );
+        assert_eq!(lines[12..], ["-- done"]);
+        // No alias of the script's is a name a column has.
+        for word in lines[6].split([' ', '(', ')', '.', ',', ';', ':']) {
             assert!(
-                git_force_push_target(
-                    &tokens_of(&format!("git push {flag} origin main")),
-                    &test_cwd()
-                )
-                .is_some(),
-                "{flag} is a force push"
+                !["w", "n", "was", "now", "a", "b"].contains(&word)
+                    || word == "n" && lines[6].contains("id, n"),
+                "{word}"
             );
         }
-        // An ordinary push only adds commits; there is nothing to insure.
-        assert_eq!(
-            git_force_push_target(&tokens_of("git push origin main"), &test_cwd()),
-            None
-        );
-    }
-
-    #[test]
-    fn only_git_push_itself_is_a_forced_push() {
-        assert_eq!(
-            git_force_push_target(&tokens_of("git commit --force"), &test_cwd()),
-            None
-        );
-        assert_eq!(
-            git_force_push_target(&tokens_of("hub push --force origin main"), &test_cwd()),
-            None
-        );
     }
 
     #[test]
@@ -2565,13 +4127,138 @@ mod tests {
         );
     }
 
+    /// Two hooks that wrote at one moment, through 0.30.0, left their two
+    /// records on one line, and both backups were in no list.
+    #[test]
+    fn two_records_on_one_line_are_both_listed() {
+        let tmp = TempTree::new("bk-one-line");
+        let file = tmp.path().join("a.txt");
+        fs::write(&file, "a").unwrap();
+        for _ in 0..2 {
+            take_target(tmp.path(), "Write", std::slice::from_ref(&file));
+        }
+        let at = tmp.path().join("backups").join("manifest.jsonl");
+        let lines = fs::read_to_string(&at).unwrap();
+        let ids: Vec<String> = list(tmp.path())
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(ids.len(), 2);
+        fs::write(&at, format!("{}\n\n", lines.replace('\n', ""))).unwrap();
+        let again: Vec<String> = list(tmp.path())
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(again, ids);
+    }
+
+    /// A copy the hook has no time for is given up while there is time to
+    /// say so, and leaves nothing half made. Through 0.30.0 it ran past the
+    /// hook's own end, and the call was refused in words about a network
+    /// share with half a copy on the disk.
+    #[test]
+    fn a_copy_is_given_up_when_its_time_is_over() {
+        let tmp = TempTree::new("bk-time");
+        let large = tmp.path().join("large.bin");
+        fs::File::create(&large).unwrap().set_len(17 << 20).unwrap();
+        fs::write(tmp.path().join("small.txt"), "small").unwrap();
+
+        // In the middle of a file, and with time to spare.
+        let at = tmp.path().join("copy.bin");
+        if !cloned_whole(&large, &at) {
+            let late = copy_file(&large, &at, Some(Instant::now()));
+            assert_eq!(late.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        }
+        let later = Instant::now() + std::time::Duration::from_secs(60);
+        copy_file(&large, &at, Some(later)).unwrap();
+        assert_eq!(fs::metadata(&at).unwrap().len(), 17 << 20);
+
+        // Before the first of several, the line's own answer says why.
+        let state = tmp.dir("state");
+        let files = [large, tmp.path().join("small.txt")];
+        finish_by(Instant::now());
+        let taken = take_target(&state, "Write", &files);
+        FINISH_BY.with(|f| f.set(None));
+        assert!(taken.record.is_none());
+        let said = taken.missing().unwrap();
+        assert!(
+            said.contains("large.bin") && said.contains("small.txt"),
+            "{said}"
+        );
+        assert!(said.contains(NO_TIME), "{said}");
+        let left: Vec<_> = fs::read_dir(state.join("backups")).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// What a build makes again is copied where there is time for it, and
+    /// where there is none it is no loss: nothing is asked or held for it.
+    #[test]
+    fn what_a_build_makes_again_is_not_missed() {
+        let tmp = TempTree::new("bk-made");
+        let (proj, state) = (tmp.dir("proj"), tmp.dir("state"));
+        fs::create_dir_all(proj.join(".termaxa")).unwrap();
+        fs::write(proj.join(".termaxa/policy.yaml"), "version: 1\n").unwrap();
+        fs::create_dir_all(proj.join("node_modules/a")).unwrap();
+        fs::write(proj.join("node_modules/a/index.js"), "x").unwrap();
+        fs::write(proj.join("notes.txt"), "mine").unwrap();
+        let line = "rm -rf node_modules";
+        let over = |line: &str| {
+            finish_by(Instant::now());
+            let taken = super::take(&state, line, losses(line, &proj));
+            FINISH_BY.with(|f| f.set(None));
+            taken
+        };
+        let taken = over(line);
+        assert!(taken.record.is_none());
+        assert_eq!(taken.missing(), None);
+        let said = over("rm -rf node_modules notes.txt").missing().unwrap();
+        assert!(
+            said.contains("notes.txt") && !said.contains("node_modules"),
+            "{said}"
+        );
+        let left: Vec<_> = fs::read_dir(state.join("backups")).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
+
+        let taken = super::take(&state, line, losses(line, &proj));
+        assert!(taken.record.unwrap().note.starts_with("1 path(s) copied"));
+    }
+
+    /// A large file is summed by pieces of it, and what is damage to a copy
+    /// still tells: another length, another start, another end.
+    #[test]
+    fn a_large_copy_is_told_from_a_damaged_one() {
+        let tmp = TempTree::new("bk-large");
+        let at = tmp.path().join("large.bin");
+        let text: Vec<u8> = (0..20u32 << 20).map(|i| (i >> 7) as u8).collect();
+        fs::write(&at, &text).unwrap();
+        let was = digest(&at).unwrap();
+        assert_eq!(digest(&at).unwrap(), was);
+        let mut changed = text.clone();
+        changed[0] ^= 1;
+        fs::write(&at, &changed).unwrap();
+        assert_ne!(digest(&at).unwrap(), was, "its first byte");
+        changed = text.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        fs::write(&at, &changed).unwrap();
+        assert_ne!(digest(&at).unwrap(), was, "its last byte");
+        fs::write(&at, &text[..text.len() - 1]).unwrap();
+        assert_ne!(digest(&at).unwrap(), was, "a byte short");
+        fs::write(&at, &text).unwrap();
+        assert_eq!(digest(&at).unwrap(), was);
+    }
+
     /// A named pipe inside the target used to hang the copy - `fs::copy`
     /// opens a FIFO for reading and waits for a writer that never comes,
-    /// inside a hook the harness is waiting on. Now it is an error, quickly.
+    /// inside a hook the harness is waiting on. Then it was an error, which
+    /// left everything beside it with no copy. There is nothing in a pipe to
+    /// lose: it is passed over, and the rest is copied (0.30.1).
     #[cfg(unix)]
     #[test]
-    fn a_pipe_inside_the_target_fails_the_copy_instead_of_hanging_it() {
+    fn a_pipe_inside_the_target_is_passed_over_and_the_rest_is_copied() {
         let tmp = TempTree::new("bk-fifo");
+        let state = tmp.dir("state");
         let tree = tmp.dir("tree");
         std::fs::write(tree.join("keep.txt"), "x").unwrap();
         let status = std::process::Command::new("mkfifo")
@@ -2579,19 +4266,20 @@ mod tests {
             .status()
             .expect("mkfifo must be runnable");
         assert!(status.success());
-        let dst = tmp.path().join("copy");
         let (send, recv) = std::sync::mpsc::channel();
-        let src = tree.clone();
+        let line = format!("rm -r {}", tree.display());
+        let (at, cwd) = (state.clone(), tmp.path().to_path_buf());
         std::thread::spawn(move || {
-            let mut longest = 0usize;
-            let _ = send
-                .send(copy_recursive(&src, &dst, &mut longest, true).map_err(|e| e.to_string()));
+            let _ = send.send(take(&at, &line, &cwd).map_err(|e| e.to_string()));
         });
-        let result = recv
+        let record = recv
             .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("the copy must finish, not block on the pipe");
-        let err = result.expect_err("a pipe is not copyable");
-        assert!(err.contains("not a regular file"), "{err}");
+            .expect("the copy must finish, not block on the pipe")
+            .expect("nothing is missed")
+            .expect("there is something to insure");
+        let copy = state.join("backups").join(&record.id).join("tree");
+        assert_eq!(std::fs::read(copy.join("keep.txt")).unwrap(), b"x");
+        assert!(std::fs::symlink_metadata(copy.join("pipe")).is_err());
     }
 
     /// #61. The stderr-silencing spelling read `/dev/null` as an operand of
@@ -2980,8 +4668,11 @@ mod tests {
         // A force push that names no branch insures the branch you are on,
         // not a guessed `main`.
         assert_eq!(
-            git_force_push_target(&tokens_of("git push --force"), &test_cwd()),
-            Some(("origin".to_string(), "release/7".to_string()))
+            git_forced_push(&tokens_of("git push --force"), &work),
+            Some(Forced::Names {
+                remote: "origin".into(),
+                names: vec!["release/7".into()]
+            })
         );
     }
 
@@ -3001,7 +4692,8 @@ mod tests {
             "origin",
             "main",
         )
-        .expect("the remote ref must be pinnable");
+        .expect("the remote ref must be pinnable")
+        .expect("the remote has the branch");
 
         assert_eq!(record.kind, "git-ref");
         // The snapshot has to be a real ref, or the record promises a restore
@@ -3154,14 +4846,15 @@ mod tests {
             "origin",
             "main",
         )
-        .expect("the remote ref must be pinnable");
+        .expect("the remote ref must be pinnable")
+        .expect("the remote has the branch");
         append_manifest(&state, &record).expect("the record must be writable");
 
         // Take the remote away, so the restore push cannot succeed.
         std::fs::remove_dir_all(env.root().join("remote.git")).expect("remote must be removable");
 
         let err = restore(&state, "b-1").expect_err("a push that failed is not a restore");
-        assert!(err.to_string().contains("restore push failed"), "{err}");
+        assert!(err.to_string().contains("did not answer"), "{err}");
     }
 
     #[test]
@@ -3171,7 +4864,11 @@ mod tests {
         let mut env = TestEnv::new("bk-gitref-fail");
         let work = repo_with_remote(&env, "main");
         env.chdir(&work);
+        // Somebody's backup by that name, which holds something else.
+        git_run(&work, &["checkout", "-q", "--orphan", "other"]);
+        git_run(&work, &["commit", "-q", "-m", "another history"]);
         git_run(&work, &["branch", "termaxa/backup/b-collide", "HEAD"]);
+        let held = git_run(&work, &["rev-parse", "termaxa/backup/b-collide"]);
 
         let err = backup_git_ref(
             &env.root().join("state"),
@@ -3183,7 +4880,12 @@ mod tests {
             "main",
         )
         .expect_err("a branch that cannot be created is not a backup");
-        assert!(err.to_string().contains("git branch failed"), "{err}");
+        assert!(err.to_string().contains("is a backup already"), "{err}");
+        assert_eq!(
+            git_run(&work, &["rev-parse", "termaxa/backup/b-collide"]),
+            held,
+            "and the one that is there keeps what it holds"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -3434,7 +5136,11 @@ mod tests {
         );
         assert_eq!(note, "; HEAD's history holds it too");
         assert!(data.get("bundle").is_none(), "{data}");
-        assert!(!state.join("backups").join("b-9").exists());
+        // The directory is the id's claim (`claim`), and holds nothing.
+        let left = std::fs::read_dir(state.join("backups").join("b-9"))
+            .map(|d| d.count())
+            .unwrap_or(0);
+        assert_eq!(left, 0);
     }
 
     #[test]
@@ -3542,7 +5248,8 @@ mod tests {
             "origin",
             "main",
         )
-        .expect("the remote ref must be pinnable");
+        .expect("the remote ref must be pinnable")
+        .expect("the remote has the branch");
         assert!(record.data["bundle"].is_string(), "{}", record.data);
         append_manifest(&state, &record).expect("the record must be writable");
         git_run(&work, &["push", "-q", "--force", "origin", "main"]);
@@ -3565,6 +5272,7 @@ mod tests {
 /// directory the line started in (Max Petrusenko's field report, Oct 9).
 #[cfg(test)]
 mod segment_directory_tests {
+    use super::tests::take;
     use super::*;
     use crate::testutil::TempTree;
 

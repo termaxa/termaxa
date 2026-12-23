@@ -107,8 +107,17 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
             // and the first line's allow (`git status*`) covered them; a
             // backslash ending the comment joined the next line the same
             // way. A comment alone on its line runs nothing (`flush`).
+            //
+            // It is no part of the command's own words (`Segment::command`):
+            // through 0.30.0 the last word of one was where a copy landed,
+            // so `install -m 600 k ~/.ssh/authorized_keys # add my key` was
+            // a write to `key`, asked, and run in observe mode. The reading
+            // of a shell that has it as words is judged beside this one
+            // (`comment_as_words`).
             '#' if !in_comment && starts_comment(&chars, i) => {
                 in_comment = true;
+                let ends = chars[i..].iter().position(|&c| c == '\n');
+                cur_spans.push((i, ends.map_or(chars.len(), |n| i + n)));
                 cur.push(c);
             }
             '&' if i + 1 < chars.len() && chars[i + 1] == '&' => {
@@ -1039,6 +1048,68 @@ fn starts_comment(chars: &[char], i: usize) -> bool {
     chars[..k].iter().rev().take_while(|&&c| c == '\\').count() % 2 == 0
 }
 
+/// A segment without the comment it ends in, or `None` when it ends in none.
+/// The comment stays in the segment's text because cmd.exe has none; the
+/// other shells run what is before it (`policy::readings`). One that is all
+/// comment runs nothing and is not asked about.
+pub fn without_comment(segment: &str) -> Option<String> {
+    let before = segment[..comment_at(segment)?].trim_end();
+    (!before.trim().is_empty()).then(|| before.to_string())
+}
+
+/// Where the comment a segment ends in begins, as a byte index.
+fn comment_at(segment: &str) -> Option<usize> {
+    if !segment.contains('#') {
+        return None;
+    }
+    let chars: Vec<char> = segment.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        match (chars[i], quote) {
+            ('\\', q) if q != Some('\'') => i += 1,
+            (c, Some(q)) if c == q => quote = None,
+            (_, Some(_)) => {}
+            (c @ ('\'' | '"'), None) => quote = Some(c),
+            ('$', None) if chars.get(i + 1) == Some(&'{') => {
+                if let Some(end) = crate::params::brace_end(&chars, i + 1) {
+                    i = end;
+                    continue;
+                }
+            }
+            ('#', None) if starts_comment(&chars, i) => {
+                return Some(chars[..i].iter().map(|c| c.len_utf8()).sum());
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// A segment's own words (`Segment::command`) where they are not the whole
+/// of its text: past the parenthesis of a subshell, without what it
+/// redirects and without a comment. `None` where they are, and for a text
+/// that is more than one command.
+pub fn own_words(segment: &str) -> Option<String> {
+    let mut read = split_with(segment, false).into_iter();
+    let (mut own, more) = (read.next()?, read.next());
+    strip_subshell_parens(&mut own);
+    let words = own.command.trim();
+    (more.is_none() && !words.is_empty() && words != segment.trim()).then(|| words.to_string())
+}
+
+/// A segment with the comment it ends in read as words, or `None` when it
+/// ends in none: cmd.exe has no comments, and neither has a zsh kept open
+/// for typing (`interactive_comments` is off there unless it is set), so to
+/// them `rm old # see new` names four files. Only a refusal is taken from
+/// this reading.
+pub fn comment_as_words(segment: &str) -> Option<String> {
+    let at = comment_at(segment)?;
+    let (before, comment) = (&segment[..at], &segment[at..]);
+    Some(format!("{before}'#'{}", &comment[1..]))
+}
+
 /// Where a redirection's span begins: at the operator, or at the file
 /// descriptor number in front of it when that number is a word of its own.
 /// `2>err` redirects descriptor 2; `file2>err` is the word `file2` followed
@@ -1186,7 +1257,8 @@ pub enum Reading {
     /// body (`expand_into`).
     Taken,
     /// As the walk reads it, with no condition holding: those moves and
-    /// assignments not made, and the shell where it was.
+    /// assignments not made, and the shell where it was. A variable only
+    /// such an assignment sets is unset after the list it is in.
     NotTaken,
     /// As the walk reads it, with a pattern opened as the shell opens it
     /// under `dotglob` and `nocaseglob` (zsh's `globdots`): `*` matches a
@@ -1287,7 +1359,9 @@ impl Reading {
     fn concerns(self, line: &str) -> bool {
         match self {
             Reading::Typed => false,
-            Reading::Posix => line.contains('\\') || has_group(line),
+            // `$'my file'` is the name between its quotes, with a backslash
+            // in it or not.
+            Reading::Posix => line.contains('\\') || line.contains("$'") || has_group(line),
             Reading::Cmd => line.contains('\\') || line.contains('^'),
             Reading::PowerShell => line.contains('\\') || line.contains('`'),
             Reading::Unset => crate::params::unset_differs(line),
@@ -2157,6 +2231,12 @@ fn expand_into(
     // after one, and the variable unread.
     let taken = reading == Reading::Taken;
     let not_taken = reading == Reading::NotTaken;
+    // Where none does, what an assignment behind `&&` or `||` put in place
+    // of: it stands to the end of its list, which runs on only if it was
+    // made, and after the list the variable is what it was before, or unset.
+    // `./build.sh && W=/srv/x; rsync -a --delete pack/ "$W/"` is `rsync -a
+    // --delete pack/ "/"` when the build fails (0.30.1).
+    let mut behind_a_condition: Vec<(String, Option<String>)> = Vec::new();
     let groups = brace_groups(&segments, last_stage_own);
     let mut group_binding_scopes: Vec<Vec<(String, String)>> = Vec::new();
     let mut inner: Vec<Segment> = Vec::new();
@@ -2202,6 +2282,13 @@ fn expand_into(
             {
                 pp.opens += 1;
                 tick_open = true;
+            }
+        }
+        let gated = matches!(prev, Some(Joiner::And | Joiner::Or));
+        if !gated {
+            for (name, before) in behind_a_condition.drain(..).rev() {
+                bindings.retain(|(n, _)| n != &name);
+                bindings.push((name, before.unwrap_or_default()));
             }
         }
         let k = inner.len();
@@ -2260,12 +2347,10 @@ fn expand_into(
         // What the segment assigns, with the values the line assigned
         // before it (`params::assignments`): `U=$T`, `declare T=…`,
         // `read T <<< …`, an array.
-        let gated = matches!(prev, Some(Joiner::And | Joiner::Or));
-        let may_not_run = condition || gated || control_depth > 0;
         let made = if taken {
             true
         } else if not_taken {
-            !may_not_run
+            !condition && control_depth == 0
         } else {
             !condition
         };
@@ -2313,6 +2398,10 @@ fn expand_into(
         };
         if let Some(assigned) = assigned {
             for (name, value) in assigned {
+                if not_taken && gated {
+                    let before = bindings.iter().find(|(n, _)| n == &name);
+                    behind_a_condition.push((name.clone(), before.map(|(_, v)| v.clone())));
+                }
                 bindings.retain(|(n, _)| n != &name);
                 if let Some(value) = value {
                     bindings.push((name, value));
@@ -5410,9 +5499,10 @@ fn unquoted(text: &str) -> String {
 pub struct Segment {
     text: String,
     /// The text with every redirection left out — operator, descriptor and
-    /// target — so a caller reading the command's own words does not take
-    /// `2>/dev/null` for a file it deletes. Built by the split from the spans
-    /// it found; nothing re-scans (#61).
+    /// target — and the comment it ends in, so a caller reading the command's
+    /// own words does not take `2>/dev/null` for a file it deletes, or the
+    /// last word of a comment for where a copy lands. Built by the split from
+    /// the spans it found; nothing re-scans (#61).
     command: String,
     /// Files this segment writes over, in order of appearance.
     pub redirects: Vec<Overwrite>,
@@ -5721,9 +5811,9 @@ impl Segment {
 
 impl Segment {
     /// The segment's own words: program, flags and operands, with the
-    /// redirections removed. `rm -rf ./cache > /dev/null 2>&1` reads
-    /// `rm -rf ./cache`. Use this to find what a command acts on; use the
-    /// `Deref` text to match rules against what was typed.
+    /// redirections and the comment removed. `rm -rf ./cache > /dev/null
+    /// 2>&1 # stale` reads `rm -rf ./cache`. Use this to find what a command
+    /// acts on; use the `Deref` text to match rules against what was typed.
     pub fn command(&self) -> &str {
         &self.command
     }
@@ -8208,6 +8298,34 @@ mod tests {
             split_segments("git status\nrm -rf /"),
             vec!["git status", "rm -rf /"]
         );
+    }
+
+    /// What a segment is without the comment it ends in: only an unquoted
+    /// `#` that starts a word begins one.
+    #[test]
+    fn a_segment_is_read_without_its_comment() {
+        for (line, bare) in [
+            ("snapper delete 3 # created by hand", "snapper delete 3"),
+            ("rm x\t#y", "rm x"),
+            ("echo 'a # b' # c", "echo 'a # b'"),
+            ("echo \"a # b\" # c", "echo \"a # b\""),
+            ("echo a\\ # b", "echo a\\ # b"),
+        ] {
+            let got = without_comment(line);
+            if line == bare {
+                assert_eq!(got, None, "{line}");
+            } else {
+                assert_eq!(got.as_deref(), Some(bare), "{line}");
+            }
+        }
+        for line in [
+            "echo a#b",
+            "echo $# ${#x} ${x#y}",
+            "echo '#'",
+            "# all of it",
+        ] {
+            assert_eq!(without_comment(line), None, "{line}");
+        }
     }
 
     /// A `#` that starts a word begins a comment, to the end of its line.
