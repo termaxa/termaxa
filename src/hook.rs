@@ -2095,6 +2095,58 @@ const LONGEST_HOOK: std::time::Duration = std::time::Duration::from_secs(8);
 /// and the answer.
 const LONGEST_COPY: std::time::Duration = std::time::Duration::from_secs(6);
 
+/// How long the plan of a `terraform apply` is waited for on Claude Code,
+/// which waits a minute for a hook. What the apply destroys is the one thing
+/// worth knowing of it, and a plan asks a cloud: many take longer than
+/// `LONGEST_HOOK`, and with that end alone every one of those applies was
+/// refused, in both modes and in words about a network share (0.29.0 to
+/// 0.30.0, measured Dec 23, 2026).
+const LONGEST_PLAN: std::time::Duration = std::time::Duration::from_secs(40);
+
+/// The same where the harness waits less, out of `LONGEST_HOOK`.
+const PLAN_IN_TIME: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Time the judgement has beyond `LONGEST_HOOK`, in milliseconds.
+type Longer = std::sync::Arc<std::sync::atomic::AtomicU64>;
+
+thread_local! {
+    /// How long this thread waits for a plan, and what the wait is added to.
+    /// `None` where a person waits and not a harness (`check`, `run`).
+    static PLAN: std::cell::RefCell<Option<(std::time::Duration, Longer)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `plan` with the time it may take, which is as long as it takes where
+/// nothing waits for the hook. On Claude Code its time is no part of
+/// `LONGEST_HOOK`, nor of the time the copies have.
+pub fn planned<T>(plan: impl FnOnce(Option<std::time::Instant>) -> T) -> T {
+    use std::sync::atomic::Ordering::SeqCst;
+    let Some((limit, longer)) = PLAN.with(|p| p.borrow().clone()) else {
+        return plan(None);
+    };
+    let start = std::time::Instant::now();
+    if limit <= PLAN_IN_TIME {
+        return plan(Some(start + limit));
+    }
+    let millis = |d: std::time::Duration| d.as_millis() as u64;
+    longer.fetch_add(millis(limit), SeqCst);
+    let out = plan(Some(start + limit));
+    longer.fetch_sub(millis(limit.saturating_sub(start.elapsed())), SeqCst);
+    crate::backup::finish_later(start.elapsed());
+    out
+}
+
+/// The time a plan has on this thread, as a test sets it.
+#[cfg(all(test, unix))]
+pub fn plan_within(limit: std::time::Duration) {
+    PLAN.with(|p| *p.borrow_mut() = Some((limit, Longer::default())));
+}
+
+#[cfg(all(test, unix))]
+pub fn plan_as_long_as_it_takes() {
+    PLAN.with(|p| *p.borrow_mut() = None);
+}
+
 /// `decide`, answered with a refusal when it has not returned in
 /// `LONGEST_HOOK` (0.29.0). The judgement reads its clock between calls to
 /// the file system, so one call that did not return (a network share that
@@ -2104,22 +2156,26 @@ const LONGEST_COPY: std::time::Duration = std::time::Duration::from_secs(6);
 fn decide_in_time(raw: &str) -> Result<Outcome> {
     let payload = raw.to_string();
     let copied_by = std::time::Instant::now() + LONGEST_COPY;
+    let longer = Longer::default();
+    let ours = longer.clone();
     let judged = move || {
         crate::backup::finish_by(copied_by);
+        PLAN.with(|p| *p.borrow_mut() = Some((PLAN_IN_TIME, ours)));
         decide(&payload)
     };
-    match in_time(judged, LONGEST_HOOK) {
+    match in_time(judged, LONGEST_HOOK, &longer) {
         Some(decided) => decided,
         None => Ok(late(raw)),
     }
 }
 
-/// What `work` returns, when it returns within `within`; `None` when it has
-/// not, and it is left to run on a thread of its own until the process
-/// ends.
+/// What `work` returns, when it returns within `within` and what it adds to
+/// `longer`; `None` when it has not, and it is left to run on a thread of
+/// its own until the process ends.
 fn in_time<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
     within: std::time::Duration,
+    longer: &Longer,
 ) -> Option<T> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
@@ -2128,7 +2184,21 @@ fn in_time<T: Send + 'static>(
             let _ = tx.send(work());
         })
         .ok()?;
-    rx.recv_timeout(within).ok()
+    let start = std::time::Instant::now();
+    loop {
+        let more = longer.load(std::sync::atomic::Ordering::SeqCst);
+        let all = within + std::time::Duration::from_millis(more);
+        let left = all.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return None;
+        }
+        // In pieces: it may be given more while it is waited for, and what it
+        // did not use of that is taken back.
+        match rx.recv_timeout(left.min(std::time::Duration::from_millis(200))) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            done => return done.ok(),
+        }
+    }
 }
 
 /// The answer to a call the gate could not judge in `LONGEST_HOOK`.
@@ -2399,6 +2469,15 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
         }
     };
     let command = input.command.clone();
+    // By the field its payload always has: a harness that only speaks its
+    // shape may wait less.
+    if input.dialect == Dialect::ClaudeCode && buf.contains("\"transcript_path\"") {
+        PLAN.with(|p| {
+            if let Some((limit, _)) = p.borrow_mut().as_mut() {
+                *limit = LONGEST_PLAN;
+            }
+        });
+    }
 
     // A Hermes command at a hook registered without `--hermes`: refused, as
     // a Hermes write is (`hermes_unregistered`); a receipt is not refused.
@@ -3249,10 +3328,15 @@ mod tests {
     #[test]
     fn a_judgement_that_does_not_return_in_time_is_refused() {
         let quick = std::time::Duration::from_millis(50);
-        assert_eq!(in_time(|| 2, std::time::Duration::from_secs(5)), Some(2));
+        let no_more = Longer::default();
+        assert_eq!(
+            in_time(|| 2, std::time::Duration::from_secs(5), &no_more),
+            Some(2)
+        );
         let stalled = in_time(
             || std::thread::sleep(std::time::Duration::from_secs(2)),
             quick,
+            &no_more,
         );
         assert_eq!(stalled, None);
         let pre = r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git apply x.patch"}}"#;
@@ -3267,6 +3351,36 @@ mod tests {
             r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}"#;
         let out = late(post);
         assert_eq!((out.rendered, out.exit_code), (None, 0));
+    }
+
+    /// The time a plan takes is its own: the judgement that waits for one is
+    /// waited for, and has its usual time again when the plan is there.
+    #[test]
+    fn a_plan_is_waited_for_beyond_the_time_of_the_rest() {
+        let ms = std::time::Duration::from_millis;
+        let judge = |plan: u64, after: u64, limit: std::time::Duration| {
+            let longer = Longer::default();
+            let ours = longer.clone();
+            let work = move || {
+                PLAN.with(|p| *p.borrow_mut() = Some((limit, ours)));
+                crate::backup::finish_by(std::time::Instant::now() + ms(200));
+                let given = planned(|until| {
+                    std::thread::sleep(ms(plan));
+                    until.is_some()
+                });
+                std::thread::sleep(ms(after));
+                let left = crate::backup::within(ms(60_000));
+                (given, left.is_some_and(|at| at > std::time::Instant::now()))
+            };
+            in_time(work, ms(400), &longer)
+        };
+        let long = LONGEST_PLAN;
+        assert_eq!(judge(700, 0, long), Some((true, true)));
+        assert_eq!(judge(700, 900, long), None, "only the plan has more time");
+        assert_eq!(judge(700, 0, PLAN_IN_TIME), None);
+        // Where a person waits, a plan takes as long as it takes.
+        PLAN.with(|p| *p.borrow_mut() = None);
+        assert_eq!(planned(|until| until), None);
     }
 
     /// Which harness tools PowerShell runs: Claude Code's `PowerShell`,

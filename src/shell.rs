@@ -51,6 +51,8 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
     // Heredocs named on the current line, whose bodies start after its
     // newline (see the newline arm).
     let mut pending: Vec<PendingHeredoc> = Vec::new();
+    // What a segment reads on its standard input, by the segment's index.
+    let mut fed: Vec<(usize, Stdin)> = Vec::new();
 
     while i < chars.len() {
         let c = chars[i];
@@ -329,6 +331,9 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
                 if c == '\n' && !pending.is_empty() {
                     let heredocs = std::mem::take(&mut pending);
                     let (bodies, end) = heredoc_bodies(&chars, i + 1, &heredocs, true);
+                    for (h, &(from, to)) in heredocs.iter().zip(&bodies) {
+                        fed.push((h.owner, Stdin::Text(h.text(&chars[from..to]))));
+                    }
                     let data = bodies_as_data
                         && end == heredoc_bodies(&chars, i + 1, &heredocs, false).1
                         && heredocs
@@ -438,6 +443,21 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
                     end
                 } else {
                     let (target, end) = target_word(&chars, &mut cur, j, in_comment);
+                    let reads = start == i || chars[start..i] == ['0'];
+                    if reads && !in_comment {
+                        let raw: String = chars[j..end].iter().collect();
+                        let words = crate::pg::shell_tokens(&raw);
+                        if let Some(word) = words.into_iter().next() {
+                            let here_string = chars.get(i + 1) == Some(&'<');
+                            fed.push((
+                                segments.len(),
+                                match here_string {
+                                    true => Stdin::Text(word),
+                                    false => Stdin::File(word),
+                                },
+                            ));
+                        }
+                    }
                     // `echo x 1<> f` writes into `f` where it stands: not a
                     // truncation, and a write all the same.
                     if read_write && !target.is_empty() && !is_sink(&target) {
@@ -465,6 +485,11 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
         &mut cur_spans,
         Joiner::End,
     );
+    for (owner, stdin) in fed {
+        if let Some(segment) = segments.get_mut(owner) {
+            segment.stdin = Some(stdin);
+        }
+    }
     // A body stepped over stays data only on a line that does nothing else
     // that could run the file or change what wrote it (`quiet`). Otherwise
     // the line is read again with every body read line by line, as before.
@@ -536,6 +561,40 @@ struct PendingHeredoc {
     /// `<<-`: the shell strips leading tabs from each body line and from
     /// the delimiter line before comparing.
     strip_tabs: bool,
+}
+
+impl PendingHeredoc {
+    /// The body as the command reads it: without the tabs `<<-` takes off,
+    /// and, where the shell expands it, with `\$` for `$`. What the shell
+    /// puts in for a variable is not known, and stays as written.
+    fn text(&self, body: &[char]) -> String {
+        let mut text: String = body.iter().collect();
+        if self.strip_tabs {
+            let lines: Vec<&str> = text
+                .split('\n')
+                .map(|l| l.trim_start_matches('\t'))
+                .collect();
+            text = lines.join("\n");
+        }
+        if self.literal {
+            return text;
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            match chars.peek() {
+                Some('\n') if c == '\\' => {
+                    chars.next();
+                }
+                Some(&next @ ('$' | '`' | '\\')) if c == '\\' => {
+                    chars.next();
+                    out.push(next);
+                }
+                _ => out.push(c),
+            }
+        }
+        out
+    }
 }
 
 /// Where a heredoc's word ends: at the first metacharacter outside quotes
@@ -4673,6 +4732,43 @@ fn ssh_options(
 /// container, not through this machine's shell. Each comes with how a
 /// reason names it.
 fn container_lines(head: &str, rest: &[String]) -> Vec<(String, String)> {
+    let Some((label, entrypoint, command)) = container_command(head, rest) else {
+        return Vec::new();
+    };
+    let mut words: Vec<String> = Vec::new();
+    if let Some(e) = entrypoint.filter(|e| !e.is_empty()) {
+        words.push(e);
+    }
+    words.extend(command.iter().cloned());
+    if words.is_empty() {
+        return Vec::new();
+    }
+    vec![(label, quote_words(&words))]
+}
+
+/// Where in `rest` the command starts that `docker exec` and its like run in
+/// a container that is there already.
+pub(crate) fn exec_in_container(head: &str, rest: &[String]) -> Option<usize> {
+    let runs = [
+        "docker",
+        "podman",
+        "nerdctl",
+        "docker-compose",
+        "podman-compose",
+    ];
+    if !runs.contains(&head) {
+        return None;
+    }
+    let (label, _, command) = container_command(head, rest)?;
+    (label.ends_with(" exec") && !command.is_empty()).then(|| rest.len() - command.len())
+}
+
+/// What a container runs: how a reason names it, its `--entrypoint`, and the
+/// words after the container or the image.
+fn container_command<'a>(
+    head: &str,
+    rest: &'a [String],
+) -> Option<(String, Option<String>, &'a [String])> {
     const GLOBAL: [&str; 10] = [
         "-H",
         "--host",
@@ -4722,9 +4818,7 @@ fn container_lines(head: &str, rest: &[String]) -> Vec<(String, String)> {
             _ => {}
         }
     }
-    let Some(sub) = rest.get(i).map(String::as_str) else {
-        return Vec::new();
-    };
+    let sub = rest.get(i).map(String::as_str)?;
     let label = if compose {
         format!("{head} {} {sub}", if compose_cli { "" } else { "compose" }).replace("  ", " ")
     } else {
@@ -4824,7 +4918,7 @@ fn container_lines(head: &str, rest: &[String]) -> Vec<(String, String)> {
                 "workdir",
             ],
         ),
-        _ => return Vec::new(),
+        _ => return None,
     };
     let mut entrypoint: Option<String> = None;
     let mut j = 0;
@@ -4859,18 +4953,7 @@ fn container_lines(head: &str, rest: &[String]) -> Vec<(String, String)> {
         j += 1;
     }
     // The container or the image, then what runs there.
-    let Some(command) = args.get(j + 1..) else {
-        return Vec::new();
-    };
-    let mut words: Vec<String> = Vec::new();
-    if let Some(e) = entrypoint.filter(|e| !e.is_empty()) {
-        words.push(e);
-    }
-    words.extend(command.iter().cloned());
-    if words.is_empty() {
-        return Vec::new();
-    }
-    vec![(label, quote_words(&words))]
+    Some((label, entrypoint, args.get(j + 1..)?))
 }
 
 /// What `kubectl exec … -- COMMAND…` (and `oc exec`) runs in the pod: the
@@ -5656,6 +5739,8 @@ pub struct Segment {
     /// What the stages print is what a command that reads its input as
     /// words takes as its words (`names::fed_segments`).
     pub upstream: Vec<String>,
+    /// What this segment reads on its standard input, where the line says.
+    pub stdin: Option<Stdin>,
     /// The control keywords taken off the front of this segment, in order:
     /// `do` for `do rm $f`, `while` for `while read f`. What opens a loop
     /// and what runs in it are read from them (`names::fed_segments`).
@@ -5676,6 +5761,15 @@ pub struct Segment {
     /// `cd ../wt && rm -r data` counted and copied `./data` (Max
     /// Petrusenko's field report, Oct 9, 2026).
     pub dir: RunDir,
+}
+
+/// What a segment reads on its standard input, as the line gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stdin {
+    /// The body of a heredoc, or a here-string.
+    Text(String),
+    /// `< file`, as written.
+    File(String),
 }
 
 /// The operator between two segments.
@@ -5920,6 +6014,7 @@ fn flush(
             uncomputed: None,
             joiner,
             upstream: Vec::new(),
+            stdin: None,
             leaders: Vec::new(),
             dir: RunDir::Start,
         });

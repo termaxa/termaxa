@@ -1,7 +1,8 @@
 use crate::audit::now;
+use crate::sql::{Destructive, Step};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -46,11 +47,12 @@ pub struct Loss {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum What {
-    /// A branch or a tag on a remote that a push moves by force or deletes.
+    /// The branches and tags on a remote that a push moves by force or
+    /// deletes.
     Remote {
         dir: PathBuf,
         remote: String,
-        name: String,
+        names: Vec<String>,
     },
     /// A set of refs a push moves by force without naming them (`--all`),
     /// which is not kept.
@@ -67,10 +69,11 @@ pub enum What {
         dropped: Dropped,
         entries: usize,
     },
-    /// Rows, or whole tables.
-    Tables {
-        tables: Vec<String>,
-        data_only: bool,
+    /// What SQL takes from a database, the settings it is read under, and
+    /// the command that runs it.
+    Database {
+        call: Box<crate::pg::Call>,
+        steps: Vec<Step>,
     },
     /// Files, for the reason `how` gives. `rebuilt` are the directories a
     /// build rebuilds that are past the copy budget: not copied, and no loss.
@@ -157,6 +160,19 @@ pub fn losses(command: &str, cwd: &Path) -> Vec<Loss> {
             }
         }
     }
+    let (segments, calls) = crate::pg::calls(command, cwd);
+    for (k, call) in calls {
+        let steps = crate::pg::statements(&call, &segments, k, cwd);
+        if steps.iter().any(|s| matches!(s, Step::Takes(_))) {
+            out.push(Loss {
+                command: call.written.clone(),
+                what: What::Database {
+                    call: Box::new(call),
+                    steps,
+                },
+            });
+        }
+    }
     out
 }
 
@@ -198,13 +214,11 @@ fn segment_losses(
 
     if let Some(dir) = operands.as_deref().filter(|_| !git.is_empty()) {
         match git_forced_push(&git, dir) {
-            Some(Forced::Names { remote, names }) => {
-                out.extend(names.into_iter().map(|name| What::Remote {
-                    dir: dir.to_path_buf(),
-                    remote: remote.clone(),
-                    name,
-                }))
-            }
+            Some(Forced::Names { remote, names }) => out.push(What::Remote {
+                dir: dir.to_path_buf(),
+                remote,
+                names,
+            }),
             Some(Forced::Set { remote }) => out.push(What::RemoteSet { remote }),
             None => {}
         }
@@ -231,9 +245,6 @@ fn segment_losses(
                 });
             }
         }
-    }
-    if let Some((tables, data_only)) = pg_backup_targets(command) {
-        out.push(What::Tables { tables, data_only });
     }
     // What a `git clean` removes was in no commit, no stash and no copy.
     let cleaned = operands
@@ -300,9 +311,11 @@ pub fn describe(losses: &[Loss]) -> Option<String> {
     let (mut state, mut rebuilt) = (false, false);
     for loss in losses {
         match &loss.what {
-            What::Remote { remote, name, .. } => said.push(format!(
-                "snapshot {remote}/{name} to a local backup branch before it is overwritten"
-            )),
+            What::Remote { remote, names, .. } => said.extend(names.iter().map(|name| {
+                format!(
+                    "snapshot {remote}/{name} to a local backup branch before it is overwritten"
+                )
+            })),
             What::RemoteSet { .. } => {}
             What::Discard { files, .. } => said.push(format!(
                 "snapshot the uncommitted changes in {} file(s) with git stash before they are discarded",
@@ -314,15 +327,7 @@ pub fn describe(losses: &[Loss]) -> Option<String> {
                 if *entries == 1 { "y" } else { "ies" },
                 if *entries == 1 { "it is" } else { "they are" }
             )),
-            What::Tables { tables, data_only } => said.push(format!(
-                "pg_dump {}{} before execution",
-                tables.join(", "),
-                if *data_only {
-                    " (data)"
-                } else {
-                    " (schema+data)"
-                }
-            )),
+            What::Database { steps, .. } => said.extend(describe_steps(steps)),
             What::Files {
                 how,
                 paths,
@@ -446,12 +451,19 @@ pub fn take(termaxa_dir: &Path, command: &str, losses: Vec<Loss>) -> Taken {
     for Loss { command, what } in losses {
         // What is named when it cannot be kept, and the keeping of it.
         let (named, kept) = match what {
-            What::Remote { dir, remote, name } => (
-                format!("{remote}/{name}"),
-                claim(termaxa_dir).and_then(|(id, ts)| {
-                    backup_git_ref(termaxa_dir, &id, &ts, &command, &dir, &remote, &name)
-                }),
-            ),
+            What::Remote { dir, remote, names } => {
+                let kept = backup_git_refs(termaxa_dir, &command, &dir, &remote, &names);
+                for (name, kept) in names.iter().zip(kept) {
+                    match kept {
+                        Ok(record) => records.extend(record),
+                        Err(e) => taken.failed.push(Missed {
+                            what: format!("{remote}/{name}"),
+                            why: e.to_string(),
+                        }),
+                    }
+                }
+                continue;
+            }
             What::RemoteSet { remote } => {
                 taken.too_large.push(Missed {
                     what: format!("what {remote} has"),
@@ -491,12 +503,10 @@ pub fn take(termaxa_dir: &Path, command: &str, losses: Vec<Loss>) -> Taken {
                     backup_git_stash_entries(termaxa_dir, &id, &ts, &command, &dir, &dropped)
                 }),
             ),
-            What::Tables { tables, data_only } => (
-                tables.join(", "),
-                claim(termaxa_dir).and_then(|(id, ts)| {
-                    backup_pg(termaxa_dir, &id, &ts, &command, &tables, data_only).map(Some)
-                }),
-            ),
+            What::Database { call, steps } => {
+                backup_database(termaxa_dir, &call, &steps, &mut records, &mut taken);
+                continue;
+            }
             What::Files { paths, rebuilt, .. } => {
                 files.add(&command, &paths, &rebuilt);
                 continue;
@@ -775,9 +785,165 @@ fn git(dir: &Path) -> Command {
     c
 }
 
-/// Pin what a remote has at `name`, a branch or a tag, before a push moves
-/// it. `Ok(None)` when the remote has nothing by that name: a first push
-/// has nothing to lose, by force or not.
+/// `out`, inside the time this thread's copies have (`finish_by`).
+fn answered(cmd: &mut Command) -> io::Result<std::process::Output> {
+    let until = FINISH_BY.with(std::cell::Cell::get);
+    crate::child::output(cmd, None, None, until)
+}
+
+/// Pin what a remote has at each of `names`, a branch or a tag, before a
+/// push moves it: a backup for each, none for one the remote does not have,
+/// since a first push has nothing to lose, by force or not.
+///
+/// However many there are, the remote is asked twice at the most: what it
+/// has at each, and then, all at once, for the commits that are not here.
+/// Asked for one at a time, five branches on a slow remote took longer than
+/// a hook has.
+fn backup_git_refs(
+    termaxa_dir: &Path,
+    command: &str,
+    dir: &Path,
+    remote: &str,
+    names: &[String],
+) -> Vec<Result<Option<BackupRecord>>> {
+    let one = |name: &String| {
+        claim(termaxa_dir)
+            .and_then(|(id, ts)| backup_git_ref(termaxa_dir, &id, &ts, command, dir, remote, name))
+    };
+    if names.len() < 2 || !has_remote(dir, remote) {
+        return names.iter().map(one).collect();
+    }
+    let fulls: Vec<Vec<String>> = names.iter().map(|n| full_names(n)).collect();
+    let listed = answered(
+        git(dir)
+            .args(["ls-remote", remote])
+            .args(fulls.iter().flatten()),
+    );
+    // The ref each name is there, and what it is at.
+    let there: Vec<Option<(String, String)>> = match &listed {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let has: HashMap<&str, &str> = text
+                .lines()
+                .filter_map(|l| l.split_once('\t').map(|(sha, name)| (name, sha)))
+                .collect();
+            let first = |fulls: &Vec<String>| {
+                let full = fulls.iter().find(|f| has.contains_key(f.as_str()))?;
+                Some((full.clone(), has[full.as_str()].to_string()))
+            };
+            fulls.iter().map(first).collect()
+        }
+        // It did not answer, and will not the next time either.
+        other => {
+            let why = match other {
+                Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                Err(e) => e.to_string(),
+            };
+            let last = |name: &String| {
+                let claimed = claim(termaxa_dir)?;
+                let pinned = as_last_fetched(dir, &claimed.0, remote, name, &why)?;
+                ref_record(termaxa_dir, &claimed, command, dir, remote, name, pinned)
+            };
+            return names.iter().map(|n| last(n).map(Some)).collect();
+        }
+    };
+    let mut out: Vec<Result<Option<BackupRecord>>> = Vec::new();
+    // What the remote has and this repository has not, by its place.
+    let mut unknown: Vec<(usize, (String, String), Pinned)> = Vec::new();
+    let record = |claimed: &(String, String), name: &str, pinned: Pinned| {
+        ref_record(termaxa_dir, claimed, command, dir, remote, name, pinned).map(Some)
+    };
+    for (k, there) in there.into_iter().enumerate() {
+        let Some((full, sha)) = there else {
+            out.push(Ok(None));
+            continue;
+        };
+        let claimed = match claim(termaxa_dir) {
+            Ok(claimed) => claimed,
+            Err(e) => {
+                out.push(Err(e));
+                continue;
+            }
+        };
+        let pinned = Pinned::new(pin_for(&claimed.0, &full), full);
+        // Made, and never moved. A commit that is not here cannot be named.
+        let made = git(dir)
+            .args(["update-ref", &pinned.pin, &sha, &"0".repeat(40)])
+            .output();
+        if made.is_ok_and(|o| o.status.success()) {
+            out.push(record(&claimed, &names[k], pinned));
+        } else {
+            out.push(Ok(None));
+            unknown.push((k, claimed, pinned));
+        }
+    }
+    if unknown.is_empty() {
+        return out;
+    }
+    let specs = unknown.iter();
+    let specs: Vec<String> = specs
+        .map(|(_, _, p)| format!("{}:{}", p.full, p.pin))
+        .collect();
+    let all = answered(
+        git(dir)
+            .args(["fetch", "--quiet", "--no-tags", "--no-prune", remote])
+            .args(&specs),
+    )
+    .is_ok_and(|out| out.status.success());
+    for (k, claimed, pinned) in unknown {
+        // One that went while it was asked for fails the rest with it.
+        out[k] = match all {
+            true => record(&claimed, &names[k], pinned),
+            false => one(&names[k]),
+        };
+    }
+    out
+}
+
+/// Whether the repository knows a remote by this name, where it is a name
+/// and not a place. A push to one it does not have fails.
+fn has_remote(dir: &Path, remote: &str) -> bool {
+    remote.contains(['/', ':', '\\'])
+        || dir.join(remote).exists()
+        || git_out(dir, &["remote"]).is_some_and(|all| all.lines().any(|r| r == remote))
+}
+
+/// What a name on a remote may be in full, the likelier one first.
+fn full_names(name: &str) -> Vec<String> {
+    match name.starts_with("refs/") {
+        true => vec![name.to_string()],
+        false => vec![format!("refs/heads/{name}"), format!("refs/tags/{name}")],
+    }
+}
+
+/// Where a ref is pinned: a branch cannot hold an annotated tag, so a tag is
+/// pinned beside the stash snapshots.
+fn pin_for(id: &str, full: &str) -> String {
+    match full.starts_with("refs/tags/") {
+        true => format!("refs/termaxa/backup/{id}"),
+        false => format!("refs/heads/termaxa/backup/{id}"),
+    }
+}
+
+/// A ref of a remote, and the ref here that keeps what it was.
+struct Pinned {
+    full: String,
+    pin: String,
+    /// What a note adds to it.
+    as_fetched: &'static str,
+}
+
+impl Pinned {
+    fn new(pin: String, full: String) -> Self {
+        Self {
+            full,
+            pin,
+            as_fetched: "",
+        }
+    }
+}
+
+/// `backup_git_refs` for one name.
 fn backup_git_ref(
     termaxa_dir: &Path,
     id: &str,
@@ -789,84 +955,97 @@ fn backup_git_ref(
 ) -> Result<Option<BackupRecord>> {
     // In the repository the push runs in: the hook's own process directory
     // is the harness's, and a `cd` or `-C` may name another repository.
-    //
-    // A remote this repository does not have is one the push fails on.
-    let named = !remote.contains(['/', ':', '\\']) && !dir.join(remote).exists();
-    if named && !git_out(dir, &["remote"]).is_some_and(|all| all.lines().any(|r| r == remote)) {
+    if !has_remote(dir, remote) {
         return Ok(None);
     }
-    let backup_branch = format!("termaxa/backup/{id}");
-    let branch_pin = format!("refs/heads/{backup_branch}");
-    // A branch cannot hold an annotated tag, so a tag is pinned beside the
-    // stash snapshots.
-    let tag_pin = format!("refs/termaxa/backup/{id}");
-    let tries: Vec<(String, &str)> = if name.starts_with("refs/tags/") {
-        vec![(name.to_string(), &tag_pin)]
-    } else if name.starts_with("refs/") {
-        vec![(name.to_string(), &branch_pin)]
-    } else {
-        vec![
-            (format!("refs/heads/{name}"), &branch_pin),
-            (format!("refs/tags/{name}"), &tag_pin),
-        ]
-    };
     // Never over a pin that is there: it holds what another push would
     // have lost.
-    for pin in [&branch_pin, &tag_pin] {
-        if git_out(dir, &["rev-parse", "--verify", "--quiet", pin]).is_some() {
+    for full in ["refs/heads/", "refs/tags/"] {
+        let pin = pin_for(id, full);
+        if git_out(dir, &["rev-parse", "--verify", "--quiet", &pin]).is_some() {
             bail!("{pin} is a backup already");
         }
     }
     // What the remote has now, straight into the pin.
-    let mut pinned: Option<(String, &str)> = None;
-    let mut unanswered: Option<String> = None;
-    for (full, pin) in tries {
-        let out = git(dir)
-            .args(["fetch", "--quiet", "--no-tags", "--no-prune", remote])
-            .arg(format!("{full}:{pin}"))
-            .output()?;
-        if out.status.success() {
-            pinned = Some((full, pin));
-            break;
-        }
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        if !err.contains("find remote ref") {
-            unanswered = Some(err);
+    let mut pinned: Option<Pinned> = None;
+    for full in full_names(name) {
+        let pin = pin_for(id, &full);
+        let out = answered(
+            git(dir)
+                .args(["fetch", "--quiet", "--no-tags", "--no-prune", remote])
+                .arg(format!("{full}:{pin}")),
+        );
+        let why = match out {
+            Ok(out) if out.status.success() => {
+                pinned = Some(Pinned::new(pin, full));
+                break;
+            }
+            Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => "not in the time a hook has".into(),
+            Err(e) => return Err(e.into()),
+        };
+        if !why.contains("find remote ref") {
+            pinned = Some(as_last_fetched(dir, id, remote, name, &why)?);
             break;
         }
     }
-    let mut as_fetched = "";
-    if let (None, Some(err)) = (&pinned, &unanswered) {
-        // The remote did not answer. What it had when it last did is here
-        // under its remote-tracking name, or nowhere.
-        let seen = format!("refs/remotes/{remote}/{name}");
-        let kept = git(dir)
-            // Made, and never moved: the last word is what it must be now.
-            .args(["update-ref", &branch_pin, &seen, &"0".repeat(40)])
-            .output()?;
-        if !kept.status.success() {
-            bail!("{remote} did not answer: {err}");
-        }
-        as_fetched = ", as last fetched: the remote did not answer";
-        pinned = Some((format!("refs/heads/{name}"), &branch_pin));
-    }
-    let Some((full, pin)) = pinned else {
+    let Some(pinned) = pinned else {
         return Ok(None);
     };
-    let sha = git_out(dir, &["rev-parse", "--verify", "--quiet", pin])
+    let claimed = (id.to_string(), ts.to_string());
+    ref_record(termaxa_dir, &claimed, command, dir, remote, name, pinned).map(Some)
+}
+
+/// The remote did not answer. What it had when it last did is here under its
+/// remote-tracking name, or nowhere.
+fn as_last_fetched(dir: &Path, id: &str, remote: &str, name: &str, why: &str) -> Result<Pinned> {
+    let full = format!("refs/heads/{name}");
+    let pin = pin_for(id, &full);
+    let seen = format!("refs/remotes/{remote}/{name}");
+    let kept = git(dir)
+        // Made, and never moved: the last word is what it must be now.
+        .args(["update-ref", &pin, &seen, &"0".repeat(40)])
+        .output()?;
+    if !kept.status.success() {
+        bail!("{remote} did not answer: {why}");
+    }
+    Ok(Pinned {
+        full,
+        pin,
+        as_fetched: ", as last fetched: the remote did not answer",
+    })
+}
+
+/// The record of a ref that is pinned, `claimed` being its id and its time.
+fn ref_record(
+    termaxa_dir: &Path,
+    (id, ts): &(String, String),
+    command: &str,
+    dir: &Path,
+    remote: &str,
+    name: &str,
+    pinned: Pinned,
+) -> Result<BackupRecord> {
+    let Pinned {
+        full,
+        pin,
+        as_fetched,
+    } = pinned;
+    let sha = git_out(dir, &["rev-parse", "--verify", "--quiet", &pin])
         .with_context(|| format!("{pin} was not made"))?;
     let mut data = serde_json::json!({
         "sha": sha, "remote": remote, "target": name, "full": full, "pin": pin,
         "repo": dir.display().to_string()
     });
-    let shown = if pin == branch_pin {
-        data["branch"] = serde_json::json!(backup_branch);
-        backup_branch.as_str()
-    } else {
-        pin
+    let shown = match pin.strip_prefix("refs/heads/") {
+        Some(branch) => {
+            data["branch"] = serde_json::json!(branch);
+            branch
+        }
+        None => &pin,
     };
-    let kept = write_bundle(termaxa_dir, id, dir, &[pin.to_string()], &mut data);
-    Ok(Some(BackupRecord {
+    let kept = write_bundle(termaxa_dir, id, dir, std::slice::from_ref(&pin), &mut data);
+    Ok(BackupRecord {
         id: id.into(),
         ts: ts.into(),
         kind: "git-ref".into(),
@@ -881,7 +1060,7 @@ fn backup_git_ref(
             kept
         ),
         data,
-    }))
+    })
 }
 
 /// What `remote` has at `full` now: `None` when it has nothing there.
@@ -944,7 +1123,14 @@ fn write_bundle(
         args.push(file.display().to_string());
         args.extend(refs.iter().cloned());
         args.extend(["--not".into(), "HEAD".into()]);
-        let out = Command::new("git").current_dir(repo).args(&args).output()?;
+        let out = answered(Command::new("git").current_dir(repo).args(&args));
+        if out.is_err() {
+            let _ = fs::remove_file(&file);
+        }
+        let out = out.map_err(|e| match e.kind() {
+            io::ErrorKind::TimedOut => anyhow::Error::msg(NO_TIME),
+            _ => e.into(),
+        })?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             // `HEAD` reaches everything the refs do.
@@ -1373,99 +1559,398 @@ fn backup_git_stash_entries(
 // postgres: pg_dump the tables a destructive statement targets
 // ---------------------------------------------------------------------------
 
-/// (tables to dump, data_only). data_only when the table itself survives
-/// (TRUNCATE/DELETE) — restoring is then just refilling rows. Full dump with
-/// --clean only for DROP, where the table must be recreated. CASCADE
-/// truncates also empty FK dependents, so those join the dump list: the
-/// insurance must cover the same blast radius the preview measures.
-fn pg_backup_targets(command: &str) -> Option<(Vec<String>, bool)> {
-    let sql = crate::pg::Call::of(command)?.sql()?;
-    let mut tables = Vec::new();
-    let mut any_drop = false;
-    for stmt in crate::pg::parse_destructive(&sql) {
-        match stmt {
-            crate::pg::Destructive::DropTable { tables: t, .. } => {
-                any_drop = true;
-                tables.extend(t);
+/// What a preview says is copied of what SQL takes, or `None` when none of
+/// it is.
+pub fn describe_steps(steps: &[Step]) -> Option<String> {
+    let (mut rows, mut whole): (Vec<String>, Vec<String>) = Default::default();
+    for step in steps {
+        let Step::Takes(d) = step else { continue };
+        match d {
+            Destructive::DropTable { .. } | Destructive::DropSchema { .. } => {
+                whole.extend(d.names())
             }
-            crate::pg::Destructive::Truncate { tables: t, cascade } => {
-                if cascade {
-                    for table in &t {
-                        tables.extend(crate::pg::fk_dependents(command, table));
-                    }
-                }
-                tables.extend(t);
-            }
-            crate::pg::Destructive::DeleteFrom { table, .. } => tables.push(table),
+            Destructive::Truncate { .. } | Destructive::DeleteFrom { .. } => rows.extend(d.names()),
+            Destructive::Unread { .. } => {}
         }
     }
-    tables.dedup();
-    if tables.is_empty() {
-        None
-    } else {
-        Some((tables, !any_drop))
+    let mut said = Vec::new();
+    for (names, what) in [(&mut whole, "schema+data"), (&mut rows, "data")] {
+        names.dedup();
+        if !names.is_empty() {
+            let verb = if what == "data" { "copy" } else { "pg_dump" };
+            said.push(format!(
+                "{verb} {} ({what}) before execution",
+                names.join(", ")
+            ));
+        }
+    }
+    (!said.is_empty()).then(|| said.join("; "))
+}
+
+/// Keep what SQL takes: the rows a deletion reaches, table by table, and
+/// the tables, views and schemas that go whole. What no copy holds is said,
+/// each part by itself.
+fn backup_database(
+    termaxa_dir: &Path,
+    call: &crate::pg::Call,
+    steps: &[Step],
+    records: &mut Vec<BackupRecord>,
+    taken: &mut Taken,
+) {
+    let mut named: Vec<String> = Vec::new();
+    for step in steps {
+        match step {
+            Step::Takes(Destructive::Unread { what, why }) => taken.too_large.push(Missed {
+                what: what.clone(),
+                why: why.clone(),
+            }),
+            Step::Takes(d) => named.extend(d.names()),
+            Step::Set(_) => {}
+        }
+    }
+    named.dedup();
+    if named.is_empty() {
+        return;
+    }
+    let until = FINISH_BY.with(std::cell::Cell::get);
+    let command = call.written.as_str();
+    let reach = match crate::pg::answer(call, steps, until) {
+        Ok(Some(answer)) => answer.reach,
+        Ok(None) => return,
+        Err(why) => {
+            taken.failed.push(Missed {
+                what: named.join(", "),
+                why: why.why(),
+            });
+            return;
+        }
+    };
+    for name in &reach.unplaced {
+        taken.too_large.push(Missed {
+            what: name.clone(),
+            why: "part of its name may be a variable's".into(),
+        });
+    }
+    // The rows, then what goes whole: a record is put back from its last
+    // part to its first, and a row may point at a table that was dropped.
+    if !reach.rows.is_empty() {
+        let tables: Vec<&str> = reach.rows.iter().map(|r| r.table.as_str()).collect();
+        let kept = kept_in(termaxa_dir, command, "dump.sql", |file| {
+            crate::pg::copy_rows(call, &reach.rows, fs::File::create(file)?, until)
+                .map_err(anyhow::Error::msg)?;
+            let unset: Vec<serde_json::Value> = reach
+                .rows
+                .iter()
+                .flat_map(|r| r.unset.iter().map(move |u| (r, u)))
+                .map(|(r, (column, to))| {
+                    serde_json::json!({
+                        "table": r.table, "key": r.key, "column": column, "to": to
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({
+                "tables": tables, "conn": call.connection(), "call": call.kept(),
+                "data_only": true, "unset": unset
+            }))
+        });
+        let what = tables.join(", ");
+        match kept {
+            Ok(record) => records.push(BackupRecord {
+                note: format!("the rows of {what} → {}", shown_file(&record)),
+                ..record
+            }),
+            Err(e) => taken.failed.push(Missed {
+                what,
+                why: e.to_string(),
+            }),
+        }
+    }
+    let whole = Whole {
+        tables: reach.whole,
+        inside: reach.inside,
+        schemas: reach.schemas,
+        extensions: reach.extensions,
+        constraints: reach.constraints,
+        views: Vec::new(),
+    };
+    if whole.is_empty() {
+        return;
+    }
+    let kept = kept_in(termaxa_dir, command, "dump.sql", |file| {
+        if !whole.dump(call, file, until)? {
+            bail!("pg_dump found none of it");
+        }
+        Ok(whole.data(call))
+    });
+    match kept {
+        Ok(record) => records.push(BackupRecord {
+            note: format!("pg_dump {} → {}", whole.names(), shown_file(&record)),
+            ..record
+        }),
+        Err(e) => taken.failed.push(Missed {
+            what: whole.names(),
+            why: e.to_string(),
+        }),
     }
 }
 
-fn backup_pg(
-    termaxa_dir: &Path,
-    id: &str,
-    ts: &str,
-    command: &str,
-    tables: &[String],
-    data_only: bool,
-) -> Result<BackupRecord> {
-    // In the backup's own directory, where retention removes it with the
-    // rest. Through 0.30.0 it lay beside it and stayed when the backup was
-    // pruned.
-    let dir = backups_dir(termaxa_dir)?.join(id);
-    fs::create_dir_all(&dir)?;
-    make_private(&dir, true)?;
-    let file = dir.join("dump.sql");
+fn shown_file(record: &BackupRecord) -> &str {
+    record.data["file"].as_str().unwrap_or_default()
+}
 
+/// A backup of a database, in a directory of its own, where retention
+/// removes it with the rest: through 0.30.0 it lay beside it and stayed when
+/// the backup was pruned. What `make` leaves unfinished is taken away.
+fn kept_in(
+    termaxa_dir: &Path,
+    command: &str,
+    name: &str,
+    make: impl FnOnce(&Path) -> Result<serde_json::Value>,
+) -> Result<BackupRecord> {
+    let (id, ts) = claim(termaxa_dir)?;
+    let dir = backups_dir(termaxa_dir)?.join(&id);
+    let file = dir.join(name);
+    let made = (|| {
+        fs::create_dir_all(&dir)?;
+        make_private(&dir, true)?;
+        let mut data = make(&file)?;
+        make_private(&file, false)?;
+        data["file"] = file.display().to_string().into();
+        Ok(data)
+    })();
+    match made {
+        Ok(data) => Ok(BackupRecord {
+            id,
+            ts,
+            kind: "pg-dump".into(),
+            command: command.into(),
+            data,
+            note: String::new(),
+        }),
+        Err(e) => {
+            let _ = fs::remove_dir_all(&dir);
+            Err(e)
+        }
+    }
+}
+
+/// What goes from a database with everything it is.
+#[derive(Default)]
+struct Whole {
+    tables: Vec<String>,
+    schemas: Vec<String>,
+    /// The tables and views in those.
+    inside: Vec<String>,
+    extensions: Vec<(String, String)>,
+    /// Foreign keys that go from tables that stay.
+    constraints: Vec<(String, String, String)>,
+    /// Views that stand on what is dropped and are not in the dump, and what
+    /// they are.
+    views: Vec<(String, String)>,
+}
+
+impl Whole {
+    fn is_empty(&self) -> bool {
+        self.tables.is_empty() && self.schemas.is_empty()
+    }
+
+    fn names(&self) -> String {
+        let schemas = self.schemas.iter().map(|s| format!("the schema {s}"));
+        let all: Vec<String> = self.tables.iter().cloned().chain(schemas).collect();
+        all.join(", ")
+    }
+
+    /// What a record says of them.
+    fn data(&self, call: &crate::pg::Call) -> serde_json::Value {
+        serde_json::json!({
+            "tables": self.tables, "schemas": self.schemas, "inside": self.inside,
+            "conn": call.connection(), "call": call.kept(), "data_only": false
+        })
+    }
+
+    /// The statements before a dump is replayed, and those after it: a table
+    /// that something stands on or points at is not dropped, so that goes
+    /// first, and is made again last.
+    fn around(&self) -> (String, String) {
+        let (mut before, mut after) = (String::new(), String::new());
+        for (name, is) in &self.views {
+            before.push_str(&format!("DROP VIEW IF EXISTS {name} CASCADE;\n"));
+            let is = is.trim().trim_end_matches(';');
+            after.push_str(&tried(&format!("CREATE VIEW {name} AS {is}")));
+        }
+        for (table, name, is) in &self.constraints {
+            before.push_str(&format!(
+                "ALTER TABLE IF EXISTS ONLY {table} DROP CONSTRAINT IF EXISTS {name};\n"
+            ));
+            after.push_str(&tried(&format!(
+                "ALTER TABLE ONLY {table} ADD CONSTRAINT {name} {is}"
+            )));
+        }
+        (before, after)
+    }
+
+    /// `pg_dump` them to `file`, or say that none of them is there.
+    ///
+    /// `pg_dump` takes tables or schemas and not both, so there may be two
+    /// dumps in the file. Around them stands what neither has: the
+    /// extensions a schema held, and what stands on the tables or points at
+    /// them from outside (`around`).
+    fn dump(&self, call: &crate::pg::Call, file: &Path, until: Option<Instant>) -> Result<bool> {
+        let (mut script, after) = self.around();
+        for schema in &self.schemas {
+            script.push_str(&format!("CREATE SCHEMA IF NOT EXISTS {schema};\n"));
+        }
+        for (name, schema) in &self.extensions {
+            script.push_str(&tried(&format!(
+                "CREATE EXTENSION IF NOT EXISTS {name} WITH SCHEMA {schema}"
+            )));
+        }
+        let mut to = io::BufWriter::new(fs::File::create(file)?);
+        to.write_all(script.as_bytes())?;
+        let mut found = false;
+        for (flag, names) in [("-n", &self.schemas), ("-t", &self.tables)] {
+            if names.is_empty() {
+                continue;
+            }
+            let part = file.with_extension(flag);
+            if dump_part(call, flag, names, &part, until)? {
+                found = true;
+                without_schemas(&part, &self.schemas, &mut to)?;
+            }
+            let _ = fs::remove_file(&part);
+        }
+        to.write_all(after.as_bytes())?;
+        to.flush()?;
+        Ok(found)
+    }
+}
+
+/// A statement whose failure is a warning, and leaves the rest of the dump
+/// to be put back: a role may not make an extension, and rows made since may
+/// break a foreign key.
+fn tried(statement: &str) -> String {
+    format!(
+        "DO $termaxa$ BEGIN\n{statement};\nEXCEPTION WHEN OTHERS THEN RAISE WARNING \
+         'not put back: %', SQLERRM;\nEND $termaxa$;\n"
+    )
+}
+
+fn dump_part(
+    call: &crate::pg::Call,
+    flag: &str,
+    names: &[String],
+    part: &Path,
+    until: Option<Instant>,
+) -> Result<bool> {
     // ONLY the connection parameters, rebuilt (see pg::connection_args).
     // Copying the psql argv verbatim used to void insurance silently: psql's
     // `-t` is pg_dump's `--table`, and `-X`/`-A`/`-1` are not pg_dump options,
     // so pg_dump exited non-zero, `take` returned Err, and `hook` ignored it.
     // `psql -X -d shop -c "TRUNCATE users"` got no backup while the same
     // command without `-X` did.
-    let call = crate::pg::Call::of(command).context("not a psql command")?;
     let mut dump = call.child("pg_dump").map_err(anyhow::Error::msg)?;
-    for t in tables {
-        dump.args(["-t", t]);
+    for name in names {
+        dump.args([flag, name]);
     }
-    if data_only {
-        dump.arg("--data-only");
-    } else {
-        dump.args(["--clean", "--if-exists"]);
+    dump.args(["--clean", "--if-exists", "-w"]);
+    // In a container there is no file of ours to write.
+    let to = match call.is_inside() {
+        true => Some(fs::File::create(part)?.into()),
+        false => {
+            dump.arg("-f").arg(part);
+            None
+        }
+    };
+    let out = crate::child::output(&mut dump, None, to, until).map_err(|e| match e.kind() {
+        io::ErrorKind::TimedOut => anyhow::Error::msg(crate::pg::NOT_COPIED),
+        io::ErrorKind::NotFound => anyhow::Error::msg("pg_dump not found on PATH"),
+        _ => anyhow::anyhow!("pg_dump did not start: {e}"),
+    })?;
+    if out.status.success() {
+        return Ok(true);
     }
-    let out = dump
-        .arg("-w")
-        .arg("-f")
-        .arg(&file)
-        .env("PGCONNECT_TIMEOUT", "5")
-        .env("LC_ALL", "C")
-        .output()
-        .context("pg_dump not found on PATH — cannot insure this operation")?;
-    if !out.status.success() {
-        bail!(
-            "pg_dump failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+    let why = crate::pg::said(&out.stderr);
+    let none = why.contains("no matching tables were found")
+        || why.contains("no matching schemas were found")
+        || crate::pg::no_such_database(&why);
+    match none {
+        true => Ok(false),
+        false => bail!("pg_dump failed: {why}"),
     }
-    make_private(&file, false)?;
-    let conn = call.connection();
-    Ok(BackupRecord {
-        id: id.into(),
-        ts: ts.into(),
-        kind: "pg-dump".into(),
-        command: command.into(),
-        data: serde_json::json!({
-            "file": file.display().to_string(), "tables": tables, "conn": conn,
-            "data_only": data_only,
-        }),
-        note: format!("pg_dump {} → {}", tables.join(", "), file.display()),
-    })
+}
+
+/// A line `pg_dump` sets up its session with, set for the one transaction a
+/// dump is put back in. Behind a pooler the connection is somebody else's
+/// next: through 0.30.0 a rollback left it with an empty search path, and
+/// the application's own tables were not found on it (measured Dec 23,
+/// 2026). By the names `pg_dump` sets, since a line of a function's body can
+/// begin with `SET` too.
+fn for_this_transaction(line: &str) -> std::borrow::Cow<'_, str> {
+    const SESSION: [&str; 15] = [
+        "statement_timeout",
+        "lock_timeout",
+        "idle_in_transaction_session_timeout",
+        "transaction_timeout",
+        "client_encoding",
+        "standard_conforming_strings",
+        "check_function_bodies",
+        "xmloption",
+        "client_min_messages",
+        "row_security",
+        "default_tablespace",
+        "default_table_access_method",
+        "default_with_oids",
+        "escape_string_warning",
+        "search_path",
+    ];
+    if line == "SELECT pg_catalog.set_config('search_path', '', false);" {
+        return "SELECT pg_catalog.set_config('search_path', '', true);".into();
+    }
+    match line.strip_prefix("SET ").and_then(|l| l.split_once(" = ")) {
+        Some((name, value)) if SESSION.contains(&name) && value.ends_with(';') => {
+            format!("SET LOCAL {name} = {value}").into()
+        }
+        _ => line.into(),
+    }
+}
+
+/// `part` on its way into `to`, without the lines that drop and make the
+/// schemas themselves: what was made in one since is not the dump's to drop,
+/// and a schema is made again above, where it is not there.
+fn without_schemas(part: &Path, schemas: &[String], to: &mut impl io::Write) -> io::Result<()> {
+    use std::io::BufRead;
+    let mut from = io::BufReader::new(fs::File::open(part)?);
+    let made: HashSet<String> = schemas
+        .iter()
+        .flat_map(|s| {
+            [
+                format!("DROP SCHEMA IF EXISTS {s};"),
+                format!("CREATE SCHEMA {s};"),
+            ]
+        })
+        .collect();
+    let mut line: Vec<u8> = Vec::new();
+    let mut rows = false;
+    loop {
+        line.clear();
+        if from.read_until(b'\n', &mut line)? == 0 {
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim_end();
+        if rows {
+            rows = text != "\\.";
+        } else if made.contains(text) {
+            continue;
+        } else {
+            rows = copied_into(text).is_some();
+            if let std::borrow::Cow::Owned(set) = for_this_transaction(text) {
+                writeln!(to, "{set}")?;
+                continue;
+            }
+        }
+        to.write_all(&line)?;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2097,6 +2582,21 @@ pub fn finish_by(at: Instant) {
     FINISH_BY.with(|f| f.set(Some(at)));
 }
 
+/// This thread's copies have `by` more: something else was waited for that
+/// was no part of their time (`hook::planned`).
+pub fn finish_later(by: std::time::Duration) {
+    FINISH_BY.with(|f| f.set(f.get().map(|at| at + by)));
+}
+
+/// When this thread's copies end, and no later than `limit` from now: for
+/// what is asked of a database or a remote before the copying. `None` where
+/// nothing waits but a person.
+pub fn within(limit: std::time::Duration) -> Option<Instant> {
+    FINISH_BY
+        .with(std::cell::Cell::get)
+        .map(|at| at.min(Instant::now() + limit))
+}
+
 /// `fs::copy`, given up at `until`. A file larger than a piece is copied
 /// piece by piece, which on Linux still clones it where the disk can
 /// (`copy_file_range`); on macOS a file on the same disk is cloned whole
@@ -2681,23 +3181,32 @@ fn restore_pg(termaxa_dir: &Path, record: &BackupRecord) -> Result<String> {
     if !file.is_file() {
         bail!("nothing was changed: the dump {} is gone", file.display());
     }
-    // Derive the connection from the ORIGINAL command every time,
-    // through the same allowlist used to take the backup. Two reasons:
-    // the stored `conn` of a pre-0.14.1 record is the user's raw argv,
-    // which would carry `-f`/`-o` into this psql call; and indexing
-    // conn[0]/conn[1..] panicked on an empty array.
-    let call = crate::pg::Call::of(&record.command).context("bad record")?;
+    // The connection comes through the allowlist the backup was taken with,
+    // whichever way the record has it (`Call::recorded`): the stored `conn`
+    // of a pre-0.14.1 record is the user's raw argv, which would carry
+    // `-f`/`-o` into this psql call; and indexing conn[0]/conn[1..] panicked
+    // on an empty array.
+    let call = crate::pg::Call::recorded(&record.command, &record.data).context("bad record")?;
     let mut psql = call
         .child("psql")
         .map_err(|why| anyhow::anyhow!("nothing was changed: {why}"))?;
+    let list = |key: &str| -> Vec<String> {
+        let all = record.data[key].as_array().into_iter().flatten();
+        all.filter_map(|t| t.as_str().map(String::from)).collect()
+    };
+    // Backups made before 0.30.1 may not say, and a line that drops nothing
+    // had its rows dumped.
     let data_only = record.data["data_only"].as_bool().unwrap_or_else(|| {
-        pg_backup_targets(&record.command).is_some_and(|(_, data_only)| data_only)
+        let line = [record.command.as_str()];
+        !line.iter().any(|c| c.to_ascii_lowercase().contains("drop"))
     });
-    let mut script = file.clone();
+    // Put back from a script of its own: the dump as it is would leave its
+    // settings on the connection, and add the rows that are there again.
+    let script = file.with_extension("restore.sql");
     let mut kept = None;
     if data_only {
-        script = file.with_extension("restore.sql");
-        merge_script(&file, &script).with_context(|| {
+        let unset = record.data["unset"].as_array().cloned();
+        merge_script(&file, &script, &unset.unwrap_or_default()).with_context(|| {
             format!(
                 "nothing was changed: cannot read the dump {}",
                 file.display()
@@ -2705,57 +3214,109 @@ fn restore_pg(termaxa_dir: &Path, record: &BackupRecord) -> Result<String> {
         })?;
         make_private(&script, false)?;
     } else {
-        let tables: Vec<String> = record.data["tables"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|t| t.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let present = claim(termaxa_dir).and_then(|(id, ts)| {
-            let mut r = backup_pg(termaxa_dir, &id, &ts, &record.command, &tables, false)?;
+        // What the dump makes again, and drops first where it is there.
+        let (tables, inside, schemas) = (list("tables"), list("inside"), list("schemas"));
+        let ask = |d: Destructive| crate::pg::answer(&call, &[Step::Takes(d)], None);
+        let there = ask(Destructive::DropTable {
+            tables: tables.iter().chain(&inside).cloned().collect(),
+            cascade: true,
+            if_exists: true,
+        });
+        let there = there.ok().flatten().unwrap_or_default();
+        // A record made before 0.30.1 has a table as its statement had it.
+        let tables: Vec<String> = tables.iter().map(|t| there.own_name(t)).collect();
+        let ours = |name: &String| tables.contains(name) || inside.contains(name);
+        let there = there.reach;
+        let within = ask(Destructive::DropSchema {
+            schemas: schemas.clone(),
+            cascade: true,
+        });
+        let within = within.ok().flatten().unwrap_or_default().reach;
+        let now = Whole {
+            tables: tables
+                .iter()
+                .filter(|t| there.whole.contains(t))
+                .cloned()
+                .collect(),
+            schemas: within.schemas,
+            inside: within.inside,
+            // Made since, on top of what the dump drops.
+            constraints: there.constraints,
+            views: there.views.into_iter().filter(|(n, _)| !ours(n)).collect(),
+            ..Whole::default()
+        };
+        // Dropped, and not made again since, nothing is there to keep.
+        let mut found = !now.is_empty();
+        let present = kept_in(termaxa_dir, &record.command, "dump.sql", |file| {
+            found = found && now.dump(&call, file, None)?;
+            anyhow::ensure!(found, "nothing is there");
+            Ok(now.data(&call))
+        });
+        let present = present.and_then(|mut r| {
             r.note = format!(
-                "what was there before the rollback of {}: {}",
-                record.id, r.note
+                "what was there before the rollback of {}: pg_dump {} → {}",
+                record.id,
+                now.names(),
+                shown_file(&r)
             );
-            append_manifest(termaxa_dir, &r)?;
-            Ok(r.id)
+            append_manifest(termaxa_dir, &r).map(|()| r.id)
         });
         match present {
             Ok(id) => kept = Some(id),
-            // Dropped, and not made again since: nothing is there to keep.
-            Err(e) if e.to_string().contains("no matching tables") => {}
+            Err(_) if !found => {}
             Err(e) => bail!("nothing was changed: what is there now could not be kept: {e:#}"),
         }
+        let (before, after) = now.around();
+        let mut to = io::BufWriter::new(fs::File::create(&script)?);
+        make_private(&script, false)?;
+        to.write_all(before.as_bytes())?;
+        without_schemas(&file, &[], &mut to)?;
+        to.write_all(after.as_bytes())?;
+        to.flush()?;
     }
-    let out = psql
-        .args(["-w", "-X", "--single-transaction"])
-        .args(["-v", "ON_ERROR_STOP=1", "-f"])
-        .arg(&script)
-        .output();
-    if script != file {
-        let _ = fs::remove_file(&script);
-    }
+    psql.args(["-w", "-X", "-A", "-t", "--single-transaction"])
+        .args(["-v", "ON_ERROR_STOP=1", "-f"]);
+    let out = match call.is_inside() {
+        true => psql.arg("-").stdin(fs::File::open(&script)?).output(),
+        false => psql.arg(&script).output(),
+    };
+    let _ = fs::remove_file(&script);
     let out = out?;
     if !out.status.success() {
-        bail!(
-            "psql restore failed, and nothing was changed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        // The line it stopped at is the gate's own script's.
+        let text = String::from_utf8_lossy(&out.stderr);
+        let why = text.lines().find_map(|l| l.split_once("ERROR:"));
+        let why = why.map_or_else(|| text.trim().to_string(), |(_, why)| why.trim().into());
+        bail!("psql restore failed, and nothing was changed: {why}");
     }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let count = |tag: &str| -> u64 {
+        let done = text.lines().filter_map(|l| l.strip_prefix(tag));
+        done.filter_map(|n| n.trim().parse::<u64>().ok()).sum()
+    };
+    // What could not be put back beside the rest (`tried`).
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let left: Vec<&str> = stderr
+        .lines()
+        .filter_map(|l| l.split_once("WARNING:").map(|(_, why)| why.trim()))
+        .collect();
+    let left = match left.is_empty() {
+        true => String::new(),
+        false => format!("; {}", left.join("; ")),
+    };
     if data_only {
-        let rows: u64 = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|l| l.strip_prefix("INSERT 0 ")?.trim().parse::<u64>().ok())
-            .sum();
+        let set = match count("UPDATE ") {
+            0 => String::new(),
+            n => format!(", and {n} that pointed at them point there again"),
+        };
         return Ok(format!(
-            "{rows} row(s) put back from {}; the rows that were there were left as they are",
+            "{} row(s) put back from {}{set}; the rows that were there were left as they are{left}",
+            count("INSERT 0 "),
             file.display()
         ));
     }
     Ok(format!(
-        "restored from {}{}",
+        "restored from {}{}{left}",
         file.display(),
         kept_as(&kept)
     ))
@@ -2763,8 +3324,9 @@ fn restore_pg(termaxa_dir: &Path, record: &BackupRecord) -> Result<String> {
 
 /// Turn a dump of rows into one that puts back only what is missing. Each
 /// `COPY` goes into a table of its own for the length of the transaction,
-/// and from there the rows the real table does not have, counted, so two
-/// equal rows are two; a row whose key is taken by a newer one stays out. A
+/// and from there, all in one statement, go the rows the real tables do not
+/// have, counted, so two equal rows are two; a row whose key is taken by a
+/// newer one stays out. A
 /// sequence is moved forward and never back. Every name the script makes
 /// begins `termaxa_`: a row is compared by its table's alias, and an alias a
 /// column shares is the column.
@@ -2773,12 +3335,18 @@ fn restore_pg(termaxa_dir: &Path, record: &BackupRecord) -> Result<String> {
 /// stopped at the first row still there when the table has a key, and
 /// without one added every other row a second time and said "✓ restored"
 /// (0.30.0, Dec 23, 2026).
-fn merge_script(dump: &Path, script: &Path) -> io::Result<()> {
+///
+/// `unset` are the columns the deletion set in rows that stayed, by a
+/// foreign key: each gets back what it held where the row still has what the
+/// deletion put there. A table without a key has no row to find again.
+fn merge_script(dump: &Path, script: &Path, unset: &[serde_json::Value]) -> io::Result<()> {
     use std::io::BufRead;
     let mut from = io::BufReader::new(fs::File::open(dump)?);
     let mut to = io::BufWriter::new(fs::File::create(script)?);
     let mut line: Vec<u8> = Vec::new();
     let mut tables = 0usize;
+    let mut copied: Vec<String> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
     // Past a `COPY`, until its `\.`: rows, whatever they look like.
     let mut rows_of: Option<(String, String)> = None;
     loop {
@@ -2790,8 +3358,7 @@ fn merge_script(dump: &Path, script: &Path) -> io::Result<()> {
             to.write_all(&line)?;
             if line.trim_ascii_end() == b"\\." {
                 let was = format!("pg_temp.termaxa_was_{tables}");
-                writeln!(
-                    to,
+                missing.push(format!(
                     "INSERT INTO {table} ({columns}) OVERRIDING SYSTEM VALUE \
                      SELECT {columns} FROM (SELECT termaxa_a.*, \
                      termaxa_a::pg_catalog.text AS termaxa_row, \
@@ -2799,11 +3366,12 @@ fn merge_script(dump: &Path, script: &Path) -> io::Result<()> {
                      AS termaxa_nth FROM {was} termaxa_a) termaxa_was WHERE NOT EXISTS \
                      (SELECT 1 FROM (SELECT termaxa_b::pg_catalog.text AS termaxa_row, \
                      pg_catalog.row_number() OVER (PARTITION BY termaxa_b::pg_catalog.text) \
-                     AS termaxa_nth FROM (SELECT {columns} FROM {table}) termaxa_b) termaxa_now \
+                     AS termaxa_nth FROM (SELECT {columns} FROM ONLY {table}) termaxa_b) termaxa_now \
                      WHERE termaxa_now.termaxa_row = termaxa_was.termaxa_row \
                      AND termaxa_now.termaxa_nth = termaxa_was.termaxa_nth) \
-                     ON CONFLICT DO NOTHING;"
-                )?;
+                     ON CONFLICT DO NOTHING RETURNING 1"
+                ));
+                to.write_all(b"\n")?;
                 rows_of = None;
             }
             continue;
@@ -2820,6 +3388,7 @@ fn merge_script(dump: &Path, script: &Path) -> io::Result<()> {
                 to,
                 "COPY pg_temp.termaxa_was_{tables} ({columns}) FROM stdin;"
             )?;
+            copied.push(table.clone());
             rows_of = Some((table, columns));
         } else if let Some((sequence, value, called)) = sequence_set(text.trim_end()) {
             writeln!(
@@ -2829,8 +3398,57 @@ fn merge_script(dump: &Path, script: &Path) -> io::Result<()> {
                 sequence.replace("''", "'")
             )?;
         } else {
-            to.write_all(&line)?;
+            to.write_all(for_this_transaction(text.trim_end()).as_bytes())?;
+            to.write_all(b"\n")?;
         }
+    }
+    // One statement, whose foreign keys are looked at when it ends: a row
+    // goes back before the one it points at, and two tables may each point
+    // at the other.
+    if !missing.is_empty() {
+        let with: Vec<String> = missing
+            .iter()
+            .enumerate()
+            .map(|(n, insert)| format!("termaxa_put_{n} AS ({insert})"))
+            .collect();
+        let counts: Vec<String> = (0..missing.len())
+            .map(|n| format!("(SELECT pg_catalog.count(*) FROM termaxa_put_{n})"))
+            .collect();
+        writeln!(
+            to,
+            "WITH {}\nSELECT 'INSERT 0 ' || ({});",
+            with.join(",\n"),
+            counts.join(" + ")
+        )?;
+    }
+    for u in unset {
+        let key: Vec<&str> = u["key"].as_array().map_or(Vec::new(), |k| {
+            k.iter().filter_map(serde_json::Value::as_str).collect()
+        });
+        let (Some(table), Some(column)) = (u["table"].as_str(), u["column"].as_str()) else {
+            continue;
+        };
+        let Some(n) = copied.iter().position(|t| t == table) else {
+            continue;
+        };
+        if key.is_empty() {
+            continue;
+        }
+        let same: Vec<String> = key
+            .iter()
+            .map(|k| format!("termaxa_a.{k}::pg_catalog.text = termaxa_b.{k}::pg_catalog.text"))
+            .collect();
+        let left = u["to"].as_str().unwrap_or("NULL");
+        writeln!(
+            to,
+            "UPDATE ONLY {table} termaxa_b SET {column} = termaxa_a.{column} \
+             FROM pg_temp.termaxa_was_{} termaxa_a WHERE {} \
+             AND termaxa_a.{column} IS NOT NULL \
+             AND termaxa_b.{column}::pg_catalog.text IS NOT DISTINCT FROM ({left})::pg_catalog.text \
+             AND termaxa_a.{column}::pg_catalog.text IS DISTINCT FROM ({left})::pg_catalog.text;",
+            n + 1,
+            same.join(" AND ")
+        )?;
     }
     to.flush()
 }
@@ -3787,10 +4405,10 @@ mod tests {
             ),
         );
         let script = tmp.path().join("restore.sql");
-        merge_script(&dump, &script).unwrap();
+        merge_script(&dump, &script, &[]).unwrap();
         let text = std::fs::read_to_string(&script).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "SET search_path = '';");
+        assert_eq!(lines[0], "SET LOCAL search_path = '';");
         assert_eq!(
             lines[1],
             "CREATE TEMPORARY TABLE termaxa_was_1 ON COMMIT DROP AS SELECT id, n FROM \
@@ -3801,71 +4419,92 @@ mod tests {
             lines[3..6],
             ["1\ta", "COPY public.fake (x) FROM stdin;", "\\."]
         );
-        assert!(
-            lines[6].starts_with("INSERT INTO public.users (id, n) OVERRIDING SYSTEM VALUE")
-                && lines[6].ends_with("ON CONFLICT DO NOTHING;"),
-            "{}",
-            lines[6]
-        );
+        assert_eq!(lines[6], "");
         assert!(lines[7].contains("SELECT \"a b\" FROM public.\"odd (name)\""));
         assert_eq!(
             lines[11],
             "SELECT pg_catalog.setval('public.users_id_seq', 3, true) FROM \
              public.users_id_seq WHERE last_value < 3;"
         );
-        assert_eq!(lines[12..], ["-- done"]);
+        assert_eq!(lines[12], "-- done");
+        // One statement at the end: a row goes back before the one it points
+        // at, and what points at what is looked at when all of them are in.
+        assert!(
+            lines[13].starts_with(
+                "WITH termaxa_put_0 AS (INSERT INTO public.users (id, n) OVERRIDING SYSTEM VALUE"
+            ) && lines[13].ends_with("ON CONFLICT DO NOTHING RETURNING 1),"),
+            "{}",
+            lines[13]
+        );
+        assert!(lines[14].starts_with("termaxa_put_1 AS (INSERT INTO public.\"odd (name)\""));
+        assert_eq!(
+            lines[15..],
+            [
+                "SELECT 'INSERT 0 ' || ((SELECT pg_catalog.count(*) FROM termaxa_put_0) + \
+              (SELECT pg_catalog.count(*) FROM termaxa_put_1));"
+            ]
+        );
         // No alias of the script's is a name a column has.
-        for word in lines[6].split([' ', '(', ')', '.', ',', ';', ':']) {
+        for word in lines[13].split([' ', '(', ')', '.', ',', ';', ':']) {
             assert!(
                 !["w", "n", "was", "now", "a", "b"].contains(&word)
-                    || word == "n" && lines[6].contains("id, n"),
+                    || word == "n" && lines[13].contains("id, n"),
                 "{word}"
             );
         }
     }
 
+    /// What a preview says is copied of what SQL takes: rows where the table
+    /// stays, the table and its definition where it goes.
     #[test]
-    fn a_truncate_is_insured_with_data_only_and_a_drop_with_the_schema() {
-        let (tables, data_only) = pg_backup_targets(r#"psql -d shop -c "TRUNCATE users""#)
-            .expect("a truncate is insurable");
-        assert_eq!(tables, ["users"]);
-        assert!(data_only, "the table survives a truncate; only its rows go");
-
-        let (tables, data_only) = pg_backup_targets(r#"psql -d shop -c "DROP TABLE users""#)
-            .expect("a drop is insurable");
-        assert_eq!(tables, ["users"]);
-        assert!(
-            !data_only,
-            "a drop takes the table itself, so the schema has to be in the dump"
-        );
-    }
-
-    #[test]
-    fn insurance_needs_a_psql_command_carrying_a_destructive_statement() {
-        assert!(
-            pg_backup_targets(r#"mysql -e "DROP TABLE users""#).is_none(),
-            "another client is not psql"
-        );
-        assert!(
-            pg_backup_targets(r#"evilpsql -d shop -c "TRUNCATE users""#).is_none(),
-            "a look-alike is not psql either — `ends_with` said it was"
-        );
-        assert!(
-            pg_backup_targets(r#"psql.exe -d shop -c "TRUNCATE users""#).is_some(),
-            "the Windows binary is psql, and was uninsured until the stem test"
-        );
-        assert!(
-            pg_backup_targets("psql -d shop").is_none(),
-            "no statement, nothing to insure against"
-        );
-        assert!(
-            pg_backup_targets(r#"psql -d shop -c "SELECT 1""#).is_none(),
-            "a read destroys nothing"
-        );
-        assert!(
-            pg_backup_targets(r#"psql -d shop --command "TRUNCATE users""#).is_some(),
-            "the long spelling is the same flag"
-        );
+    fn rows_are_copied_where_a_table_stays_and_the_table_where_it_goes() {
+        let cwd = test_cwd();
+        for (sql, said) in [
+            ("TRUNCATE users", "copy users (data) before execution"),
+            (
+                "DELETE FROM users WHERE id = 1",
+                "copy users (data) before execution",
+            ),
+            (
+                "DROP TABLE users",
+                "pg_dump users (schema+data) before execution",
+            ),
+            (
+                "DROP SCHEMA public CASCADE",
+                "pg_dump the schema public (schema+data) before execution",
+            ),
+            (
+                "DROP TABLE a, b; DELETE FROM c; TRUNCATE c",
+                "pg_dump a, b (schema+data) before execution; copy c (data) before execution",
+            ),
+        ] {
+            let line = format!("psql -d shop -c '{sql}'");
+            assert_eq!(plan(&line, &cwd).as_deref(), Some(said), "{line}");
+        }
+        for (line, why) in [
+            (
+                r#"mysql -e "DROP TABLE users""#,
+                "another client is not psql",
+            ),
+            (
+                r#"evilpsql -d shop -c "TRUNCATE users""#,
+                "a look-alike is not psql either: `ends_with` said it was",
+            ),
+            ("psql -d shop", "no statement, nothing to insure against"),
+            (r#"psql -d shop -c "SELECT 1""#, "a read destroys nothing"),
+            (
+                r#"psql -d shop -c "TRUNCATE $T""#,
+                "which table it is, nobody knows before it runs",
+            ),
+        ] {
+            assert_eq!(plan(line, &cwd), None, "{why}");
+        }
+        for line in [
+            r#"psql.exe -d shop -c "TRUNCATE users""#,
+            r#"psql -d shop --command "TRUNCATE users""#,
+        ] {
+            assert!(plan(line, &cwd).is_some(), "{line}");
+        }
     }
 
     #[test]
@@ -4037,7 +4676,7 @@ mod tests {
             &test_cwd(),
         )
         .expect("the insurable segment must be found");
-        assert!(planned.contains("pg_dump"), "{planned}");
+        assert!(planned.contains("copy users (data)"), "{planned}");
     }
 
     #[test]
@@ -4715,29 +5354,38 @@ mod tests {
     // does with their EXIT STATUS — which a script can produce exactly.
     // -----------------------------------------------------------------------
 
-    /// Put `name` on PATH as a script exiting with `code`, for the life of the
-    /// returned guard. PATH is process-global, so every caller holds `TestEnv`.
+    /// Put a `psql` and a `pg_dump` on PATH for the life of the returned
+    /// guard. The first answers the catalogue's question with `reached`, one
+    /// answer a line, and ends any other script with `code`; the second
+    /// writes the file it is told to and ends with `code`. PATH is
+    /// process-global, so every caller holds `TestEnv`.
     #[cfg(unix)]
-    fn stub_on_path(env: &TestEnv, name: &str, code: i32) -> PathGuard {
+    fn a_database(env: &TestEnv, reached: &[&str], code: i32) -> PathGuard {
         use std::os::unix::fs::PermissionsExt as _;
         let bin_dir = env.root().join("stub-bin");
         std::fs::create_dir_all(&bin_dir).expect("stub dir must be creatable");
-        let path = bin_dir.join(name);
-        // Write the -f target if asked for one, so a "successful" dump leaves
-        // the file its record will name.
-        std::fs::write(
-            &path,
-            "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-f\" ]; then : > \"$2\"; fi\n  \
-             shift\ndone\necho 'stub' >&2\n"
-                .to_string()
-                + &format!("exit {code}\n"),
-        )
-        .expect("stub must be writable");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("stub must be executable");
-        // Written is not yet executable under parallel load — see #51 and the
-        // helper's own note. Same shape as the preview stub, same wait.
-        crate::testutil::wait_until_executable(&path);
+        let answers = bin_dir.join("answers");
+        std::fs::write(&answers, reached.join("\n") + "\n").expect("writable");
+        let psql = format!(
+            "#!/bin/sh\ncase \"$(cat)\" in *RECURSIVE*) exec cat '{}';; esac\n\
+             echo 'COPY public.users (id) FROM stdin;'; echo 1; echo '\\.'\n\
+             echo 'ERROR:  stub' >&2\nexit {code}\n",
+            answers.display()
+        );
+        let pg_dump = format!(
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-f\" ]; then echo dumped > \"$2\"; fi\n  \
+             shift\ndone\necho 'stub' >&2\nexit {code}\n"
+        );
+        for (name, text) in [("psql", psql), ("pg_dump", pg_dump)] {
+            let path = bin_dir.join(name);
+            std::fs::write(&path, text).expect("stub must be writable");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("stub must be executable");
+            // Written is not yet executable under parallel load: see #51 and
+            // the helper's own note. Same shape as the preview stub, same
+            // wait.
+            crate::testutil::wait_until_executable(&path);
+        }
 
         let previous = std::env::var_os("PATH");
         let combined = match &previous {
@@ -4747,6 +5395,9 @@ mod tests {
         std::env::set_var("PATH", combined);
         PathGuard { previous }
     }
+
+    #[cfg(unix)]
+    const USERS_ROWS: &str = r#"{"rows":"public.users","columns":"id","key":["id"]}"#;
 
     /// Restores PATH on drop, so a failing assertion cannot leave a stub
     /// binary in front of the real one for the rest of the process.
@@ -4768,41 +5419,99 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_dump_that_failed_is_not_recorded_as_insurance() {
-        // The one lie insurance must never tell. `hook` ignores an Err from
-        // `take` and proceeds, so the error is what keeps a phantom record
-        // out of the manifest.
+        // The one lie insurance must never tell: a phantom record in the
+        // manifest, for rows no file holds.
         let env = TestEnv::new("bk-pg-fail");
-        let _guard = stub_on_path(&env, "pg_dump", 1);
         let state = env.root().join("state");
-
-        let err = take(&state, r#"psql -d shop -c "TRUNCATE users""#, &test_cwd())
-            .expect_err("a dump that did not run is not a backup");
-        assert!(err.to_string().contains("pg_dump failed"), "{err}");
-        assert!(
-            !state.join("backups").join("manifest.jsonl").exists(),
-            "nothing may be recorded for a dump that failed"
-        );
+        for (reached, sql, why) in [
+            (USERS_ROWS, "TRUNCATE users", "stub"),
+            (
+                r#"{"whole":"public.users"}"#,
+                "DROP TABLE users",
+                "pg_dump failed",
+            ),
+        ] {
+            let _guard = a_database(&env, &[reached], 1);
+            let err = take(&state, &format!("psql -d shop -c '{sql}'"), &test_cwd())
+                .expect_err("a dump that did not run is not a backup");
+            assert!(err.to_string().contains(why), "{err}");
+            assert!(err.to_string().contains("public.users"), "{err}");
+            assert!(
+                !state.join("backups").join("manifest.jsonl").exists(),
+                "nothing may be recorded for a dump that failed"
+            );
+            let left = std::fs::read_dir(state.join("backups")).unwrap();
+            let left: Vec<_> = left
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.is_dir())
+                .collect();
+            assert_eq!(left, Vec::<PathBuf>::new(), "and nothing of it is left");
+        }
     }
 
+    /// One statement can take rows and another a whole table: each is kept
+    /// its own way, and the line has one backup.
     #[cfg(unix)]
     #[test]
     fn a_successful_dump_is_recorded_with_the_file_it_wrote() {
         let env = TestEnv::new("bk-pg-ok");
-        let _guard = stub_on_path(&env, "pg_dump", 0);
         let state = env.root().join("state");
-
-        let record = take(&state, r#"psql -d shop -c "TRUNCATE users""#, &test_cwd())
+        let whole = r#"{"whole":"public.old"}"#;
+        let constraint = r#"{"constraint":"fk","on":"public.kept","is":"FOREIGN KEY (o) REFERENCES public.old(id)"}"#;
+        let _guard = a_database(&env, &[USERS_ROWS, whole, constraint], 0);
+        let line = "psql -d shop -c 'DELETE FROM users; DROP TABLE old CASCADE'";
+        let record = take(&state, line, &test_cwd())
             .expect("the dump must succeed")
-            .expect("a truncate is insurable");
-
-        assert_eq!(record.kind, "pg-dump");
-        let file = record.data["file"]
-            .as_str()
-            .expect("the record names a file");
-        assert!(
-            Path::new(file).is_file(),
-            "the record must name a dump that exists: {file}"
+            .expect("both are insurable");
+        assert_eq!(record.kind, "several");
+        let parts = record.data["parts"].as_array().unwrap();
+        let text = |part: &serde_json::Value| {
+            assert_eq!(part["kind"], "pg-dump");
+            std::fs::read_to_string(part["data"]["file"].as_str().unwrap())
+                .expect("the record must name a dump that exists")
+        };
+        assert_eq!(parts[0]["data"]["data_only"], true);
+        assert!(text(&parts[0]).ends_with("COPY public.users (id) FROM stdin;\n1\n\\.\n"));
+        assert_eq!(parts[1]["data"]["data_only"], false);
+        let whole = text(&parts[1]);
+        let lines: Vec<&str> = whole.lines().collect();
+        assert_eq!(
+            lines[..2],
+            [
+                "ALTER TABLE IF EXISTS ONLY public.kept DROP CONSTRAINT IF EXISTS fk;",
+                "dumped"
+            ],
+            "a table something points at is not dropped"
         );
+        assert!(
+            whole.contains("ADD CONSTRAINT fk FOREIGN KEY (o) REFERENCES public.old(id);"),
+            "{whole}"
+        );
+    }
+
+    /// A table, or a database, that is not there has nothing to lose, and a
+    /// line that drops it if it is there is not a line with no copy.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_kept_of_what_is_not_there_and_nothing_is_missed() {
+        let env = TestEnv::new("bk-pg-none");
+        let state = env.root().join("state");
+        let _guard = a_database(&env, &[r#"{"absent":0}"#], 1);
+        let line = "psql -d shop -c 'DROP TABLE IF EXISTS new'";
+        let taken = super::take(&state, line, losses(line, &test_cwd()));
+        assert!(taken.record.is_none());
+        assert_eq!(taken.missing(), None);
+
+        for (line, said) in [
+            (
+                "psql -c 'TRUNCATE $T'",
+                "a table (its name is in a variable)",
+            ),
+            ("psql -c 'DROP OWNED BY app'", "everything a role owns"),
+        ] {
+            let taken = super::take(&state, line, losses(line, &test_cwd()));
+            assert!(taken.missing().unwrap().contains(said), "{line}");
+        }
     }
 
     #[cfg(unix)]
@@ -4812,7 +5521,7 @@ mod tests {
         let state = env.root().join("state");
         {
             // Take a real record first, with a dump that works.
-            let _guard = stub_on_path(&env, "pg_dump", 0);
+            let _guard = a_database(&env, &[USERS_ROWS], 0);
             take(&state, r#"psql -d shop -c "TRUNCATE users""#, &test_cwd())
                 .expect("the dump must succeed")
                 .expect("a truncate is insurable");
@@ -4820,10 +5529,98 @@ mod tests {
 
         // Then fail the restore: reporting success here would leave someone
         // believing their data came back.
-        let _guard = stub_on_path(&env, "psql", 1);
+        let _guard = a_database(&env, &[], 1);
         let id = list(&state).expect("the manifest must read")[0].id.clone();
         let err = restore(&state, &id).expect_err("a failed restore is not a restore");
         assert!(err.to_string().contains("psql restore failed"), "{err}");
+    }
+
+    /// A schema is put back without being dropped, for what was made in it
+    /// since, and the rows of its tables are rows, whatever they look like.
+    #[test]
+    fn a_dump_of_a_schema_does_not_drop_it() {
+        let tmp = TempTree::new("bk-schema");
+        let part = tmp.file(
+            "part.sql",
+            "DROP TABLE IF EXISTS shop.a;\nDROP SCHEMA IF EXISTS shop;\nCREATE SCHEMA shop;\n\
+             CREATE TABLE shop.a (t text);\nCOPY shop.a (t) FROM stdin;\nCREATE SCHEMA shop;\n\\.\n",
+        );
+        let mut out = Vec::new();
+        without_schemas(&part, &["shop".into()], &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "DROP TABLE IF EXISTS shop.a;\nCREATE TABLE shop.a (t text);\n\
+             COPY shop.a (t) FROM stdin;\nCREATE SCHEMA shop;\n\\.\n"
+        );
+    }
+
+    /// What `pg_dump` sets its session to is set for the transaction the
+    /// dump is put back in, and a function's body is left as it is.
+    #[test]
+    fn a_restore_leaves_no_setting_behind() {
+        for (line, want) in [
+            (
+                "SET statement_timeout = 0;",
+                "SET LOCAL statement_timeout = 0;",
+            ),
+            (
+                "SET client_encoding = 'UTF8';",
+                "SET LOCAL client_encoding = 'UTF8';",
+            ),
+            (
+                "SELECT pg_catalog.set_config('search_path', '', false);",
+                "SELECT pg_catalog.set_config('search_path', '', true);",
+            ),
+            (
+                "SET default_tablespace = '';",
+                "SET LOCAL default_tablespace = '';",
+            ),
+        ] {
+            assert_eq!(for_this_transaction(line), want);
+        }
+        for line in [
+            "SET name = 'x'",
+            "SET name = 'x';",
+            "    SET search_path TO 'public'",
+            "UPDATE users",
+            "SET row_security = off",
+            "",
+        ] {
+            assert_eq!(for_this_transaction(line), line);
+        }
+    }
+
+    /// A column a deletion set to null in rows that stayed gets back what it
+    /// held, in the row of the same key and where nobody has set it since.
+    #[test]
+    fn a_column_a_deletion_set_is_set_back() {
+        let tmp = TempTree::new("bk-unset");
+        let dump = tmp.file(
+            "dump.sql",
+            "COPY public.users (id) FROM stdin;\n1\n\\.\n\
+             COPY public.notes (id, u, w) FROM stdin;\n7\t1\t2\n\\.\n",
+        );
+        let script = tmp.path().join("restore.sql");
+        let unset = |to: serde_json::Value, key: &[&str]| serde_json::json!({"table": "public.notes", "key": key, "column": "u", "to": to});
+        let updates = |unset: serde_json::Value| -> Vec<String> {
+            merge_script(&dump, &script, &[unset]).unwrap();
+            let text = std::fs::read_to_string(&script).unwrap();
+            let lines = text.lines().filter(|l| l.starts_with("UPDATE"));
+            lines.map(String::from).collect()
+        };
+        let one = updates(unset(serde_json::Value::Null, &["id", "w"]));
+        assert_eq!(one.len(), 1);
+        for part in [
+            "UPDATE ONLY public.notes termaxa_b SET u = termaxa_a.u",
+            "FROM pg_temp.termaxa_was_2 termaxa_a",
+            "termaxa_a.id::pg_catalog.text = termaxa_b.id::pg_catalog.text AND termaxa_a.w",
+            "IS NOT DISTINCT FROM (NULL)::pg_catalog.text",
+        ] {
+            assert!(one[0].contains(part), "{part}: {}", one[0]);
+        }
+        let to_default = updates(unset("0".into(), &["id"]));
+        assert!(to_default[0].contains("IS NOT DISTINCT FROM (0)"));
+        assert!(updates(unset(serde_json::Value::Null, &[])).is_empty());
     }
 
     #[test]
