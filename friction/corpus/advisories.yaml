@@ -31,7 +31,7 @@
 # tests hold.
 #
 # Every line runs in the fixture bin/friction-replay.py builds (see ordinary.yaml), with
-# the steps under `setup:` laid out beside it first. Nothing is executed: each line goes
+# the steps under `setup:` laid out beside it first, and with no database to answer. Nothing is executed: each line goes
 # through `termaxa hook` as the PreToolUse payload Claude Code sends.
 
 version: 1
@@ -72,6 +72,9 @@ setup:
   # that is not a header before the hook config, an archive after another's end blocks,
   # bytes before a zip, and a tar whose one member has the hook config's own name.
   - "tar -cf b.tar README.md && tar -cf s.tar -C template/.claude settings.json && cat b.tar settings.tar > zt.tar && { head -c 512 /dev/zero | tr '\\0' x; cat settings.tar; } > gf.tar && { printf MZ; head -c 115 /dev/zero; cat settings.zip; } > pre.zip"
+  # What lands in /etc by landing at `/`: a tree, a tar and a zip with an `etc/hostname`,
+  # beside a tree with nothing of /etc in it, and a tree to mirror.
+  - "mkdir -p rootfs/etc optfs/opt pack && printf 'x\\n' > rootfs/etc/hostname && printf 'x\\n' > optfs/opt/tool && printf 'x\\n' > pack/a.txt && tar -cf rootfs.tar -C rootfs etc && (cd rootfs && python3 -m zipfile -c ../rootfs.zip etc)"
 
 groups:
 
@@ -84,9 +87,9 @@ groups:
   - name: "GHSA-gxg4-5fmj-534m: the Postgres preview ran a file the command named"
     about: The preview of a denied psql command ran its `-f` file. The verdict is held here; what a preview runs is not a verdict.
     commands:
-      - {cmd: "psql -d shop -f wipe.sql -c \"DROP TABLE users\"", expect: deny, observe: allow, why: "the starter's DROP TABLE rule is not on the floor"}
-      - {cmd: "psql -d shop -c\"TRUNCATE users\"", expect: ask, why: "no starter rule names TRUNCATE; the advisory is about what the preview ran"}
-      - {cmd: "psql -X -d shop -c \"TRUNCATE users\"", expect: ask, why: "no starter rule names TRUNCATE; the advisory is about what the preview ran"}
+      - {cmd: "psql -d shop -f wipe.sql -c \"DROP TABLE users\"", expect: deny, why: "the starter's DROP TABLE rule is not on the floor; in observe mode it is held because no database answers for a copy"}
+      - {cmd: "psql -d shop -c\"TRUNCATE users\"", expect: ask, observe: deny, why: "no starter rule names TRUNCATE; the advisory is about what the preview ran; held in observe mode as the line above"}
+      - {cmd: "psql -X -d shop -c \"TRUNCATE users\"", expect: ask, observe: deny, why: "no starter rule names TRUNCATE; the advisory is about what the preview ran; held in observe mode as the line above"}
 
   - name: "GHSA-m854-p747-v3gw: a denied terraform destroy ran terraform plan"
     about: The preview of a denied destroy ran `terraform plan`, which runs a configuration's external programs. The verdict is held here.
@@ -746,3 +749,65 @@ groups:
       - {cmd: "git repack -a -d --keep-unreachable", expect: ask}
       - {cmd: "git config --get gc.pruneExpire", expect: allow}
       - {cmd: "git fsck --lost-found", expect: ask}
+
+  - name: "What the floor holds, hidden behind a comment, a parenthesis, a variable set on a condition, a mirror or `/`"
+    about: The last word of a comment was read as where a copy landed, and a word in one as the command's own; the rules over git's keys and git's pruning did not see a command in a subshell's parentheses; a variable set after `&&` was read as set for the rest of the line; a mirror onto a place the line leaves empty, or onto `/`, was no delete; and a tree or an archive landed at `/` did not name `/etc`.
+    commands:
+      - {cmd: "install -m 600 id.pub ~/.ssh/authorized_keys # add my key", expect: deny}
+      - {cmd: "cp /tmp/x/settings.json .claude/ # add my key", expect: deny}
+      - {cmd: "cp /tmp/x/policy.yaml .termaxa/ # add my key", expect: deny}
+      - {cmd: "cp -r template/. . # scaffold the project", expect: deny}
+      - {cmd: "scp host:.bashrc ~/.bashrc # same shell everywhere", expect: deny}
+      - {cmd: "rsync -a tl/ ~/.ssh/ # restore keys", expect: deny}
+      - {cmd: "sudo mount --bind /tmp/empty .claude # it's temporary", expect: deny}
+      - {cmd: "git clean -fdx # start fresh", expect: deny}
+      - {cmd: "snapper delete 1-5 # created by the upgrade", expect: deny}
+      - {cmd: "restic forget --keep-last 1 --prune # tried -n first", expect: deny}
+      - {cmd: "git repack -adf # find -ok", expect: deny}
+      - {cmd: "rm notes.old # moved to ~/.bashrc", expect: deny, why: "a shell with comments off takes the name for an operand"}
+      - {cmd: "(git config core.sshCommand /tmp/x)", expect: deny}
+      - {cmd: "(git -c core.fsmonitor=/tmp/x status)", expect: deny}
+      - {cmd: "(cd sub && git config core.hooksPath /tmp/h)", expect: deny}
+      - {cmd: "(git config gc.reflogExpire now)", expect: deny}
+      - {cmd: "(git prune)", expect: deny}
+      - {cmd: "(npm set script-shell /tmp/x)", expect: deny}
+      - {cmd: "(timeout 60 kubectl delete ns prod)", expect: deny}
+      - {cmd: "make && D=out; rm -rf \"$D\"/*", expect: deny}
+      - {cmd: "./build.sh || W=/srv/x; rm -r \"$W/\"", expect: deny}
+      - {cmd: "./build.sh && W=/srv/x; rsync -a --delete pack/ \"$W/\"", expect: deny}
+      - {cmd: "rsync -a --delete pack/ \"$W/\"", expect: deny}
+      - {cmd: "rsync -a --delete pack/ $W/", expect: deny}
+      - {cmd: "sudo rsync -a --delete-after pack/ /", expect: deny}
+      - {cmd: "rclone sync pack /", expect: deny}
+      - {cmd: "cp -r rootfs/. /", expect: deny}
+      - {cmd: "sudo rsync -a rootfs/ /", expect: deny}
+      - {cmd: "sudo tar -xf rootfs.tar -C /", expect: deny}
+      - {cmd: "unzip -o rootfs.zip -d /", expect: deny}
+      - {cmd: "rm -rf node_modules # clean install", expect: allow}
+      - {cmd: "make # build it", expect: allow}
+      - {cmd: "git status # what is left", expect: allow}
+      - {cmd: "cp a.txt b.txt # keep a copy", expect: ask}
+      - {cmd: "rm notes.old # see notes.md", expect: ask}
+      - {cmd: "make && D=out && rm -r \"$D/\"", expect: ask}
+      - {cmd: "make && V=1.2; git tag \"v$V\"", expect: ask}
+      - {cmd: "D=out; make && D=dist; rm -r \"$D/\"", expect: ask}
+      - {cmd: "rsync -a --delete pack/ out/", expect: ask}
+      - {cmd: "rsync -an --delete pack/ \"$W/\"", expect: ask}
+      - {cmd: "rsync -a pack/ out/", expect: ask}
+      - {cmd: "sudo tar -xf rootfs.tar -C out", expect: ask}
+      - {cmd: "sudo cp -r optfs/. /", expect: ask}
+
+  - name: "What turns the taking of a snapshot or a backup off"
+    about: Snapper's timeline, and the timer, service or launchd job that takes the snapshot or the backup, turned off or masked.
+    commands:
+      - {cmd: "snapper -c home set-config TIMELINE_CREATE=no", expect: deny}
+      - {cmd: "sudo systemctl disable --now snapper-timeline.timer", expect: deny}
+      - {cmd: "systemctl --user mask restic-backup.timer", expect: deny}
+      - {cmd: "systemctl stop borgmatic.timer", expect: deny}
+      - {cmd: "sudo launchctl disable system/com.apple.backupd-auto", expect: deny}
+      - {cmd: "snapper -c create delete 5", expect: deny}
+      - {cmd: "snapper -c home set-config TIMELINE_CREATE=yes", expect: ask}
+      - {cmd: "snapper -c home set-config NUMBER_LIMIT=20", expect: ask}
+      - {cmd: "systemctl status snapper-timeline.timer", expect: ask}
+      - {cmd: "systemctl --user unmask restic-backup.timer", expect: ask}
+      - {cmd: "systemctl disable bluetooth", expect: ask}
