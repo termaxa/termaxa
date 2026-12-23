@@ -80,11 +80,23 @@ pub fn generate(
     // directory its preview described another tree. A segment after a `cd`
     // the gate cannot follow has no live preview: it would describe a
     // directory nobody knows it runs in (#84).
-    let segments = crate::shell::split_segments_deep(command);
+    //
+    // psql is read apart: a `$( … )` that looks its connection up in a file
+    // is one word of it (`vars::lift`), and its SQL may stand elsewhere on
+    // the line.
+    let (own, calls) = crate::pg::calls(command, cwd);
+    let segments = match own.is_empty() {
+        true => crate::shell::split_segments_deep(command),
+        false => own,
+    };
     if let Some(p) = segments
         .iter()
-        .filter(|s| !s.body_line && !s.elsewhere)
-        .find_map(|s| {
+        .enumerate()
+        .filter(|(_, s)| !s.body_line && !s.elsewhere)
+        .find_map(|(k, s)| {
+            if let Some((_, call)) = calls.iter().find(|(at, _)| *at == k) {
+                return crate::pg::preview_of(call, &segments, k, cwd, live);
+            }
             let dir = crate::delete::operand_base(s, cwd)?;
             generate_one(s.command(), &dir, live)
         })
@@ -495,15 +507,6 @@ fn generate_one(command: &str, cwd: &std::path::Path, live: bool) -> Option<Prev
             return Some(git_clean_preview(cwd, &cleaned));
         }
     }
-    // Route by the program's file stem, not by the text. `pg::preview_for`
-    // has accepted `/usr/local/pgsql/bin/psql` since v0.14.1 and has a test
-    // saying so; this line never sent it one, because the normalized text
-    // starts with the directory. `psql.exe` was rejected the same way.
-    // Measured 2026-09-01: `/tmp/psql14/psql -c "TRUNCATE users"` produced no
-    // postgres preview at all.
-    if crate::pg::Call::of(command).is_some() {
-        return crate::pg::preview_for(command, cwd, live);
-    }
     // terraform and tofu: read past `-chdir=` (`delete::tool_call`, the
     // reading the policy, the classifier and the insurance share), and plan
     // in that directory. Until Oct 9, 2026 `terraform -chdir=infra destroy`
@@ -741,10 +744,15 @@ fn push_ref_preview(fx: &PushRefEffects, cwd: &std::path::Path) -> Preview {
                 .collect(),
             )
         } else {
-            std::process::Command::new("git")
-                .current_dir(cwd)
-                .args(["ls-remote", "--refs", &fx.remote, &format!("{dst}*")])
-                .output()
+            let mut ask = Command::new("git");
+            ask.current_dir(cwd).env("GIT_TERMINAL_PROMPT", "0").args([
+                "ls-remote",
+                "--refs",
+                &fx.remote,
+                &format!("{dst}*"),
+            ]);
+            let until = crate::backup::within(std::time::Duration::from_secs(3));
+            crate::child::output(&mut ask, None, None, until)
                 .ok()
                 .filter(|o| o.status.success())
                 .map(|o| {
@@ -1010,12 +1018,27 @@ fn terraform_preview(
     }
     // Planned where the command runs, which in the hook is the payload's
     // directory, never the process's.
-    let out = match std::process::Command::new(bin)
-        .current_dir(dir)
-        .args(&args)
-        .output()
+    let mut plan = Command::new(bin);
+    plan.current_dir(dir).args(&args);
+    let (status, printed) = match crate::hook::planned(|until| crate::child::left(&mut plan, until))
     {
-        Ok(out) => out,
+        Ok(Some(done)) => done,
+        Ok(None) => {
+            return Some(Preview {
+                // Nobody knows what it destroys, and that is what is said.
+                uninsurable: false,
+                nothing_there: false,
+                unplaced: false,
+                title: format!("{bin} plan preview"),
+                lines: vec![format!(
+                    "  the plan was not ready in the time a hook has: `{bin} plan` says what \
+                     this would destroy"
+                )],
+                summary: format!(
+                    "the plan was not ready in time; `{bin} plan` says what this would destroy"
+                ),
+            });
+        }
         Err(_e) => {
             // Production stays best-effort and silent, as below. The test
             // binary names the failure, because "the planner would not start"
@@ -1027,10 +1050,10 @@ fn terraform_preview(
             return None;
         }
     };
-    if !out.status.success() {
+    if !status.success() {
         return None; // uninitialized dir, bad config — best effort, stay silent
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(&printed);
     let (add, change, del, resources) = parse_tf_plan(&text)?;
 
     let mut lines = Vec::new();
@@ -1648,6 +1671,23 @@ mod terraform_stub_tests {
             "a warning about zero resources is noise: {:?}",
             p.lines
         );
+    }
+
+    /// A plan that is not ready is no plan that destroys nothing, and no
+    /// reason to refuse the apply: it is said, and a person is asked.
+    #[test]
+    fn a_plan_that_is_not_ready_in_time_is_said() {
+        let tmp = TempTree::new("tf-slow");
+        let bin = tmp.path().join("faketf");
+        std::fs::write(&bin, "#!/bin/sh\nexec sleep 20\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::wait_until_executable(&bin);
+        crate::hook::plan_within(std::time::Duration::from_millis(50));
+        let p = terraform_preview(bin.to_str().unwrap(), false, None, Path::new("."));
+        crate::hook::plan_as_long_as_it_takes();
+        let p = p.expect("what is not known is said");
+        assert!(p.summary.contains("was not ready in time"), "{}", p.summary);
+        assert!(!p.uninsurable);
     }
 
     #[test]
