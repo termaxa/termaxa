@@ -138,7 +138,7 @@ postgres impact
   insurance : copy users, orders, order_items, sessions (data) before execution (automatic on run/hook)
 ```
 
-Row estimates come from the planner (`pg_class.reltuples`, stale between `ANALYZE`s); Termaxa never scans your tables, and the preview never executes anything of yours. It did once: the Postgres preview could run the SQL file it was analysing ([GHSA-gxg4-5fmj-534m](https://github.com/termaxa/termaxa/security/advisories/GHSA-gxg4-5fmj-534m), fixed in v0.14.1), which is why "the preview runs nothing on a denied command" is now a rule with tests.
+Row estimates come from the planner (`pg_class.reltuples`, stale between `ANALYZE`s); Termaxa never scans your tables, and the preview never executes anything of yours. It did twice: the Postgres preview could run the SQL file it was analysing ([GHSA-gxg4-5fmj-534m](https://github.com/termaxa/termaxa/security/advisories/GHSA-gxg4-5fmj-534m), fixed in v0.14.1), and it ran the `psql` a command gave a path for, `./psql` for one ([GHSA-qchr-7hp7-fmhw](https://github.com/termaxa/termaxa/security/advisories/GHSA-qchr-7hp7-fmhw), fixed in v0.30.1), which is why "the preview runs nothing on a denied command" is now a rule with tests.
 
 ### An agent that retries can't syntax its way through
 
@@ -437,7 +437,7 @@ Every bug found in real use, with how it was found and where it was fixed, is in
 
 ## Contributing
 
-Rust 2021, ~53,800 lines of production code and ~43,500 of tests, 1,003 tests on Linux, CI on Linux, macOS and Windows. `cargo fmt`, `cargo clippy -- -D warnings` and `cargo test` are the gate, and the gate's rules apply to the gate. Measurements beat opinions here: a change that alters a verdict comes with the fixture that shows it.
+Rust 2021, ~59,700 lines of production code and ~46,700 of tests, 1,070 tests on Linux, CI on Linux, macOS and Windows. `cargo fmt`, `cargo clippy -- -D warnings` and `cargo test` are the gate, and the gate's rules apply to the gate. Measurements beat opinions here: a change that alters a verdict comes with the fixture that shows it.
 
 ## Security
 
