@@ -1,8 +1,8 @@
 {
- "when": "2026-12-22T14:44:55Z",
+ "when": "2026-12-23T19:36:24Z",
  "termaxa": {
   "version": "0.30.0",
-  "commit": "e350444",
+  "commit": null,
   "rules": 495,
   "default": "ask",
   "fingerprint": "04463c77feb9",

@@ -1,11 +1,11 @@
 {
- "when": "2026-12-22T14:44:40Z",
+ "when": "2026-12-23T19:36:13Z",
  "termaxa": {
   "version": "0.30.0",
-  "commit": "e350444",
-  "rules": 617,
+  "commit": null,
+  "rules": 650,
   "default": "ask",
-  "fingerprint": "445d3a460b9f",
+  "fingerprint": "2b05ef773c6e",
   "mode": "enforce"
  },
  "corpus": {

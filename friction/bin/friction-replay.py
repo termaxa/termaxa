@@ -822,8 +822,11 @@ def main():
     if home.exists():
         shutil.rmtree(home)
     env = dict(os.environ, TERMAXA_HOME=str(home), CLAUDE_PROJECT_DIR=str(repo), PATH=f"{Path(termaxa).parent}:{os.environ.get('PATH', '')}", NO_COLOR="1")
-    for k in ("TERMAXA_MODE",):
+    for k in ("TERMAXA_MODE", *(k for k in os.environ if k.startswith("PG"))):
         env.pop(k, None)
+    # No database answers, whatever the machine runs: a line that loses a table has no copy
+    # in every run, and not in the ones where no server happens to be up.
+    env["PGHOST"] = "/nonexistent"
 
     log(f"fixture in {repo}")
     fixture_head = build_fixture(repo)
