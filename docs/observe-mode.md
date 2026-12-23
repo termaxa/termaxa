@@ -31,8 +31,9 @@ Outside the floor, every command runs:
   and is recorded as the verdict enforcement would have given. The record
   line carries `mode: observe`, `enforced: false`, and a `coverage`:
   - `insured`: a copy was taken first;
-  - `known-uninsured`: the gate understood the command and nothing could
-    be copied (a remote ref it cannot pin, a database it has no dump for);
+  - `known-uninsured`: the gate understood the command and nothing was
+    copied (a directory a build makes again, a command it has no copy for,
+    `docker rm`). One whose loss it knows and cannot copy is held (below);
   - `unknown`: the gate could not read what the command changes (a script
     file, inline code, an unresolvable substitution).
 
@@ -60,7 +61,7 @@ Three things are enforced in both modes:
 
 1. Every rule marked `floor: true`, and since v0.27.0 each floor rule of
    the starter's that the policy does not hold, which it takes from Termaxa
-   itself unless its `floor_off` names it. The starter marks 392 of its
+   itself unless its `floor_off` names it. The starter marks 424 of its
    denies, in four groups: the gate's own configuration and state (hook
    configs, Claude Code's plugins since v0.23.0, `.termaxa/` policy,
    record, backups, shims, `core.hooksPath`, and since v0.26.4 a file named
@@ -79,7 +80,8 @@ Three things are enforced in both modes:
    the trash and the gate's own backups in git, in each spelling the gate
    reads; since 0.30.0 the recovery points a system, a backup tool, a
    database and a cloud provider keep, and what no git ref or reflog
-   holds); files
+   holds; since 0.30.1 what turns the taking of them off, snapper's
+   timeline and the timers and services of a snapshot or a backup); files
    and jobs that something else runs later, outside the gate (since v0.26.3
    git's hooks and config and a shell's startup files, and since v0.27.0 a
    hook where `core.hooksPath` points, husky's and lefthook's own files,
@@ -94,7 +96,13 @@ Three things are enforced in both modes:
    resets).
 2. Any command whose insurance cannot be taken at the moment it runs: a
    delete past the copy budget, a push that deletes a ref it cannot pin, a
-   `--prune` or `--mirror` that would remove refs, a drop with no dump. A
+   `--prune` or `--mirror` that would remove refs, a drop with no dump, a
+   file on a disk with no room for its copy. This page said so from v0.20.0
+   and until 0.30.1 it was not so of two kinds, which ran: a command past
+   the budget that no rule names (`rm -r mirror`, asked in enforce mode by
+   the default), and a copy that was tried and failed, which the hook
+   passed over in silence. `backup_failure: proceed` lets the second run,
+   and says so in the record. A
    directory a build or an install rebuilds is the exception (v0.21.3):
    `rm -rf node_modules`, `.next`, `dist`, `build`, `out`, `target`,
    `.venv`, `__pycache__` and their kind, inside the project root, are
@@ -229,7 +237,7 @@ that flag a project with no policy is watched:
   observe mode, whatever `TERMAXA_MODE` says. Nobody chose that policy, so
   nothing on the machine turns it into one that asks and refuses.
 - The floor above is what is refused, all three parts of it, with the
-  starter's 392 rules as the first. A refusal ends by saying that the
+  starter's 424 rules as the first. A refusal ends by saying that the
   project is watched by the built-in starter and that `termaxa init` writes
   a policy. The gate's own files are on that floor, so a session cannot
   write the policy, or the hook registration, that would end the watching.
