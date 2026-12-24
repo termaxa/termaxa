@@ -163,10 +163,17 @@ impl Scratch {
     /// The hook asked of `line` at a moment when `a.txt` cannot be copied:
     /// no room for a file its size on Unix, where a full disk fails the
     /// write the same way, and on Windows a file another program holds
-    /// open. Both fail for an administrator too.
+    /// open. Both fail for an administrator too. A copy on a Mac is a clone,
+    /// which writes nothing for a limit to stop (found by CI, Dec 24, 2026):
+    /// there it is a file nobody can read.
     #[cfg(unix)]
     fn hook_that_cannot_copy(&self, line: &str) -> Answer {
-        self.write("a.txt", &"precious\n".repeat(40_000));
+        let _ = std::fs::remove_file(self.proj.join("a.txt"));
+        let at = self.write("a.txt", &"precious\n".repeat(40_000));
+        if cfg!(target_os = "macos") {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
         let mut child = self
             .command("sh")
             .args(["-c", "trap '' XFSZ; ulimit -f 64; exec \"$0\" hook"])
