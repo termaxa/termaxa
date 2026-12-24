@@ -999,7 +999,14 @@ fn a_command_with_no_copy_is_asked_about_and_the_policy_decides() {
     let run = |answer: &str| {
         let _ = std::fs::remove_dir_all(&junk);
         std::fs::create_dir_all(&junk).unwrap();
-        std::fs::write(junk.join("keep.txt"), "precious\n".repeat(40_000)).unwrap();
+        let keep = junk.join("keep.txt");
+        std::fs::write(&keep, "precious\n".repeat(40_000)).unwrap();
+        // A copy on a Mac is a clone, which writes nothing for a limit to
+        // stop: there it is a file nobody can read.
+        if cfg!(target_os = "macos") {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&keep, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
         let args = ["run", "--", "rm", "-rf", "./junk"];
         termaxa_tty_short_of_room(&home, &proj, &args, answer)
     };

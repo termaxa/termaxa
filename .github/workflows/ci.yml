@@ -34,8 +34,10 @@ jobs:
       # written against; it reached a pushed branch because nothing failed.
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
+      # Every test file, after one that fails too: a system nobody here has a
+      # machine of tells all it has to tell in one run.
       - name: Test
-        run: cargo test --all
+        run: cargo test --all --no-fail-fast
       - name: Build release
         run: cargo build --release
       - name: Smoke test (the gate actually gates)
