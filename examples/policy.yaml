@@ -89,6 +89,19 @@ rules:
     action: deny
     reason: "Agent hook configuration is off limits — editing it unhooks the gate."
     floor: true
+  # Copilot CLI: `disableAllHooks` in a repository's own settings switches
+  # every hook of the repository off from the next session on, and the
+  # config.json in its home lists the folders a person trusts, outside of
+  # which `copilot -p` runs no repository's hooks (measured on 1.0.129, Dec
+  # 25, 2026). Through 0.30.1 no rule named either.
+  - match_path: "*/.github/copilot/settings*.json"
+    action: deny
+    reason: "Agent hook configuration is off limits — editing it unhooks the gate."
+    floor: true
+  - match_path: "*/.copilot/config.json"
+    action: deny
+    reason: "Agent hook configuration is off limits — editing it unhooks the gate."
+    floor: true
   # Hermes Agent: a profile's config.yaml declares its hooks, and its
   # shell-hooks-allowlist.json approves each one; a hook it has no approval
   # for, Hermes skips, saying so only in its log. The profile a bare

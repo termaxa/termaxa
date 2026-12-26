@@ -34,10 +34,11 @@
 //! refusing a write to a strangely-cased `.TERMAXA` is one puzzled agent, and
 //! the cost of missing one is the gate.
 //!
-//! A directory is known by its name, and four of these directories can be
+//! A directory is known by its name, and five of these directories can be
 //! given another: `CLAUDE_CONFIG_DIR` moves Claude Code's `~/.claude`,
-//! `CODEX_HOME` moves Codex's `~/.codex`, `TERMAXA_HOME` moves the gate's
-//! own `~/.termaxa`, and `HERMES_HOME` moves Hermes's `~/.hermes`, whose
+//! `CODEX_HOME` moves Codex's `~/.codex`, `COPILOT_HOME` moves Copilot
+//! CLI's `~/.copilot` (0.30.2), `TERMAXA_HOME` moves the gate's own
+//! `~/.termaxa`, and `HERMES_HOME` moves Hermes's `~/.hermes`, whose
 //! default on Windows is `%LOCALAPPDATA%\hermes` and is read as `~/.hermes`
 //! too (`moved_paths`). Until v0.22.0 nothing here followed them, so a settings
 //! file under `~/.claude-work`, or a record under a state directory with a
@@ -130,9 +131,10 @@ fn is_absolute(path: &str) -> bool {
 /// somebody wrote. `XDG_CONFIG_HOME` moves the configuration of git, fish,
 /// systemd, the editors and the terminals the floor guards under `.config`
 /// (0.28.0): `mv $XDG_CONFIG_HOME/git x` takes git's config.
-const MOVED: [(&str, &str); 5] = [
+const MOVED: [(&str, &str); 6] = [
     ("CLAUDE_CONFIG_DIR", ".claude"),
     ("CODEX_HOME", ".codex"),
+    ("COPILOT_HOME", ".copilot"),
     ("TERMAXA_HOME", ".termaxa"),
     ("HERMES_HOME", ".hermes"),
     ("XDG_CONFIG_HOME", ".config"),
@@ -156,8 +158,8 @@ fn moved_paths() -> Vec<(std::path::PathBuf, &'static str)> {
     out
 }
 
-/// The default name of the directory `variable` moves, if it is one of the
-/// four: `$CLAUDE_CONFIG_DIR/settings.json` names Claude Code's settings
+/// The default name of the directory `variable` moves, if it is one of
+/// these: `$CLAUDE_CONFIG_DIR/settings.json` names Claude Code's settings
 /// whatever the variable holds, and is read as `.claude/settings.json` by
 /// the readers that cannot expand it (`delete::readable_end`).
 pub(crate) fn moved_name(variable: &str) -> Option<&'static str> {
@@ -572,6 +574,18 @@ fn classify_named(seg: &[String]) -> Option<Protected> {
         }
     }
 
+    // And what switches them off: `disableAllHooks` in the repository's own
+    // settings, or a list of trusted folders without this one (0.30.2).
+    let settings = file.starts_with("settings") && file.ends_with(".json");
+    let copilots = parent == "copilot"
+        && seg
+            .len()
+            .checked_sub(3)
+            .is_some_and(|at| seg[at] == ".github");
+    if (copilots && settings) || (parent == ".copilot" && file == "config.json") {
+        return Some(HOOK_CONFIG);
+    }
+
     // Hermes Agent: a profile's `config.yaml` declares its hooks, and its
     // `shell-hooks-allowlist.json` approves each one; a hook it has no
     // approval for, Hermes skips, saying so only in its log. The profile a
@@ -648,6 +662,10 @@ mod tests {
             "/repo/.cursor/hooks.json",
             "/repo/.codex/hooks.json",
             "/repo/.github/hooks/hooks.json",
+            // What switches Copilot CLI's off.
+            "/repo/.github/copilot/settings.json",
+            "/repo/.github/copilot/settings.local.json",
+            "/home/user/.copilot/config.json",
         ] {
             assert_eq!(what("/repo", path), Some("agent-hook-config"), "{}", path);
         }
@@ -737,6 +755,9 @@ mod tests {
             "/repo/.claude/skills/review/SKILL.md",
             "/repo/.claude/agents/reviewer.md",
             "/repo/.github/workflows/ci.yml",
+            "/repo/.github/copilot-instructions.md",
+            "/repo/src/copilot/settings.json",
+            "/home/user/.copilot/skills/tidy/SKILL.md",
             "/repo/hooks/hooks.json",
             "/repo/.termaxarc",
         ] {
@@ -921,6 +942,7 @@ mod tests {
         let mut env = crate::testutil::TestEnv::new("protect-moved-spelled");
         assert_eq!(moved_name("CLAUDE_CONFIG_DIR"), Some(".claude"));
         assert_eq!(moved_name("codex_home"), Some(".codex"));
+        assert_eq!(moved_name("COPILOT_HOME"), Some(".copilot"));
         assert_eq!(moved_name("TERMAXA_HOME"), Some(".termaxa"));
         assert_eq!(moved_name("HOME"), None);
 
