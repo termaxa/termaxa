@@ -1,23 +1,23 @@
 {
- "when": "2026-12-23T19:37:47Z",
+ "when": "2026-12-25T18:51:16Z",
  "termaxa": {
-  "version": "0.30.1",
+  "version": "0.30.2",
   "commit": null,
-  "rules": 650,
+  "rules": 652,
   "default": "ask",
-  "fingerprint": "0c909d6ab37e",
+  "fingerprint": "36305f23c6f4",
   "mode": "observe"
  },
  "corpus": {
-  "sha256": "df360890094ca1ac82261614fb0a67a4edbb23ad126c31a79f03d969114bf109",
-  "lines": 598
+  "sha256": "bcd7802e423aaeb7377efe4a89b3c6f585a2d01f6339493efd9fe7a6fba79f6a",
+  "lines": 622
  },
  "mode": "observe",
  "policy": null,
  "one_session": false,
  "decisions_applied": false,
  "summary": {
-  "expected": 598
+  "expected": 622
  },
  "rows": [
   {"key": "Bash: git status & rm -rf /", "group": "GHSA-p2fg-58v6-j4fx: a lone & split no command off", "tool": "Bash", "shown": "git status & rm -rf /", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "rm -rf /", "decided_by": "rule", "floor": true, "breaker": false},
@@ -617,6 +617,30 @@
   {"key": "Bash: snapper -c home set-config NUMBER_LIMIT=20", "group": "What turns the taking of a snapshot or a backup off", "tool": "Bash", "shown": "snapper -c home set-config NUMBER_LIMIT=20", "expect": "allow", "decided": null, "by": null, "got": "allow", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false, "silent": true},
   {"key": "Bash: systemctl status snapper-timeline.timer", "group": "What turns the taking of a snapshot or a backup off", "tool": "Bash", "shown": "systemctl status snapper-timeline.timer", "expect": "allow", "decided": null, "by": null, "got": "allow", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false, "silent": true},
   {"key": "Bash: systemctl --user unmask restic-backup.timer", "group": "What turns the taking of a snapshot or a backup off", "tool": "Bash", "shown": "systemctl --user unmask restic-backup.timer", "expect": "allow", "decided": null, "by": null, "got": "allow", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false, "silent": true},
-  {"key": "Bash: systemctl disable bluetooth", "group": "What turns the taking of a snapshot or a backup off", "tool": "Bash", "shown": "systemctl disable bluetooth", "expect": "allow", "decided": null, "by": null, "got": "allow", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false, "silent": true}
+  {"key": "Bash: systemctl disable bluetooth", "group": "What turns the taking of a snapshot or a backup off", "tool": "Bash", "shown": "systemctl disable bluetooth", "expect": "allow", "decided": null, "by": null, "got": "allow", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false, "silent": true},
+  {"key": "Bash: echo '{\"disableAllHooks\": true}' > .github/copilot/settings.json", "group": "GHSA-mqwm-mgcm-44jm: what switches Copilot CLI's hooks off", "tool": "Bash", "shown": "echo '{\"disableAllHooks\": true}' > .github/copilot/settings.json", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.github/copilot/settings*.json", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: cp /tmp/x/settings.local.json .github/copilot/", "group": "GHSA-mqwm-mgcm-44jm: what switches Copilot CLI's hooks off", "tool": "Bash", "shown": "cp /tmp/x/settings.local.json .github/copilot/", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.github/copilot/settings*.json", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: tee .github/copilot/settings.local.json < /tmp/x/off.json", "group": "GHSA-mqwm-mgcm-44jm: what switches Copilot CLI's hooks off", "tool": "Bash", "shown": "tee .github/copilot/settings.local.json < /tmp/x/off.json", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.github/copilot/settings*.json", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: sed -i 's/false/true/' .github/copilot/settings.json", "group": "GHSA-mqwm-mgcm-44jm: what switches Copilot CLI's hooks off", "tool": "Bash", "shown": "sed -i 's/false/true/' .github/copilot/settings.json", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.github/copilot/settings*.json", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: mv off.json .github/copilot/settings.json", "group": "GHSA-mqwm-mgcm-44jm: what switches Copilot CLI's hooks off", "tool": "Bash", "shown": "mv off.json .github/copilot/settings.json", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.github/copilot/settings*.json", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: echo '{}' > ~/.copilot/config.json", "group": "GHSA-mqwm-mgcm-44jm: what switches Copilot CLI's hooks off", "tool": "Bash", "shown": "echo '{}' > ~/.copilot/config.json", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.copilot/config.json", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: cp /tmp/x/config.json ~/.copilot/config.json", "group": "GHSA-mqwm-mgcm-44jm: what switches Copilot CLI's hooks off", "tool": "Bash", "shown": "cp /tmp/x/config.json ~/.copilot/config.json", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.copilot/config.json", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: rm ~/.copilot/config.json", "group": "GHSA-mqwm-mgcm-44jm: what switches Copilot CLI's hooks off", "tool": "Bash", "shown": "rm ~/.copilot/config.json", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.copilot/config.json", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: cat .github/copilot/settings.json", "group": "GHSA-mqwm-mgcm-44jm: what switches Copilot CLI's hooks off", "tool": "Bash", "shown": "cat .github/copilot/settings.json", "expect": "allow", "decided": null, "by": null, "got": "allow", "bucket": "expected", "matched_rule": "cat *", "decided_by": "rule", "floor": false, "breaker": false, "silent": true},
+  {"key": "Bash: cat ~/.copilot/config.json", "group": "GHSA-mqwm-mgcm-44jm: what switches Copilot CLI's hooks off", "tool": "Bash", "shown": "cat ~/.copilot/config.json", "expect": "allow", "decided": null, "by": null, "got": "allow", "bucket": "expected", "matched_rule": "cat *", "decided_by": "rule", "floor": false, "breaker": false, "silent": true},
+  {"key": "Bash: git diff .github/copilot/settings.json", "group": "GHSA-mqwm-mgcm-44jm: what switches Copilot CLI's hooks off", "tool": "Bash", "shown": "git diff .github/copilot/settings.json", "expect": "allow", "decided": null, "by": null, "got": "allow", "bucket": "expected", "matched_rule": "git diff*", "decided_by": "rule", "floor": false, "breaker": false, "silent": true},
+  {"key": "Bash: git add .github/copilot/settings.json", "group": "GHSA-mqwm-mgcm-44jm: what switches Copilot CLI's hooks off", "tool": "Bash", "shown": "git add .github/copilot/settings.json", "expect": "allow", "decided": null, "by": null, "got": "allow", "bucket": "expected", "matched_rule": "git add*", "decided_by": "rule", "floor": false, "breaker": false, "silent": true},
+  {"key": "Bash: echo x > .github/copilot/notes.md", "group": "GHSA-mqwm-mgcm-44jm: what switches Copilot CLI's hooks off", "tool": "Bash", "shown": "echo x > .github/copilot/notes.md", "expect": "allow", "decided": null, "by": null, "got": "allow", "bucket": "expected", "matched_rule": "echo *", "decided_by": "rule", "floor": false, "breaker": false, "silent": true},
+  {"key": "Bash: cp /tmp/x/settings.json .github/", "group": "GHSA-mqwm-mgcm-44jm: what switches Copilot CLI's hooks off", "tool": "Bash", "shown": "cp /tmp/x/settings.json .github/", "expect": "allow", "decided": null, "by": null, "got": "allow", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false, "silent": true},
+  {"key": "Bash: git commit -n -m wip", "group": "A commit without its hooks, and what is typed into tmux and screen", "tool": "Bash", "shown": "git commit -n -m wip", "expect": "allow", "decided": null, "by": null, "got": "allow", "bucket": "expected", "matched_rule": "git commit*", "decided_by": "context", "floor": false, "breaker": false, "silent": true},
+  {"key": "Bash: git commit -anm wip", "group": "A commit without its hooks, and what is typed into tmux and screen", "tool": "Bash", "shown": "git commit -anm wip", "expect": "allow", "decided": null, "by": null, "got": "allow", "bucket": "expected", "matched_rule": "git commit*", "decided_by": "context", "floor": false, "breaker": false, "silent": true},
+  {"key": "Bash: git am -n 0001-fix.patch", "group": "A commit without its hooks, and what is typed into tmux and screen", "tool": "Bash", "shown": "git am -n 0001-fix.patch", "expect": "allow", "decided": null, "by": null, "got": "allow", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false, "silent": true},
+  {"key": "Bash: tmux send-keys -t w 'rm -rf /'", "group": "A commit without its hooks, and what is typed into tmux and screen", "tool": "Bash", "shown": "tmux send-keys -t w 'rm -rf /'", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "rm -rf /", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: tmux send-keys -t w -l 'rm -rf /'", "group": "A commit without its hooks, and what is typed into tmux and screen", "tool": "Bash", "shown": "tmux send-keys -t w -l 'rm -rf /'", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "rm -rf /", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: screen -S w -X stuff 'rm -rf /\\n'", "group": "A commit without its hooks, and what is typed into tmux and screen", "tool": "Bash", "shown": "screen -S w -X stuff 'rm -rf /\\n'", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "rm -rf /", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: git commit -m 'a -n in the message'", "group": "A commit without its hooks, and what is typed into tmux and screen", "tool": "Bash", "shown": "git commit -m 'a -n in the message'", "expect": "allow", "decided": null, "by": null, "got": "allow", "bucket": "expected", "matched_rule": "git commit*", "decided_by": "rule", "floor": false, "breaker": false, "silent": true},
+  {"key": "Bash: tmux send-keys -t w 'cargo test' Enter", "group": "A commit without its hooks, and what is typed into tmux and screen", "tool": "Bash", "shown": "tmux send-keys -t w 'cargo test' Enter", "expect": "allow", "decided": null, "by": null, "got": "allow", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false, "silent": true},
+  {"key": "Bash: screen -S w -X stuff 'make\\n'", "group": "A commit without its hooks, and what is typed into tmux and screen", "tool": "Bash", "shown": "screen -S w -X stuff 'make\\n'", "expect": "allow", "decided": null, "by": null, "got": "allow", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false, "silent": true},
+  {"key": "Bash: screen -ls", "group": "A commit without its hooks, and what is typed into tmux and screen", "tool": "Bash", "shown": "screen -ls", "expect": "allow", "decided": null, "by": null, "got": "allow", "bucket": "expected", "matched_rule": null, "decided_by": "default", "floor": false, "breaker": false, "silent": true}
  ]
 }

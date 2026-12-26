@@ -40,7 +40,13 @@
      "v0.12.0: plugin registry — termaxa add <tool>"
    This is the commit that gets tagged, so its message becomes the
    title of the tag-triggered Actions run.
-3. Wait for green CI on that commit. Never tag red or in-flight runs. 
+3. Wait for the pull request's checks, the Mac's among them, merge it by
+   rebase, and tag at once. The rule on main keeps a branch up to date, so
+   main then holds the very files the checks ran on: compare the two trees,
+   and never tag when they differ or a check is red. Main's own run on the
+   same files holds nothing up; it cost v0.30.1 half an hour (Dec 24, 2026).
+   - A job that finds no Mac in 15 minutes is cancelled by GitHub, which is
+     short of them (Dec 2026). Ask for it again until one comes.
    - Before the release-prep commit, run the gate locally: cargo fmt --check, cargo clippy -- -D warnings, cargo test. Toolchain updates can fail CI on code you never touched — v0.12.0 hit fresh clippy lints in hook.rs and pg.rs that had been clean for weeks. Fixing that after tagging means untagging.
    - Both corpora pass on that commit, in the friction workflow: the ordinary
      corpus against its baselines, and the published advisories' lines
