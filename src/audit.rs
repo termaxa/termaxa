@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -277,6 +278,15 @@ pub fn add_line(file: &mut fs::File, line: &str) -> std::io::Result<()> {
     file.write_all(format!("{line}\n").as_bytes())
 }
 
+/// Set once this process has answered without waiting for its judgement
+/// (`hook::decide_in_time`), which still runs on a thread of its own.
+static CLOSED: AtomicBool = AtomicBool::new(false);
+
+/// What `append` is given from now on is not written: the call was answered.
+pub fn close() {
+    CLOSED.store(true, Ordering::SeqCst);
+}
+
 impl AuditLog {
     /// Log lives at `<termaxa_dir>/logs/audit.jsonl`.
     pub fn new(termaxa_dir: &Path) -> Result<Self> {
@@ -302,6 +312,15 @@ impl AuditLog {
     /// pre-chain rather than as broken. An upgrade does not invalidate a
     /// record it was never able to protect.
     pub fn append(&self, entry: &AuditEntry) -> Result<()> {
+        if CLOSED.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.append_last(entry)
+    }
+
+    /// `append` for a record that is closed (`close`): the line of what the
+    /// call was answered.
+    pub fn append_last(&self, entry: &AuditEntry) -> Result<()> {
         // One hook at a time, from reading the last entry to writing the
         // next: two at one moment linked to the same entry, and the chain
         // was reported broken (3 of 144 calls made six at a time, on 0.30.0,
