@@ -1144,3 +1144,39 @@ fn a_reset_in_the_middle_of_a_merge_is_copied_as_files() {
     assert_eq!(s.rollback(&ids[0]).code, 0);
     assert_eq!(s.read("a.txt"), "half resolved by hand\n");
 }
+
+/// The gate takes no lock in the repository and leaves its index as it is:
+/// through 0.30.1 its own `git status` and `git stash create` took the lock,
+/// and an agent's `git add` at that moment failed. A lock file that comes and
+/// goes moves the time of the folder it is in.
+#[test]
+fn the_gate_takes_no_lock_in_the_repository() {
+    let s = Scratch::new("lock", "enforce");
+    git(&s.proj, &["init", "-q"]);
+    git(&s.proj, &["config", "core.autocrlf", "false"]);
+    s.write("a.txt", "one\n");
+    git(&s.proj, &["add", "a.txt"]);
+    git(&s.proj, &["commit", "-qm", "one"]);
+    s.write("staged.txt", "not in any commit\n");
+    git(&s.proj, &["add", "staged.txt"]);
+    s.write("a.txt", "one, and some work\n");
+    let folder = s.proj.join(".git");
+    let state = || {
+        let time = std::fs::metadata(&folder).unwrap().modified().unwrap();
+        (time, std::fs::read(folder.join("index")).unwrap())
+    };
+    let before = state();
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let asked = s.hook("git reset --hard");
+    assert!(asked.is("ask"), "{:?} {}", asked.decision, asked.reason);
+    assert!(state() == before, "something came and went in .git");
+
+    // And the copy has what the index had, though it was made without it.
+    git(&s.proj, &["reset", "-q", "--hard"]);
+    assert!(!s.proj.join("staged.txt").exists());
+    let id = asked.reason.rsplit("backup ").next().unwrap().trim();
+    let back = s.termaxa(&["rollback", id], "y\n");
+    assert_eq!(back.code, 0, "{}{}", back.stdout, back.stderr);
+    assert_eq!(s.read("a.txt"), "one, and some work\n");
+    assert_eq!(s.read("staged.txt"), "not in any commit\n");
+}
