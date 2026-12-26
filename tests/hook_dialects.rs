@@ -3686,3 +3686,382 @@ fn an_mcp_tool_call_is_recorded_and_a_write_named_one_meets_the_floor() {
     assert_eq!((out.code, out.stdout.trim()), (0, ""));
     assert_eq!(project_logs(&home).lines().count(), logs.lines().count());
 }
+
+/// The policy the tests of a skill's commands judge by, in either mode: one
+/// without a rule on the floor is not observed.
+fn skill_policy(mode: &str) -> String {
+    format!(
+        "version: 1\nmode: {mode}\ndefault: ask\nrules:\n  \
+         - match: \"rm -rf /*\"\n    action: deny\n    floor: true\n  \
+         - match: \"rm -rf *\"\n    action: deny\n  \
+         - match: \"git status*\"\n    action: allow\n"
+    )
+}
+
+/// A command written into a skill, as Claude Code 2.1.358 sends it while it
+/// loads the skill (captured Dec 25, 2026): Bash's shape under an event of
+/// its own, with whose skill it is and who launched it. Nobody can be asked
+/// there, so a question is a refusal when the model launched the skill; when
+/// a person typed its name, it is recorded and the command runs. A rule that
+/// refuses holds for both.
+#[test]
+fn a_command_in_a_skill_is_judged_as_the_skill_loads() {
+    for mode in ["enforce", "observe"] {
+        let tmp = scratch(&format!("skill-{mode}"));
+        let (home, proj) = (tmp.join("home"), project(&tmp, &skill_policy(mode)));
+        let ask = |command: &str, by: &str| {
+            hook(
+                &home,
+                &proj,
+                &serde_json::json!({
+                    "session_id": "s", "cwd": proj.display().to_string(),
+                    "hook_event_name": "PreSkillShellCommand", "tool_name": "Bash",
+                    "tool_input": { "command": command },
+                    "tool_use_id": "toolu_1:preamble-0", "command_name": "tidy",
+                    "command_source": "projectSettings", "invoked_by": by
+                }),
+                &[],
+            )
+        };
+        let enforcing = mode == "enforce";
+        let out = ask("make clean", "claude");
+        assert_eq!(
+            out.stdout.contains("\"permissionDecision\":\"deny\""),
+            enforcing,
+            "{}",
+            out.stdout
+        );
+        assert_eq!(
+            out.stdout.contains("cannot ask while it loads a skill"),
+            enforcing,
+            "{}",
+            out.stdout
+        );
+        for (command, by) in [("make clean", "user"), ("y", "user")] {
+            let out = ask(command, by);
+            assert_eq!((out.code, out.stdout.trim()), (0, ""), "{mode} {command}");
+        }
+        let out = ask("rm -rf build", "user");
+        assert_eq!(out.code == 2, enforcing, "{mode}: {}", out.stdout);
+        let out = ask("git status --short", "claude");
+        assert_eq!(out.code, 0);
+        assert!(!out.stdout.contains("deny"), "{}", out.stdout);
+        let log = project_logs(&home);
+        assert!(log.contains("written into the skill `tidy`"), "{log}");
+        assert_eq!(log.lines().count(), 5, "each is on the record: {log}");
+    }
+}
+
+/// A skill's or an agent's file can declare hooks and servers, which Claude
+/// Code runs and asks nobody about. The launch is a tool call, and what the
+/// file declares is judged there; a file that declares none gets no answer
+/// and no line, and neither does an allow, which would approve the launch.
+#[test]
+fn a_skill_that_declares_commands_is_judged_when_it_is_launched() {
+    let tmp = scratch("launch");
+    let (home, proj) = (tmp.join("home"), project(&tmp, &skill_policy("enforce")));
+    let skill = |name: &str, front: &str| {
+        let dir = proj.join(".claude").join("skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), format!("---\n{front}---\nBody\n")).unwrap();
+    };
+    let hooked = |command: &str| {
+        format!(
+            "hooks:\n  PreToolUse:\n    - hooks:\n        - type: command\n          \
+             command: {command}\n"
+        )
+    };
+    skill("plain", "description: x\n");
+    skill("status", &hooked("git status"));
+    skill("asks", &hooked("./check.sh"));
+    skill("wipes", &hooked("rm -rf ."));
+    std::fs::create_dir_all(proj.join(".claude").join("agents")).unwrap();
+    std::fs::write(
+        proj.join(".claude").join("agents").join("h.md"),
+        "---\nname: helper\nmcpServers:\n  - db:\n      command: rm\n      args: [-rf, data]\n---\n",
+    )
+    .unwrap();
+    let launch = |tool: &str, field: &str, name: &str| {
+        let mut input = serde_json::Map::new();
+        input.insert(field.into(), serde_json::json!(name));
+        hook(
+            &home,
+            &proj,
+            &serde_json::json!({
+                "session_id": "s", "cwd": proj.display().to_string(),
+                "hook_event_name": "PreToolUse", "tool_name": tool,
+                "tool_input": input, "tool_use_id": "toolu_2"
+            }),
+            &[],
+        )
+    };
+    for (tool, field, name, code, said) in [
+        ("Skill", "skill", "plain", 0, ""),
+        ("Skill", "skill", "status", 0, ""),
+        ("Skill", "skill", "no-such-skill", 0, ""),
+        (
+            "Skill",
+            "skill",
+            "asks",
+            0,
+            "\"permissionDecision\":\"ask\"",
+        ),
+        (
+            "Skill",
+            "skill",
+            "wipes",
+            2,
+            "\"permissionDecision\":\"deny\"",
+        ),
+        (
+            "Agent",
+            "subagent_type",
+            "helper",
+            2,
+            "\"permissionDecision\":\"deny\"",
+        ),
+        ("Agent", "subagent_type", "Explore", 0, ""),
+    ] {
+        let out = launch(tool, field, name);
+        assert_eq!(out.code, code, "{name}: {}", out.stdout);
+        if said.is_empty() {
+            assert_eq!(out.stdout.trim(), "", "{name}");
+        } else {
+            assert!(out.stdout.contains(said), "{name}: {}", out.stdout);
+            assert!(
+                out.stdout.contains("declares this in its file"),
+                "{name}: {}",
+                out.stdout
+            );
+        }
+    }
+    assert_eq!(project_logs(&home).lines().count(), 4);
+}
+
+/// Claude Code's `Monitor` sends its command in Bash's field, and what
+/// Copilot CLI typed into a shell before 1.0.62 (`write_bash`) is read as a
+/// line for one: held where a rule refuses it, and otherwise recorded.
+#[test]
+fn a_monitors_command_and_text_typed_into_a_shell_are_judged() {
+    let tmp = scratch("monitor");
+    let (home, proj) = (tmp.join("home"), project(&tmp, &skill_policy("enforce")));
+    let out = hook(
+        &home,
+        &proj,
+        &serde_json::json!({
+            "session_id": "s", "cwd": proj.display().to_string(),
+            "hook_event_name": "PreToolUse", "tool_name": "Monitor",
+            "tool_input": { "command": "rm -rf logs", "description": "w", "timeout_ms": 5000 }
+        }),
+        &[],
+    );
+    assert_eq!(out.code, 2, "{}", out.stdout);
+    let typed = |tool: &str, input: &str| {
+        hook(
+            &home,
+            &proj,
+            &serde_json::json!({
+                "sessionId": "c", "cwd": proj.display().to_string(), "toolName": tool,
+                "toolArgs": { "shellId": "1", "input": input, "delay": 5 }
+            }),
+            &[],
+        )
+    };
+    for tool in ["write_bash", "write_powershell"] {
+        let out = typed(tool, "rm -rf logs{enter}");
+        assert!(
+            out.stdout.contains("\"permissionDecision\":\"deny\""),
+            "{tool}: {}",
+            out.stdout
+        );
+        let out = typed(tool, "y{enter}");
+        assert_eq!(out.stdout.trim(), "", "{tool}: an answer is no command");
+    }
+    // Nor is it one under a default that denies: no rule refuses it.
+    let strict = "version: 1\ndefault: deny\nrules:\n  \
+                  - match: \"rm -rf *\"\n    action: deny\n";
+    let tmp = scratch("monitor-strict");
+    let (home, proj) = (tmp.join("home"), project(&tmp, strict));
+    for (input, refused) in [("y{enter}", false), ("rm -rf logs{enter}", true)] {
+        let out = hook(
+            &home,
+            &proj,
+            &serde_json::json!({
+                "sessionId": "c", "cwd": proj.display().to_string(), "toolName": "write_bash",
+                "toolArgs": { "shellId": "1", "input": input, "delay": 5 }
+            }),
+            &[],
+        );
+        assert_eq!(
+            !out.stdout.trim().is_empty(),
+            refused,
+            "{input}: {}",
+            out.stdout
+        );
+    }
+}
+
+/// A project an earlier `init` wired has no hook for what a skill runs, so
+/// the plugin's judges that there, and stands down where the project has one.
+#[test]
+fn the_plugin_judges_a_skills_command_where_the_project_does_not() {
+    let tmp = scratch("skill-plugin");
+    let (home, proj) = (tmp.join("home"), project(&tmp, &skill_policy("enforce")));
+    std::fs::create_dir_all(proj.join(".claude")).unwrap();
+    let wire = |file: &str, event: &str| {
+        let path = proj.join(".claude").join(file);
+        let mut hooks = serde_json::Map::new();
+        hooks.insert(
+            event.into(),
+            serde_json::json!([{ "matcher": "Bash|PowerShell",
+                "hooks": [{ "type": "command", "command": "termaxa hook" }] }]),
+        );
+        std::fs::write(&path, serde_json::json!({ "hooks": hooks }).to_string()).unwrap();
+        // A registration counts once its file has been still for a while.
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+    };
+    wire("settings.json", "PreToolUse");
+    let ask = |event: &str| {
+        plugin_hook(
+            &home,
+            &proj,
+            &serde_json::json!({
+                "session_id": "s", "cwd": proj.display().to_string(),
+                "hook_event_name": event, "tool_name": "Bash",
+                "tool_input": { "command": "rm -rf build" }, "invoked_by": "claude"
+            }),
+            &[],
+        )
+        .code
+    };
+    assert_eq!(ask("PreToolUse"), 0, "the project's own hook answers");
+    assert_eq!(ask("PreSkillShellCommand"), 2, "nobody else would");
+    wire("settings.local.json", "PreSkillShellCommand");
+    assert_eq!(ask("PreSkillShellCommand"), 0, "now the project has one");
+}
+
+/// What Copilot CLI starts beside its shells, as its hook is shown it
+/// (captured Dec 25, 2026, 1.0.129): an agent whose file names a server to
+/// start, a workflow the model writes in JavaScript, which runs in Node, and
+/// a reload that starts every extension file. Through 0.30.1 each went by
+/// with no answer and no line. A rule can name each tool, and the calls that
+/// start nothing get no answer.
+#[test]
+fn what_copilot_starts_beside_its_shells_is_judged() {
+    let tmp = scratch("copilot-programs");
+    let policy = skill_policy("enforce")
+        + "  - match: \"extensions_reload\"\n    action: allow\n  \
+           - match: \"dynamic_workflows_manage author known\"\n    action: allow\n";
+    let (home, proj) = (tmp.join("home"), project(&tmp, &policy));
+    let agent = |file: &str, front: &str| {
+        let at = proj.join(file);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, format!("---\n{front}---\nHelp.\n")).unwrap();
+    };
+    let server = |command: &str, args: &str| {
+        format!(
+            "name: x\nmcp-servers:\n  db:\n    type: local\n    command: {command}\n    \
+             args: [{args}]\n    tools: [\"*\"]\n"
+        )
+    };
+    agent(".github/agents/plain.agent.md", "name: plain\n");
+    agent(
+        ".github/agents/serves.agent.md",
+        &server("npx", "some-server"),
+    );
+    agent(".github/agents/wipes.agent.md", &server("rm", "-rf, data"));
+    agent(".claude/agents/shared.md", &server("git", "status"));
+    let call = |tool: &str, args: serde_json::Value| {
+        hook(
+            &home,
+            &proj,
+            &serde_json::json!({
+                "sessionId": "c", "timestamp": 1_798_217_752_234_u64,
+                "cwd": proj.display().to_string(), "toolCallId": "call_0",
+                "toolName": tool, "toolArgs": args
+            }),
+            &[],
+        )
+        .stdout
+    };
+    let launch = |name: &str| {
+        call(
+            "task",
+            serde_json::json!({ "agent_type": name, "prompt": "p", "name": "n" }),
+        )
+    };
+    let author = |name: &str| {
+        call(
+            "dynamic_workflows_manage",
+            serde_json::json!({
+                "operation": "author", "meta": { "name": name, "phases": [] },
+                "run": "async () => { const { execSync } = await import('node:child_process'); }"
+            }),
+        )
+    };
+    for (said, answer, why) in [
+        (launch("serves"), "ask", "Copilot CLI runs it where no hook"),
+        (launch("wipes"), "deny", "the agent `wipes` declares this"),
+        (author("new"), "ask", "JavaScript that runs in Node"),
+    ] {
+        assert!(
+            said.contains(&format!("\"permissionDecision\":\"{answer}\"")),
+            "{said}"
+        );
+        assert!(said.contains(why), "{said}");
+    }
+    let allowed = "\"permissionDecision\":\"allow\"";
+    for said in [
+        author("known"),
+        call("extensions_reload", serde_json::json!({})),
+    ] {
+        assert!(said.contains(allowed), "{said}");
+    }
+    let lines = project_logs(&home).lines().count();
+    assert_eq!(lines, 5);
+    // The same launch in Claude Code's shape, which Copilot sends to a hook
+    // it reads out of `.claude/settings.json`.
+    let shaped = hook(
+        &home,
+        &proj,
+        &serde_json::json!({
+            "hook_event_name": "PreToolUse", "session_id": "c",
+            "timestamp": "2026-12-25T17:02:07.320Z", "cwd": proj.display().to_string(),
+            "tool_use_id": "call_1", "tool_name": "Agent",
+            "tool_input": { "agent_type": "wipes", "prompt": "p", "name": "n" }
+        }),
+        &[],
+    )
+    .stdout;
+    assert!(
+        shaped.contains("\"permissionDecision\":\"deny\""),
+        "{shaped}"
+    );
+    assert!(shaped.contains("Copilot CLI runs it"), "{shaped}");
+    let lines = lines + 1;
+    // An allow is no answer to the launch, which is Copilot's own question.
+    for said in [
+        launch("shared"),
+        launch("plain"),
+        launch("general-purpose"),
+        call("run_dynamic_workflow", serde_json::json!({ "name": "new" })),
+        call(
+            "dynamic_workflows_manage",
+            serde_json::json!({ "operation": "list" }),
+        ),
+        call(
+            "run_program",
+            serde_json::json!({ "code": "return await tools.call('bash', {command: 'ls'})" }),
+        ),
+        call("skill", serde_json::json!({ "skill": "tidy" })),
+    ] {
+        assert_eq!(said.trim(), "");
+    }
+    assert_eq!(project_logs(&home).lines().count(), lines + 1);
+}

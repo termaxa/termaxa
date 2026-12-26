@@ -78,6 +78,36 @@ pub struct ParsedHook {
     /// line is also read as PowerShell reads it, on every platform
     /// (`shell::Reading::PowerShell`).
     pub powershell: bool,
+    /// How the text of the call comes to run.
+    pub comes: Comes,
+    /// True when the harness can type into the program this command starts
+    /// and no hook is told what: a command of Codex's that was given a
+    /// terminal, or may have been (`codex_call`), and a background process
+    /// of Hermes's (`typed`).
+    pub typed_into: bool,
+}
+
+/// How the text of a call comes to run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Comes {
+    /// As a command the harness starts.
+    Started,
+    /// Typed into a program that runs already: Hermes's `process_manage`, and
+    /// Copilot CLI's `write_bash` and `write_powershell` before 1.0.62. The
+    /// call does not say what the program is, so the text is read as a line
+    /// for a shell and only what a rule refuses is held: `y` is an answer.
+    Typed,
+    /// Written into a skill or a slash command and run by the harness while
+    /// it loads it (`PreSkillShellCommand`, Claude Code 2.1.332): nobody can
+    /// be asked there. `by_person` when a person typed the skill's name.
+    InSkill { name: String, by_person: bool },
+    /// Declared by the file of a skill or an agent that is being launched,
+    /// as a hook or a server of its own (`claude::declared`): the harness
+    /// runs it later and asks nobody then. `by` is whose file it is.
+    Declared { by: String },
+    /// A tool of the harness's that starts a program itself: the command is
+    /// the tool's own name, for a rule to match, and `what` says what runs.
+    Program { what: String },
 }
 
 /// Raw JSON in -> normalized hook event out. None = not for us; step aside.
@@ -92,6 +122,55 @@ fn normalize_uri_path(p: &str) -> String {
         return p[1..].to_string();
     }
     p.to_string()
+}
+
+/// What a tool of Copilot CLI's starts beside its shells, as a command a rule
+/// can match and how it comes to run (measured on 1.0.129 with a model that
+/// plays a fixed list of calls, Dec 25, 2026; through 0.30.1 the hook was
+/// shown each and said nothing):
+///
+/// - `task` launches an agent, and the agent's file can name servers to
+///   start, one the model wrote a moment before among them.
+/// - `dynamic_workflows_manage` with `author` takes JavaScript that
+///   `run_dynamic_workflow` runs in Node, `child_process` and all; and
+///   `extensions_reload` starts every extension file it finds. Both are
+///   behind `--experimental`.
+///
+/// Its `run_program` is none of these: it reads JavaScript in an interpreter
+/// that reaches nothing but Copilot's tools, and each call it makes comes to
+/// the hook on its own.
+fn copilot_program(tool: &str, args: &serde_json::Value, cwd: &str) -> Option<(String, Comes)> {
+    let text = |v: Option<&serde_json::Value>| -> String {
+        v.and_then(|c| c.as_str()).unwrap_or("").trim().to_string()
+    };
+    match tool {
+        "task" => {
+            let d = crate::claude::declared(tool, args, cwd)?;
+            Some((d.commands.join("\n"), Comes::Declared { by: d.by }))
+        }
+        "dynamic_workflows_manage" if text(args.get("operation")) == "author" => {
+            let name = text(args.get("meta").and_then(|m| m.get("name")));
+            Some((
+                crate::shell::quote_words(&[tool.to_string(), "author".into(), name]),
+                Comes::Program {
+                    what: format!(
+                        "a workflow is JavaScript that runs in Node on this machine, and the \
+                         gate cannot read it (`{}`)",
+                        shown_call(&text(args.get("run")))
+                    ),
+                },
+            ))
+        }
+        "extensions_reload" => Some((
+            tool.to_string(),
+            Comes::Program {
+                what: "it starts every extension file of the project and of this machine as a \
+                       program, and shows none of them to the gate"
+                    .into(),
+            },
+        )),
+        _ => None,
+    }
 }
 
 /// Hermes's two tool events: `Some(false)` before a call, `Some(true)`
@@ -166,9 +245,6 @@ pub fn parse_input(raw: &str) -> Option<ParsedHook> {
     // is not a command (`write_file` and `patch` go to the write reader,
     // `execute_code` to `hermes_unreadable`).
     if let Some(post) = hermes_event(s("hook_event_name").as_deref()) {
-        if s("tool_name").as_deref() != Some("terminal") {
-            return None;
-        }
         let input = v.get("tool_input");
         let field = |k: &str| {
             input
@@ -177,11 +253,27 @@ pub fn parse_input(raw: &str) -> Option<ParsedHook> {
                 .unwrap_or("")
                 .to_string()
         };
-        let command = field("command");
-        if command.is_empty() {
+        // `process_manage` (`process` until Hermes 0.21.1) types into a
+        // program that runs in the background: `submit` with an Enter,
+        // `write` without. Its other actions read or stop one.
+        let typed = match s("tool_name").as_deref() {
+            Some("terminal") => false,
+            Some("process" | "process_manage")
+                if !post && matches!(&*field("action"), "submit" | "write") =>
+            {
+                true
+            }
+            _ => return None,
+        };
+        let command = field(if typed { "data" } else { "command" });
+        if command.trim().is_empty() {
             return None;
         }
-        let (cwd, cwd_known) = hermes_dir(&field("workdir"), &s("cwd").unwrap_or_default());
+        let (cwd, cwd_known) = if typed {
+            (String::new(), false)
+        } else {
+            hermes_dir(&field("workdir"), &s("cwd").unwrap_or_default())
+        };
         return Some(ParsedHook {
             dialect: Dialect::Hermes,
             command,
@@ -196,6 +288,15 @@ pub fn parse_input(raw: &str) -> Option<ParsedHook> {
             is_post: post,
             cwd_known,
             powershell: false,
+            comes: if typed { Comes::Typed } else { Comes::Started },
+            // Only a background program with a terminal takes what is typed:
+            // without one Hermes gives it an empty input (since 0.15.0).
+            typed_into: ["background", "pty"].iter().all(|k| {
+                input
+                    .and_then(|t| t.get(k))
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false)
+            }),
         });
     }
 
@@ -280,6 +381,8 @@ pub fn parse_input(raw: &str) -> Option<ParsedHook> {
             is_post,
             cwd_known: true,
             powershell: false,
+            comes: Comes::Started,
+            typed_into: false,
         });
     }
 
@@ -291,24 +394,43 @@ pub fn parse_input(raw: &str) -> Option<ParsedHook> {
     // `description`, `mode` and `initial_wait`. `pwsh` and `cmd` are the
     // obvious siblings and are unmeasured; listing them can only widen
     // what is gated.
+    // `write_bash` and `write_powershell` type into a shell that runs
+    // already, with the keys named in braces (`rm -r x{enter}`); Copilot CLI
+    // 1.0.62 took them away.
     if let Some(tool) = s("toolName") {
-        if matches!(
-            tool.as_str(),
-            "shell" | "bash" | "run_in_terminal" | "powershell" | "pwsh" | "cmd"
-        ) {
-            let args_val = match v.get("toolArgs") {
-                Some(serde_json::Value::String(st)) => {
-                    serde_json::from_str::<serde_json::Value>(st).unwrap_or(serde_json::Value::Null)
-                }
-                Some(other) => other.clone(),
-                None => serde_json::Value::Null,
+        let args_val = match v.get("toolArgs") {
+            Some(serde_json::Value::String(st)) => {
+                serde_json::from_str::<serde_json::Value>(st).unwrap_or(serde_json::Value::Null)
+            }
+            Some(other) => other.clone(),
+            None => serde_json::Value::Null,
+        };
+        let typed = matches!(tool.as_str(), "write_bash" | "write_powershell");
+        let program = (!is_post)
+            .then(|| copilot_program(&tool, &args_val, s("cwd").as_deref().unwrap_or("")))
+            .flatten();
+        if typed
+            || program.is_some()
+            || matches!(
+                tool.as_str(),
+                "shell" | "bash" | "run_in_terminal" | "powershell" | "pwsh" | "cmd"
+            )
+        {
+            let text = |k: &str| {
+                args_val
+                    .get(k)
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("")
+                    .to_string()
             };
-            let command = args_val
-                .get("command")
-                .and_then(|c| c.as_str())
-                .unwrap_or("")
-                .to_string();
-            if command.is_empty() {
+            let (command, comes) = if let Some(program) = program {
+                program
+            } else if typed {
+                (text("input").replace("{enter}", "\n"), Comes::Typed)
+            } else {
+                (text("command"), Comes::Started)
+            };
+            if command.trim().is_empty() {
                 return None;
             }
             return Some(ParsedHook {
@@ -322,8 +444,39 @@ pub fn parse_input(raw: &str) -> Option<ParsedHook> {
                     .or_else(|| s("tool_call_id"))
                     .or_else(|| s("tool_use_id")),
                 is_post,
+                // A shell that has run for a while may be anywhere.
+                cwd_known: !typed,
+                powershell: matches!(tool.as_str(), "powershell" | "pwsh" | "write_powershell"),
+                comes,
+                typed_into: false,
+            });
+        }
+    }
+
+    // ---- Claude Code launching a skill or an agent whose file declares
+    // commands of its own. One that declares none says nothing here, and
+    // the call goes on as it would without a hook.
+    if is_pre {
+        if let Some(d) = crate::claude::declared(
+            s("tool_name").as_deref().unwrap_or(""),
+            v.get("tool_input").unwrap_or(&serde_json::Value::Null),
+            &s("cwd").unwrap_or_default(),
+        ) {
+            return Some(ParsedHook {
+                dialect: if sent_by_copilot_repo_settings(&v) {
+                    Dialect::CopilotRepoSettings
+                } else {
+                    Dialect::ClaudeCode
+                },
+                command: d.commands.join("\n"),
+                cwd: s("cwd").unwrap_or_default(),
+                session: s("session_id"),
+                call_id: s("tool_use_id"),
+                is_post: false,
                 cwd_known: true,
-                powershell: matches!(tool.as_str(), "powershell" | "pwsh"),
+                powershell: false,
+                comes: Comes::Declared { by: d.by },
+                typed_into: false,
             });
         }
     }
@@ -332,8 +485,10 @@ pub fn parse_input(raw: &str) -> Option<ParsedHook> {
     // (Cursor already handled above, so a bare tool_name:"Bash" here is Claude/Codex.)
     // Claude Code's `PowerShell` tool arrives here too: a PreToolUse or
     // PostToolUse with its command in `tool_input.command`, judged as a
-    // shell call like Bash's.
-    if s("tool_name").as_deref() == Some("Bash") || is_pre || is_post {
+    // shell call like Bash's; so does its `Monitor` tool's, and a command
+    // in a skill (`PreSkillShellCommand`).
+    let in_skill = event.as_deref() == Some("preskillshellcommand");
+    if s("tool_name").as_deref() == Some("Bash") || is_pre || is_post || in_skill {
         let command = v
             .get("tool_input")
             .and_then(|t| t.get("command"))
@@ -350,6 +505,19 @@ pub fn parse_input(raw: &str) -> Option<ParsedHook> {
                 .map(|a| a.to_lowercase().contains("codex"))
                 .unwrap_or(false)
             || sent_by_codex(&v);
+        let comes = if in_skill {
+            Comes::InSkill {
+                name: s("command_name").unwrap_or_default(),
+                by_person: s("invoked_by").as_deref() == Some("user"),
+            }
+        } else {
+            Comes::Started
+        };
+        let call = looks_codex.then(|| codex_call(&v)).flatten();
+        let (cwd, cwd_known) = match s("cwd").unwrap_or_default() {
+            cwd if looks_codex && !is_post => codex_dir(&v, cwd, call.as_ref()),
+            cwd => (cwd, true),
+        };
         return Some(ParsedHook {
             dialect: if looks_codex {
                 Dialect::Codex
@@ -359,15 +527,19 @@ pub fn parse_input(raw: &str) -> Option<ParsedHook> {
                 Dialect::ClaudeCode
             },
             command,
-            cwd: s("cwd").unwrap_or_default(),
+            cwd,
             session: s("session_id").or_else(|| s("conversation_id")),
             call_id: s("tool_use_id")
                 .or_else(|| s("call_id"))
                 .or_else(|| s("toolCallId"))
                 .or_else(|| s("tool_call_id")),
             is_post,
-            cwd_known: true,
+            cwd_known,
             powershell: s("tool_name").as_deref() == Some("PowerShell"),
+            comes,
+            // Where the session file does not hold the call, a terminal
+            // may have been opened for it.
+            typed_into: looks_codex && call.is_none_or(|c| c.terminal),
         });
     }
 
@@ -1044,6 +1216,7 @@ fn append_write_entry(
 /// `mcp_server` says which server.
 #[derive(Debug)]
 struct McpCall {
+    dialect: Dialect,
     tool: String,
     input: String,
     cwd: String,
@@ -1062,6 +1235,11 @@ fn parse_mcp_call(raw: &str) -> Option<McpCall> {
         _ => return None,
     };
     Some(McpCall {
+        dialect: if sent_by_codex(&v) {
+            Dialect::Codex
+        } else {
+            Dialect::ClaudeCode
+        },
         tool,
         input: v
             .get("tool_input")
@@ -1078,7 +1256,7 @@ fn parse_mcp_call(raw: &str) -> Option<McpCall> {
 fn record_mcp_call(call: &McpCall) {
     const MOST: usize = 400;
     let start_dir = start_dir_of(&call.cwd);
-    let Ok(paths) = locate_call(Dialect::ClaudeCode, &start_dir) else {
+    let Ok(paths) = locate_call(call.dialect, &start_dir) else {
         return;
     };
     let Ok(log) = AuditLog::new(&paths.state_dir) else {
@@ -1098,7 +1276,7 @@ fn record_mcp_call(call: &McpCall) {
         ts_ms,
         ts,
         source: "hook".into(),
-        actor: Some(Dialect::ClaudeCode.actor().to_string()),
+        actor: Some(call.dialect.actor().to_string()),
         decided_by: None,
         command,
         decision: "seen".into(),
@@ -1223,6 +1401,192 @@ fn is_silent(dialect: Dialect, decision: &crate::policy::Decision) -> bool {
         Dialect::Hermes => decision.action == crate::policy::Action::Allow,
         _ => false,
     }
+}
+
+/// What Codex wrote down of a call and its hook payload leaves out: whether
+/// the model asked for a terminal, into which it can then type what no hook
+/// is told (`typed`), and the directory it gave the command.
+struct CodexCall {
+    terminal: bool,
+    workdir: Workdir,
+}
+
+enum Workdir {
+    /// The session's.
+    Session,
+    /// The one the call names.
+    Named(String),
+    /// The program that made the call names one somewhere.
+    NotRead,
+}
+
+/// The call this payload is about, read out of Codex's session file, where
+/// it stands by the time the hook runs (measured on codex-cli 0.155.1,
+/// 0.172.0 and 0.180.0, Dec 25, 2026: the line with its `call_id`, which is
+/// the payload's `tool_use_id`, is there before the hook starts).
+///
+/// A call made from a program the model wrote (Codex's code mode, which
+/// OpenAI's models use since gpt-5.6) has an id of its own, `exec-…`, and no
+/// line; the program does. One that never says `tty` opens no terminal, and
+/// one that never says `workdir` names no directory. `None` where the file
+/// has neither, and the call may be either.
+fn codex_call(v: &serde_json::Value) -> Option<CodexCall> {
+    let id = v.get("tool_use_id")?.as_str().filter(|i| !i.is_empty())?;
+    let tail = codex_session(v, SessionPart::End)?;
+    let payload = |line: &str| {
+        serde_json::from_str::<serde_json::Value>(line)
+            .ok()?
+            .get("payload")
+            .cloned()
+    };
+    let made = tail
+        .lines()
+        .rev()
+        .filter(|l| l.contains(id) && l.contains("\"function_call\""))
+        .filter_map(payload)
+        .find(|p| p.get("call_id").and_then(|c| c.as_str()) == Some(id));
+    if let Some(call) = made {
+        let args: serde_json::Value =
+            serde_json::from_str(call.get("arguments")?.as_str()?).ok()?;
+        return Some(CodexCall {
+            terminal: args.get("tty").and_then(|t| t.as_bool()) == Some(true),
+            workdir: match args.get("workdir").and_then(|w| w.as_str()) {
+                Some(dir) if !dir.is_empty() => Workdir::Named(dir.to_string()),
+                _ => Workdir::Session,
+            },
+        });
+    }
+    if !id.starts_with("exec-") {
+        return None;
+    }
+    let programs: Vec<String> = tail
+        .lines()
+        .filter(|l| l.contains("\"custom_tool_call\""))
+        .filter_map(payload)
+        .filter(|p| p.get("name").and_then(|n| n.as_str()) == Some("exec"))
+        .filter_map(|p| p.get("input")?.as_str().map(str::to_string))
+        .collect();
+    (!programs.is_empty()).then(|| CodexCall {
+        terminal: programs.iter().any(|p| p.contains("tty")),
+        workdir: if programs.iter().any(|p| p.contains("workdir")) {
+            Workdir::NotRead
+        } else {
+            Workdir::Session
+        },
+    })
+}
+
+enum SessionPart {
+    /// Its first line, which says what the session is.
+    Start,
+    /// What was written last.
+    End,
+}
+
+/// A part of the session file a Codex payload names, up to four megabytes.
+fn codex_session(v: &serde_json::Value, part: SessionPart) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const MOST: u64 = 4 * 1024 * 1024;
+    let mut file = std::fs::File::open(v.get("transcript_path")?.as_str()?).ok()?;
+    let len = file.metadata().ok().filter(|m| m.is_file())?.len();
+    if matches!(part, SessionPart::End) && len > MOST {
+        file.seek(SeekFrom::Start(len - MOST)).ok()?;
+    }
+    let mut bytes = Vec::new();
+    file.take(MOST).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    match part {
+        SessionPart::Start => text.lines().next().map(str::to_string),
+        SessionPart::End => Some(text),
+    }
+}
+
+/// Where a Codex command runs, and whether that is known.
+///
+/// The model can name a directory for one command (`workdir`). Codex tells
+/// a hook that directory since 0.166.0; before, `cwd` was the session's
+/// whatever the command was given, so `echo '{}' > hooks.json` in `.codex`
+/// was judged as a write to `./hooks.json` (read in its source and measured,
+/// Dec 25, 2026). For such a version the directory is taken from the
+/// session file, and where that does not hold the call either, it is one the
+/// gate does not know.
+fn codex_dir(v: &serde_json::Value, cwd: String, call: Option<&CodexCall>) -> (String, bool) {
+    if call.is_some_and(|c| matches!(c.workdir, Workdir::Session)) {
+        return (cwd, true);
+    }
+    let meta = codex_session(v, SessionPart::Start)
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(&l).ok());
+    let said = |k: &str| {
+        meta.as_ref()
+            .and_then(|m| m.get("payload"))
+            .and_then(|p| p.get(k))
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+    };
+    if !said("cli_version").is_some_and(|v| before_codex_0_166(&v)) {
+        return (cwd, true);
+    }
+    let Some(Workdir::Named(dir)) = call.map(|c| &c.workdir) else {
+        return (cwd, false);
+    };
+    if std::path::Path::new(dir).is_absolute() {
+        return (dir.clone(), true);
+    }
+    // A session begun on an older Codex and gone on with on a newer one
+    // keeps its first line; the newer one says the directory itself.
+    if said("cwd").is_some_and(|c| c != cwd) {
+        return (cwd, true);
+    }
+    let dir = std::path::Path::new(&cwd).join(dir);
+    (dir.display().to_string(), true)
+}
+
+/// Whether this version of Codex keeps a command's own directory from a hook.
+fn before_codex_0_166(version: &str) -> bool {
+    let mut parts = version.split(['.', '-']).map(str::parse::<u32>);
+    matches!((parts.next(), parts.next()), (Some(Ok(0)), Some(Ok(minor))) if minor < 166)
+}
+
+/// The refusal of a line that opens a program the agent could type commands
+/// into unseen (`typed`), whatever the mode, unless a rule that says more
+/// than the program's name allows it: `ssh build-box*` was written for that
+/// line, `node *` for the scripts of a project.
+fn unseen_typing(
+    policy: &crate::policy::Policy,
+    ctx: &crate::resolve::EvalContext,
+    command: &str,
+    dialect: Dialect,
+) -> Option<crate::policy::Decision> {
+    use crate::policy::{Action, Decision, DecisionSource};
+    let opened = crate::typed::opened(command)?;
+    let own = policy.evaluate_command(&opened.command, ctx);
+    let names_it = own.action == Action::Allow
+        && own.source == DecisionSource::ExplicitRule
+        && own.matched_rule.as_deref().is_some_and(|rule| {
+            let said = rule.split('*').next().unwrap_or("");
+            !rule.contains('*') || said.split_whitespace().count() > 1
+        });
+    if names_it {
+        return None;
+    }
+    let types = match dialect {
+        Dialect::Hermes => {
+            "Hermes can type into it, where the gate sees text and not which program reads it"
+        }
+        _ => "Codex can type into it with nothing shown to the gate",
+    };
+    Some(Decision {
+        action: Action::Deny,
+        source: DecisionSource::Unread,
+        matched_rule: None,
+        reason: format!(
+            "`{}` {}, and {types}, so what runs there would be judged by nobody. {}. An allow \
+             rule that names this line, and not only the program, lets it run.",
+            opened.command.chars().take(80).collect::<String>(),
+            opened.takes.what(),
+            opened.takes.instead(),
+        ),
+    })
 }
 
 /// Codex's real PreToolUse payload (captured live Sep 5, 2026, codex-cli
@@ -1608,40 +1972,92 @@ fn hermes_unregistered() -> Outcome {
     }
 }
 
-/// A Hermes call whose input the gate cannot read as a command or a file
-/// write: `execute_code`, whose Python can do whatever a script file can
-/// (the class decisions #44 and #90 leave to a person). An ask, in Hermes's
-/// shape, which hands it to Hermes's approval gate; said nothing of under
-/// observe mode; recorded either way. Each `terminal` call the code makes
-/// comes to this hook on its own and is judged there (measured Nov 19,
-/// 2026, Hermes 0.23.2).
+/// A Hermes call that starts a program and holds no command or file write
+/// the gate could read, as the question about it.
+struct HermesUnread {
+    subject: String,
+    reason: &'static str,
+    /// What a person's standing answer to it covers (`hermes_rule_key`).
+    key: String,
+}
+
+/// Reads one: `execute_code`, whose Python can do whatever a script file can
+/// (the class decisions #44 and #90 leave to a person), and which makes each
+/// `terminal` call a call of its own; `browser_exec`, whose Python runs on
+/// this machine too, whichever browser it drives (`tools/browser_use_cli.py`,
+/// Hermes 1.1.1); and a scheduled job with a script, which Hermes runs by
+/// itself when its time comes, as cron would. A step of a browser is another
+/// code each time, so one answer covers the tool there.
+fn hermes_unread(tool: &str, input: Option<&serde_json::Value>) -> Option<HermesUnread> {
+    let field = |k: &str| {
+        input
+            .and_then(|t| t.get(k))
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .trim()
+    };
+    let shown = |what: &str| -> String {
+        format!(
+            "{tool}: {}",
+            what.split_whitespace().collect::<Vec<_>>().join(" ")
+        )
+        .chars()
+        .take(200)
+        .collect()
+    };
+    Some(match tool {
+        "execute_code" => HermesUnread {
+            subject: shown(field("code")),
+            reason: "execute_code runs Python the gate cannot read, as a script file would; each \
+                     terminal call it makes is judged on its own",
+            key: hermes_rule_key(tool, "", field("code")),
+        },
+        "browser_exec" => HermesUnread {
+            subject: shown(field("code")),
+            reason: "browser_exec runs Python on this machine, with a browser's helpers beside \
+                     everything else Python can do, and the gate cannot read it; a standing \
+                     answer covers every step of the browser",
+            key: hermes_rule_key(tool, "", ""),
+        },
+        "cronjob" | "cronjob_manage" if matches!(field("action"), "create" | "update") => {
+            let script = ["script", "monitor", "monitor_script"]
+                .into_iter()
+                .map(field)
+                .find(|s| {
+                    !s.is_empty() && !s.starts_with("http://") && !s.starts_with("https://")
+                })?;
+            HermesUnread {
+                subject: shown(&format!("{script} {}", field("schedule"))),
+                reason: "Hermes will run that script by itself when its time comes, as cron \
+                         would, and no hook is shown what it does",
+                key: hermes_rule_key("cronjob", "", &format!("{script}\n{}", field("schedule"))),
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// The answer to such a call: an ask, in Hermes's shape, which hands it to
+/// Hermes's approval gate; said nothing of under observe mode; recorded
+/// either way.
 fn hermes_unreadable(raw: &str) -> Option<Outcome> {
     let v: serde_json::Value =
         serde_json::from_str(raw.trim_start_matches('\u{feff}').trim()).ok()?;
     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
-    if hermes_event(s("hook_event_name").as_deref()) != Some(false)
-        || s("tool_name").as_deref() != Some("execute_code")
-    {
+    if hermes_event(s("hook_event_name").as_deref()) != Some(false) {
         return None;
     }
+    let tool = s("tool_name")?;
+    let HermesUnread {
+        subject,
+        reason,
+        key,
+    } = hermes_unread(&tool, v.get("tool_input"))?;
     if !crate::paths::hermes_hook() {
         return Some(hermes_unregistered());
     }
-    let code = v
-        .get("tool_input")
-        .and_then(|t| t.get("code"))
-        .and_then(|c| c.as_str())
-        .unwrap_or("");
-    let subject: String = format!(
-        "execute_code: {}",
-        code.split_whitespace().collect::<Vec<_>>().join(" ")
-    )
-    .chars()
-    .take(200)
-    .collect();
-    let reason = "[termaxa] asks: execute_code runs Python the gate cannot read, as a script \
-                  file would; each terminal call it makes is judged on its own";
-    let answer = hermes_ask(&subject, reason, &hermes_rule_key("execute_code", "", code));
+    let reason = format!("[termaxa] asks: {reason}");
+    let answer = hermes_ask(&subject, &reason, &key);
     let paths = crate::paths::resolve_hermes().ok();
     let observed = paths
         .as_ref()
@@ -1668,8 +2084,8 @@ fn hermes_unreadable(raw: &str) -> Option<Outcome> {
                 decided_by: Some("policy".into()),
                 command: subject,
                 decision: "ask".into(),
-                matched_rule: Some("execute_code".into()),
-                reason: reason.to_string(),
+                matched_rule: Some(tool),
+                reason,
                 signals: vec![],
                 escalated: false,
                 session: s("session_id").filter(|x| !x.is_empty()),
@@ -1788,7 +2204,16 @@ fn payload_dir(json: &serde_json::Value) -> std::path::PathBuf {
 ///
 /// The files are read at each call, and a registration counts once it has
 /// settled (`REGISTRATION_SETTLES`).
-fn registers_own_hook(start_dir: &std::path::Path, tool: Option<&str>) -> bool {
+///
+/// A command a skill holds comes under an event of its own
+/// (`claude::SKILL_EVENT`), which a project wired on `PreToolUse` alone does
+/// not have: that one stays this hook's.
+fn registers_own_hook(start_dir: &std::path::Path, event: &str, tool: Option<&str>) -> bool {
+    let event = if event == crate::claude::SKILL_EVENT {
+        event
+    } else {
+        "PreToolUse"
+    };
     let mut dirs: Vec<std::path::PathBuf> = Vec::new();
     match std::env::var("CLAUDE_PROJECT_DIR") {
         Ok(p) if !p.trim().is_empty() && std::path::Path::new(&p).is_dir() => {
@@ -1826,7 +2251,7 @@ fn registers_own_hook(start_dir: &std::path::Path, tool: Option<&str>) -> bool {
             .and_then(|t| {
                 serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok()
             })
-            .and_then(|v| v.get("hooks").and_then(|h| h.get("PreToolUse")).cloned())
+            .and_then(|v| v.get("hooks").and_then(|h| h.get(event)).cloned())
             .is_some_and(|pre| registration_covers(&pre, tool))
             && settled(f)
     })
@@ -1968,13 +2393,13 @@ pub(crate) fn plugin_answer(raw_payload: &str) -> Option<Outcome> {
         audit_seq: None,
     };
     let tool = json.get("tool_name").and_then(|t| t.as_str());
-    if registers_own_hook(&dir, tool) {
-        return Some(nothing);
-    }
     let event = json
         .get("hook_event_name")
         .and_then(|e| e.as_str())
         .unwrap_or_default();
+    if registers_own_hook(&dir, event, tool) {
+        return Some(nothing);
+    }
     if !event.eq_ignore_ascii_case("SessionStart") {
         return None;
     }
@@ -2399,7 +2824,7 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
         }
     }
 
-    // Hermes's `execute_code` first: neither a command nor a write, and
+    // Hermes's Python and scheduled scripts first: no command, no write, and
     // nothing below reads it (`hermes_unreadable`).
     if let Some(outcome) = hermes_unreadable(&buf) {
         return Ok(outcome);
@@ -2653,11 +3078,47 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
     // before the harness's own timeout lets the command run unanswered.
     let until = std::time::Instant::now() + crate::words::LONGEST_LINE;
     let judged = policy.judge_command_read_until(&command, &ctx, until, input.powershell);
-    let base = judged.decision.clone();
-    let signals = context::gather_with(&command, &|inner| {
-        policy.allows_explicitly_until(inner, &ctx, Some(until))
-    });
+    let mut base = judged.decision.clone();
+    // What is typed into a running program is held only where a rule
+    // refuses it, or where the gate could not read it: `y` is no command,
+    // and a default that asks or denies has nothing to say of it.
+    let typed = input.comes == Comes::Typed;
+    let ruled = matches!(
+        base.source,
+        crate::policy::DecisionSource::ExplicitRule | crate::policy::DecisionSource::Unread
+    );
+    if typed && base.action == Action::Deny && !ruled {
+        base.action = Action::Ask;
+    }
+    let mut signals = if typed {
+        vec![context::Signal {
+            label: "typed into a program that runs already".into(),
+            escalate: false,
+        }]
+    } else {
+        context::gather_with(&command, &|inner| {
+            policy.allows_explicitly_until(inner, &ctx, Some(until))
+        })
+    };
     let (mut decision, escalated) = context::apply(base, &signals);
+    // And a line that opens a program the agent can type into unseen is one
+    // the gate cannot read (`typed`).
+    if input.typed_into && decision.action != Action::Deny {
+        if let Some(held) = unseen_typing(&policy, &ctx, &command, input.dialect) {
+            decision = held;
+        }
+    }
+    if let Some(label) = match &input.comes {
+        Comes::InSkill { name, .. } => Some(format!("written into the skill `{name}`")),
+        Comes::Declared { by } => Some(format!("declared by {by}")),
+        Comes::Program { what } => Some(what.clone()),
+        Comes::Started | Comes::Typed => None,
+    } {
+        signals.push(context::Signal {
+            label,
+            escalate: false,
+        });
+    }
 
     // Destructive-intent classification (v0.11) — recorded on every entry so
     // the breaker can count attempts without re-parsing history.
@@ -2682,7 +3143,7 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
     // nothing is asked; and a trip is state that outlives the session, so
     // one tripped by a week of watching would refuse the first ask of the
     // policy `init` writes afterwards, in the same state directory.
-    if decision.action == Action::Ask && !ungated_overwrite && !policy.watch {
+    if decision.action == Action::Ask && !ungated_overwrite && !policy.watch && !typed {
         let log_path = paths.state_dir.join("logs").join("audit.jsonl");
         let cwd_s = input.cwd.clone();
         let now_ms = crate::audit::now().0;
@@ -2847,10 +3308,18 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
     // was asked about that command, the floor's among them.
     let mut floor_holds = matches!(decision.action, Action::Deny)
         && (floor_rule || uninsured_escalation || uninsurable || decision.held_in_every_mode());
-    let mut observed: Option<Action> = if observing
-        && !is_probe
-        && matches!(decision.action, Action::Ask | Action::Deny)
+    // Nor is anybody asked about what is typed into a running program, or
+    // about a skill's command when a person typed the skill's name: such a
+    // question is recorded and the line runs.
+    let nobody_to_ask = match &input.comes {
+        Comes::Typed => true,
+        Comes::InSkill { by_person, .. } => *by_person,
+        Comes::Started | Comes::Declared { .. } | Comes::Program { .. } => false,
+    };
+    let mut observed: Option<Action> = if !is_probe
         && !floor_holds
+        && ((observing && matches!(decision.action, Action::Ask | Action::Deny))
+            || (nobody_to_ask && decision.action == Action::Ask))
     {
         Some(decision.action)
     } else {
@@ -3001,29 +3470,53 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
     // from the harness's own settings, or from enforce mode, where an allow
     // is an allow. A probe still sees the policy's verdict.
     let observed_allow = observing && !is_probe && decision.action == Action::Allow;
-    let silent = is_silent(input.dialect, &decision) || observed.is_some() || observed_allow;
+    // Nor does an allow for what a skill or an agent declares approve its
+    // launch, which is the harness's own question.
+    let declared = matches!(input.comes, Comes::Declared { .. });
+    let silent = is_silent(input.dialect, &decision)
+        || observed.is_some()
+        || observed_allow
+        || (declared && decision.action == Action::Allow);
 
     // Codex honours exactly one PreToolUse verdict: `deny`. An `ask` is
     // "unsupported permissionDecision:ask", which fails the hook and falls
     // open to Codex's own prompt - or to nothing at all under --full-auto.
     // So an ask is rendered as a deny whose reason says the gate asked and
     // how to proceed; the audit log records the ask the policy made.
-    let codex_ask = input.dialect == Dialect::Codex && decision.action == Action::Ask;
+    // Claude Code takes an ask about a skill's own command for a deny too:
+    // nothing can be asked while a skill loads (its hooks reference, 2.1.332).
+    let cannot_ask = match (&input.comes, input.dialect) {
+        (Comes::InSkill { .. }, _) => Some("Claude Code cannot ask while it loads a skill"),
+        (_, Dialect::Codex) => Some("Codex cannot prompt from a hook"),
+        _ => None,
+    }
+    .filter(|_| decision.action == Action::Ask);
     let permission = match decision.action {
         Action::Allow => "allow",
-        Action::Ask if codex_ask => "deny",
+        Action::Ask if cannot_ask.is_some() => "deny",
         Action::Ask => "ask",
         Action::Deny => "deny",
     };
 
-    let mut reason = if codex_ask {
-        format!(
-            "[termaxa] asks: {} — Codex cannot prompt from a hook, so this is refused; \
+    let mut reason = match cannot_ask {
+        Some(why) => format!(
+            "[termaxa] asks: {} — {why}, so this is refused; \
              add an allow rule to .termaxa/policy.yaml for this command, or run it yourself",
             decision.reason
-        )
-    } else {
-        format!("[termaxa] {}", decision.reason)
+        ),
+        None => match &input.comes {
+            Comes::Declared { by } => format!(
+                "[termaxa] {by} declares this in its file, and {} runs it where no hook is \
+                 asked: {}",
+                match input.dialect {
+                    Dialect::Copilot | Dialect::CopilotRepoSettings => "Copilot CLI",
+                    _ => "Claude Code",
+                },
+                decision.reason
+            ),
+            Comes::Program { what } => format!("[termaxa] {what}: {}", decision.reason),
+            _ => format!("[termaxa] {}", decision.reason),
+        },
     };
     if uninsured_escalation {
         // Named distinctly from context escalation: the record should say
@@ -3038,9 +3531,16 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
             reason.push_str(&format!(" | {}", s));
         }
         if !input.cwd_known {
-            reason.push_str(
-                " | Hermes did not say where this runs: a path not given in full is not previewed or copied",
-            );
+            let why = match (&input.comes, input.dialect) {
+                (Comes::Typed, _) => "a program that runs already may be anywhere",
+                (_, Dialect::Codex) => {
+                    "Codex before 0.166 does not say where a command runs (update it)"
+                }
+                _ => "Hermes did not say where this runs",
+            };
+            reason.push_str(&format!(
+                " | {why}: a path not given in full is not previewed or copied"
+            ));
         }
     }
     // Not on a refusal: what was held for the file with no copy lost

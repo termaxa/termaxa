@@ -1,0 +1,8 @@
+{
+  "description": "A file of its own: a Claude Code that does not know this event drops every hook in a file that names it.",
+  "hooks": {
+    "PreSkillShellCommand": [
+      { "matcher": "Bash|PowerShell", "hooks": [{ "type": "command", "command": "termaxa hook --plugin", "onFailure": "block" }] }
+    ]
+  }
+}

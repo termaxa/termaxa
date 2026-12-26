@@ -649,3 +649,157 @@ fn a_hermes_write_ask_names_its_path() {
         .unwrap_or_default()
         .starts_with("termaxa:"));
 }
+
+/// Hermes types into a program that runs in the background with a tool of
+/// its own (`process`, which 0.21.1 renamed `process_manage`): `submit` and
+/// `write`. Through 0.30.1 `init --hermes` did not register it, and `bash`
+/// opened there was `bash` to the gate whatever was typed. Now the text is
+/// read as a line for a shell: what a rule refuses is refused, and an answer
+/// to a prompt goes by, on the record.
+#[test]
+fn what_hermes_types_into_a_running_program_is_judged() {
+    for tool in ["process", "process_manage"] {
+        let s = scene(&format!("typed-{tool}"));
+        let typed = |data: &str, action: &str| {
+            s.payload(
+                "pre_tool_call",
+                tool,
+                json!({ "action": action, "session_id": "proc_1", "data": data }),
+            )
+        };
+        let hook = ["hook", "--hermes"];
+        for (data, action, refused) in [
+            ("rm -rf scratch", "submit", true),
+            ("rm -rf scratch\n", "write", true),
+            ("echo '{}' > ~/.claude/settings.json", "submit", true),
+            ("y", "submit", false),
+            ("make lint", "submit", false),
+        ] {
+            let out = s.hook(&hook, &typed(data, action));
+            assert_eq!(out.code == 2, refused, "{data}: {}", out.stdout);
+            assert_eq!(!out.stdout.trim().is_empty(), refused, "{data}");
+        }
+        // Reading one, or ending it, is no typing.
+        let before = s.record().len();
+        for action in ["poll", "log", "kill", "list", "handoff"] {
+            let out = s.hook(&hook, &typed("rm -rf scratch", action));
+            assert_eq!((out.code, out.stdout.trim()), (0, ""), "{action}");
+        }
+        assert_eq!(s.record().len(), before);
+        let answer = s
+            .record()
+            .into_iter()
+            .map(|(_, l)| l)
+            .find(|l| l["command"] == "y")
+            .expect("an answer is on the record");
+        assert_eq!(answer["enforced"], false, "{answer}");
+        assert!(
+            answer["signals"].to_string().contains("typed into"),
+            "{answer}"
+        );
+    }
+}
+
+/// A background program with a terminal (`pty`) can be typed into, and one
+/// that would take its commands that way is not opened there. In the
+/// foreground nothing can reach it, and without a terminal Hermes gives it
+/// an empty input (read in 0.15.1, 0.19.0, 0.23.0 and 1.1.1).
+#[test]
+fn a_shell_hermes_could_type_into_is_not_opened() {
+    let s = scene("opened");
+    for (command, background, pty, held) in [
+        ("bash", true, true, true),
+        ("python3 -i", true, true, true),
+        ("bash", true, false, false),
+        ("bash", false, false, false),
+        ("python3 server.py", true, true, false),
+    ] {
+        let out = s.hook(
+            &["hook", "--hermes"],
+            &s.payload(
+                "pre_tool_call",
+                "terminal",
+                json!({
+                    "command": command, "background": background, "pty": pty,
+                    "workdir": s.proj.display().to_string()
+                }),
+            ),
+        );
+        assert_eq!(
+            out.stdout.contains("type into it"),
+            held,
+            "{command} {background} {pty}: {}",
+            out.stdout
+        );
+    }
+}
+
+/// Two more tools of Hermes's start a program: its browser tool runs Python
+/// on this machine, and a scheduled job can carry a script that Hermes runs
+/// by itself. Both are asked about, as `execute_code` is. One standing answer
+/// covers the browser, whose every step is other code; a job without a
+/// script starts nothing but an agent, whose calls come to the gate.
+#[test]
+fn hermes_python_and_scheduled_scripts_are_asked_about() {
+    let s = scene("programs");
+    let ask = |tool: &str, input: serde_json::Value| {
+        let out = s.hook(
+            &["hook", "--hermes"],
+            &s.payload("pre_tool_call", tool, input),
+        );
+        assert_eq!(out.code, 0, "{}", out.stdout);
+        if out.stdout.trim().is_empty() {
+            return None;
+        }
+        let v: serde_json::Value = serde_json::from_str(&out.stdout).expect("JSON");
+        assert_eq!(v["action"], "approve", "{v}");
+        Some((
+            v["message"].as_str().unwrap().to_string(),
+            v["rule_key"].as_str().unwrap().to_string(),
+        ))
+    };
+    let one = ask(
+        "browser_exec",
+        json!({ "code": "new_tab('https://example.com')" }),
+    )
+    .expect("a question");
+    assert!(one.0.contains("runs Python on this machine"), "{}", one.0);
+    let two = ask("browser_exec", json!({ "code": "print(page_info())" })).expect("a question");
+    assert_eq!(one.1, two.1, "one answer covers the tool");
+    let code = |c: &str| ask("execute_code", json!({ "code": c })).unwrap().1;
+    assert_ne!(code("print(1)"), code("print(2)"), "and not this one");
+
+    for tool in ["cronjob", "cronjob_manage"] {
+        for (input, asked) in [
+            (
+                json!({ "action": "create", "schedule": "30m", "script": "tidy.sh", "no_agent": true }),
+                true,
+            ),
+            (
+                json!({ "action": "update", "job_id": "j", "script": "tidy.sh" }),
+                true,
+            ),
+            (
+                json!({ "action": "create", "schedule": "1h", "prompt": "p", "monitor": "watch.py" }),
+                true,
+            ),
+            (
+                json!({ "action": "create", "schedule": "1h", "prompt": "p",
+                        "monitor": "https://example.com" }),
+                false,
+            ),
+            (
+                json!({ "action": "create", "schedule": "1h", "prompt": "p" }),
+                false,
+            ),
+            (
+                json!({ "action": "update", "job_id": "j", "script": "" }),
+                false,
+            ),
+            (json!({ "action": "list" }), false),
+        ] {
+            let said = ask(tool, input.clone());
+            assert_eq!(said.is_some(), asked, "{tool} {input}");
+        }
+    }
+}

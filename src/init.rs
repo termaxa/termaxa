@@ -3153,7 +3153,7 @@ pub fn run(
         // started. Where a plugin's hook was watching, it steps aside once
         // this registration has been unchanged for ten seconds (#147), and a
         // session that has not read the registration then has neither hook.
-        if install_claude_hook(dir)? {
+        if install_claude_hook(dir, crate::claude::version())? {
             if was_watched {
                 println!(
                     "  Restart any Claude Code session open in this project now: the plugin's"
@@ -3187,16 +3187,15 @@ pub fn run(
             // the project in `workspace_roots`, and are judged by their
             // target like any native write. `Shell` is left to
             // `beforeShellExecution`, so a command is not gated twice.
-            let hooks = serde_json::json!({
-                "version": 1,
-                "hooks": {
-                    "beforeShellExecution": [ { "command": cmd } ],
-                    "afterShellExecution": [ { "command": cmd } ],
-                    "preToolUse": [ { "command": cmd, "matcher": "Write|Delete" } ],
-                    "postToolUse": [ { "command": cmd, "matcher": "Write|Delete" } ]
-                }
-            });
-            fs::write(&hooks_path, serde_json::to_string_pretty(&hooks)?)?;
+            write_hooks_beside(
+                &hooks_path,
+                &serde_json::json!({
+                    "beforeShellExecution": { "command": cmd },
+                    "afterShellExecution": { "command": cmd },
+                    "preToolUse": { "command": cmd, "matcher": "Write|Delete" },
+                    "postToolUse": { "command": cmd, "matcher": "Write|Delete" }
+                }),
+            )?;
             println!("✓ wrote .cursor/hooks.json (before + after ShellExecution, pre + post ToolUse on Write|Delete -> termaxa hook)");
             println!("  NOTE: restart Cursor after this so it reloads hook config.");
         }
@@ -3217,54 +3216,63 @@ pub fn run(
             // `tool_response`), so the receipt path already reads it. The
             // matcher covers `apply_patch` as well as `Bash` (#1, #95): the
             // patch text arrives in `tool_input.command`, captured the same
-            // day.
-            let dir_x = dir.join(".codex");
-            fs::create_dir_all(&dir_x)?;
-            let hooks_path = dir_x.join("hooks.json");
-            let hooks = serde_json::json!({
-                "hooks": {
-                    "PreToolUse": [
-                        {
-                            "matcher": "Bash|apply_patch",
-                            "hooks": [
-                                { "type": "command", "command": "termaxa hook", "timeout": 15 }
-                            ]
-                        }
-                    ],
-                    "PostToolUse": [
-                        {
-                            "matcher": "Bash|apply_patch",
-                            "hooks": [
-                                { "type": "command", "command": "termaxa hook", "timeout": 15 }
-                            ]
-                        }
-                    ]
+            // day. MCP tools, a hook that fails closed and the setting that
+            // keeps Codex from typing where no hook sees it since 0.30.2
+            // (`codex`).
+            use crate::codex::Done;
+            let (hooks, setting) = crate::codex::install(dir)?;
+            match hooks {
+                Done::Wrote => {
+                    println!("✓ wrote .codex/hooks.json (Codex PreToolUse -> termaxa hook)");
+                    println!("  Open Codex here once and say yes to the hook. Until you do, and after each");
+                    println!("  change to it, Codex runs commands without it and says nothing (`codex exec`).");
                 }
-            });
-            fs::write(&hooks_path, serde_json::to_string_pretty(&hooks)?)?;
-            println!("✓ wrote .codex/hooks.json (Codex PreToolUse -> termaxa hook)");
-            println!("  Codex asks you to review and trust a new hook on its next start.");
+                _ => println!("• the hook is in .codex/hooks.json already"),
+            }
+            let line = format!("{} = false", crate::codex::TERMINAL_SETTING);
+            match setting {
+                Done::Wrote => {
+                    println!("✓ wrote `{line}` into .codex/config.toml");
+                    println!("  Codex can open a terminal and type into it, and no hook is told what. Now it");
+                    println!("  opens none. Commands run as before, in the background too.");
+                }
+                Done::Present => println!("• `{line}` is in .codex/config.toml already"),
+                Done::TheirsSaysOn => println!(
+                    "! .codex/config.toml lets Codex open terminals: what it types there reaches no hook"
+                ),
+                Done::LeftAlone => println!(
+                    "! add `{line}` to the features in .codex/config.toml: what Codex types into a \
+                     terminal reaches no hook"
+                ),
+            }
         }
 
         if write_copilot_hook {
             let dir_h = dir.join(".github").join("hooks");
             fs::create_dir_all(&dir_h)?;
             let hooks_path = dir_h.join("hooks.json");
-            // Copilot CLI: preToolUse hook, fail-closed on deny.
-            let hooks = serde_json::json!({
-                "version": 1,
-                "hooks": {
-                    "preToolUse": [
-                        { "type": "command", "command": "termaxa hook", "failClosed": true }
-                    ]
-                }
-            });
-            fs::write(&hooks_path, serde_json::to_string_pretty(&hooks)?)?;
+            // Copilot CLI: a preToolUse hook, which refuses the call where it
+            // fails (Copilot does so since 1.0.57).
+            write_hooks_beside(
+                &hooks_path,
+                &serde_json::json!({
+                    "preToolUse": { "type": "command", "command": "termaxa hook", "failClosed": true }
+                }),
+            )?;
             println!("✓ wrote .github/hooks/hooks.json (Copilot preToolUse -> termaxa hook, fail-closed)");
+            if crate::copilot::trusts(dir) == Some(false) {
+                println!("  Open Copilot here once and say you trust the folder. Until you do,");
+                println!("  `copilot -p` runs commands without the hook, with a warning.");
+            }
         }
 
         println!("Other agents: termaxa init --codex | --copilot");
-        print_hook_snippet();
+        // The Claude Code wiring, for whoever has wired nothing yet. After
+        // another agent's it pushed what that one asks of the person off
+        // the screen.
+        if !(write_cursor_hook || write_codex_hook || write_copilot_hook) {
+            print_hook_snippet();
+        }
     }
 
     if let Ok(p) = crate::paths::resolve() {
@@ -3428,6 +3436,13 @@ pub fn run_hermes(observe: bool) -> Result<()> {
             println!("✓ added the hooks to config.yaml: `{command}`");
             println!("  config.yaml as it was is kept as {}", kept.display());
         }
+        Ok(ConfigEdit::Widened(text)) => {
+            let kept = keep_copy(&config)?;
+            hermes::write_atomically(&config, &text)?;
+            println!("✓ the hook in config.yaml now covers what else Hermes gives a program its");
+            println!("  commands with: {}", hermes::NEWLY_NAMED.join(", "));
+            println!("  config.yaml as it was is kept as {}", kept.display());
+        }
         Ok(ConfigEdit::Wired) => println!("• config.yaml already runs `{command}`"),
         Ok(ConfigEdit::OwnHooks { termaxa }) => {
             if let Some(other) = termaxa {
@@ -3471,13 +3486,48 @@ pub fn run_hermes(observe: bool) -> Result<()> {
         ),
         None => {
             println!("✗ `{command}` did not answer a test call");
-            println!("  With fail_closed, Hermes refuses every terminal, write_file, patch and");
-            println!("  execute_code call until it does. `termaxa doctor` says what it finds.");
+            println!("  With fail_closed, Hermes refuses every call it asks termaxa about until it");
+            println!("  does. `termaxa doctor` says what it finds.");
         }
     }
     println!();
     println!("A Hermes session started from now on runs the hooks (`hermes hooks list` shows");
     println!("them). `termaxa doctor` checks all of this again.");
+    Ok(())
+}
+
+/// Writes a hook for each event of `ours` into a Cursor's or Copilot's
+/// `hooks.json`, beside the hooks a person has in it: the gate's own entry of
+/// an earlier `init` is replaced, and nothing else is touched. Through
+/// 0.30.1 `init` wrote the file whole, over whatever it held.
+fn write_hooks_beside(path: &Path, ours: &serde_json::Value) -> Result<()> {
+    let shown = path.display();
+    let mut file = match fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(text.trim_start_matches('\u{feff}'))
+            .with_context(|| format!("{shown} is not JSON: add the hook by hand"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({ "version": 1 }),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {shown}")),
+    };
+    let not_so = || anyhow::anyhow!("{shown} is not a file of hooks: add the hook by hand");
+    let hooks = file
+        .as_object_mut()
+        .ok_or_else(not_so)?
+        .entry("hooks")
+        .or_insert(serde_json::json!({}));
+    for (event, entry) in ours.as_object().into_iter().flatten() {
+        let list = hooks
+            .as_object_mut()
+            .ok_or_else(not_so)?
+            .entry(event.clone())
+            .or_insert(serde_json::json!([]))
+            .as_array_mut()
+            .ok_or_else(not_so)?;
+        match list.iter_mut().find(|e| crate::hook::names_termaxa_hook(e)) {
+            Some(theirs) => *theirs = entry.clone(),
+            None => list.push(entry.clone()),
+        }
+    }
+    fs::write(path, serde_json::to_string_pretty(&file)?)?;
     Ok(())
 }
 
@@ -3648,10 +3698,13 @@ fn record_fingerprint(state_dir: &Path, policy_path: &Path) -> Result<Option<Str
     Ok(Some(crate::fingerprint::short(&hash)))
 }
 
-/// Registers the hooks in `.claude/settings.json`; `true` when the shell
-/// hook was not registered there before, now covers a shell tool it did
-/// not, or now fails closed where it did not.
-fn install_claude_hook(dir: &Path) -> Result<bool> {
+/// Registers the hooks in `.claude/settings.json`, and the one for a skill's
+/// own commands beside it where `claude`, the version on this machine, has
+/// it; `true` when the shell hook was not registered there before, now
+/// covers a shell tool it did not, or now fails closed where it did not, or
+/// the other was not there.
+fn install_claude_hook(dir: &Path, claude: Option<[u32; 3]>) -> Result<bool> {
+    use crate::claude::Installed;
     let claude_dir = dir.join(".claude");
     fs::create_dir_all(&claude_dir)?;
     let settings_path = claude_dir.join("settings.json");
@@ -3679,7 +3732,7 @@ fn install_claude_hook(dir: &Path) -> Result<bool> {
     match shell {
         ShellHook::Added => println!("\n✓ installed PreToolUse hook in .claude/settings.json"),
         ShellHook::Widened => println!(
-            "\n✓ the PreToolUse hook in .claude/settings.json now covers Claude Code's PowerShell tool too"
+            "\n✓ the PreToolUse hook in .claude/settings.json now covers each of Claude Code's shell tools"
         ),
         ShellHook::Present => {
             println!("\n• Claude Code hook already installed in .claude/settings.json")
@@ -3701,6 +3754,12 @@ fn install_claude_hook(dir: &Path) -> Result<bool> {
     // tool is named like a write and names a path is judged by that path.
     if ensure_hook(arr, MCP_MATCHER) {
         println!("✓ installed PreToolUse MCP-tool hook in .claude/settings.json");
+    }
+    // A fourth, on the launch of a skill or an agent (0.30.2): one whose
+    // file declares hooks or servers of its own is judged by what they run,
+    // and any other gets no answer.
+    if ensure_hook(arr, LAUNCH_MATCHER) {
+        println!("✓ installed PreToolUse skill and agent hook in .claude/settings.json");
     }
     let closed = fail_closed(arr);
     if closed > 0 {
@@ -3730,7 +3789,7 @@ fn install_claude_hook(dir: &Path) -> Result<bool> {
     match ensure_shell_hook(post_arr) {
         ShellHook::Added => println!("✓ installed PostToolUse hook in .claude/settings.json"),
         ShellHook::Widened => println!(
-            "✓ the PostToolUse hook in .claude/settings.json now covers Claude Code's PowerShell tool too"
+            "✓ the PostToolUse hook in .claude/settings.json now covers each of Claude Code's shell tools"
         ),
         ShellHook::Present => {}
     }
@@ -3739,7 +3798,34 @@ fn install_claude_hook(dir: &Path) -> Result<bool> {
     }
 
     fs::write(&settings_path, serde_json::to_string_pretty(&settings)?)?;
-    Ok(shell != ShellHook::Present || closed > 0)
+    // What a skill runs while it loads comes under an event of its own.
+    let skills = match crate::claude::install_skill_hook(dir, claude)? {
+        Installed::Wrote => {
+            println!(
+                "✓ installed the hook for a skill's own commands in .claude/settings.local.json"
+            );
+            println!(
+                "  That file is this machine's: a Claude Code before 2.1.101 reads nothing of a"
+            );
+            println!(
+                "  settings file with an event it does not know. Others run `termaxa init` too."
+            );
+            true
+        }
+        Installed::Present => false,
+        Installed::TooOld(v) => {
+            println!(
+                "• Claude Code {} runs the commands written into a skill and asks no hook.",
+                crate::claude::shown(v)
+            );
+            println!(
+                "  {} or later asks: update it, then `termaxa init --claude-code` again.",
+                crate::claude::shown(crate::claude::ASKS_ABOUT_SKILLS)
+            );
+            false
+        }
+    };
+    Ok(shell != ShellHook::Present || closed > 0 || skills)
 }
 
 /// Claude Code blocks a call whose PreToolUse hook cannot start, fails or
@@ -3774,42 +3860,52 @@ fn fail_closed(arr: &mut [Value]) -> usize {
     set
 }
 
-/// Claude Code's shell tools: `Bash`, and `PowerShell`, whose hook input is
+/// Claude Code's shell tools: `Bash`; `PowerShell`, whose hook input is
 /// Bash's (`tool_input.command`; captured Nov 28, 2026 on Claude Code
-/// 2.1.332 on Linux and 2.1.330 on Windows). Its tools reference tells a
-/// hook that inspects shell commands to match both. On Windows the
-/// PowerShell tool has been rolling out since 2.1.111 and is the main shell
-/// where it is on (2.1.126), so a hook on `Bash` alone left every command
-/// it ran ungated.
+/// 2.1.332 on Linux and 2.1.330 on Windows); and `Monitor`, which runs a
+/// command in the background and tells the model each line it prints. Its
+/// tools reference tells a hook that inspects shell commands to match the
+/// first two. On Windows the PowerShell tool has been rolling out since
+/// 2.1.111 and is the main shell where it is on (2.1.126), so a hook on
+/// `Bash` alone left every command it ran ungated. A hook on `Bash` did not
+/// run for `Monitor` before 2.1.314 (its changelog; the tool came with
+/// 2.1.98), and from then on it does.
 ///
 /// GitHub Copilot CLI reads this file too ("repo settings"); its hooks
 /// reference maps both of its shell tools to `Bash` under a Claude-format
 /// matcher, so the list still reaches them.
-const BASH_MATCHER: &str = "Bash|PowerShell";
+const SHELL_TOOLS: [&str; 3] = ["Bash", "PowerShell", "Monitor"];
+const BASH_MATCHER: &str = "Bash|PowerShell|Monitor";
 
-/// The shell matcher `init` wrote before it named the PowerShell tool.
-const EARLIER_BASH_MATCHER: &str = "Bash";
+/// The shell matchers earlier versions of `init` wrote: before 0.26.0 and
+/// before 0.30.2.
+const EARLIER_BASH_MATCHERS: [&str; 2] = ["Bash", "Bash|PowerShell"];
+
+/// Claude Code's tools that launch a skill or an agent (`Task` is what the
+/// latter was called before): the file launched can declare commands of its
+/// own (`claude::declared`).
+const LAUNCH_MATCHER: &str = "Skill|Agent|Task";
 
 /// What `ensure_shell_hook` found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShellHook {
     /// No Termaxa hook covered a shell tool; one was added.
     Added,
-    /// A Termaxa hook covered one shell tool; the other now is too.
+    /// A Termaxa hook covered some of the shell tools; now all are.
     Widened,
-    /// Both shell tools were covered already.
+    /// Every shell tool was covered already.
     Present,
 }
 
-/// Make sure a Termaxa hook in `arr` covers both of Claude Code's shell
-/// tools, without a second hook on a tool one already covers: two entries
-/// naming `Bash` would have every Bash call judged, recorded and copied
-/// twice.
+/// Make sure a Termaxa hook in `arr` covers each of Claude Code's shell
+/// tools, without a second hook on a tool one already covers.
 ///
-/// A registration an earlier `init` wrote, `Bash` alone and nothing but
+/// A registration an earlier `init` wrote, with its matcher and nothing but
 /// the Termaxa hook, is widened in place to `BASH_MATCHER`. One that shares
-/// its entry with hooks of the person's own keeps it as it is, and the tool
-/// it leaves out gets an entry of its own.
+/// its entry with hooks of the person's own keeps it as it is, and the
+/// tools it leaves out get an entry of their own. (Claude Code runs a
+/// command once for a call that several entries with the same command
+/// match: measured on 2.1.358, Dec 25, 2026.)
 fn ensure_shell_hook(arr: &mut Vec<Value>) -> ShellHook {
     let ours = |e: &Value| e.get("hooks").is_some_and(crate::hook::names_termaxa_hook);
     let covered = |arr: &[Value], tool: &str| {
@@ -3821,39 +3917,36 @@ fn ensure_shell_hook(arr: &mut Vec<Value>) -> ShellHook {
                 ) == Some(true)
         })
     };
-    let (bash, powershell) = (covered(arr, "Bash"), covered(arr, "PowerShell"));
-    if bash && powershell {
+    let left_out: Vec<&str> = SHELL_TOOLS
+        .into_iter()
+        .filter(|t| !covered(arr, t))
+        .collect();
+    if left_out.is_empty() {
         return ShellHook::Present;
-    }
-    if !bash && !powershell {
-        arr.push(json!({
-            "matcher": BASH_MATCHER,
-            "hooks": [{ "type": "command", "command": "termaxa hook" }]
-        }));
-        return ShellHook::Added;
     }
     let only_ours = |e: &Value| {
         e.get("hooks")
             .and_then(|h| h.as_array())
             .is_some_and(|hs| !hs.is_empty() && hs.iter().all(crate::hook::names_termaxa_hook))
     };
-    if powershell {
-        // Covered by a hand-wired entry: Bash gets one of its own.
-        arr.push(json!({
-            "matcher": "Bash",
-            "hooks": [{ "type": "command", "command": "termaxa hook" }]
-        }));
-    } else if let Some(e) = arr.iter_mut().find(|e| {
-        e.get("matcher").and_then(|m| m.as_str()) == Some(EARLIER_BASH_MATCHER) && only_ours(e)
+    if let Some(e) = arr.iter_mut().find(|e| {
+        e.get("matcher")
+            .and_then(|m| m.as_str())
+            .is_some_and(|m| EARLIER_BASH_MATCHERS.contains(&m))
+            && only_ours(e)
     }) {
         e["matcher"] = json!(BASH_MATCHER);
-    } else {
-        arr.push(json!({
-            "matcher": "PowerShell",
-            "hooks": [{ "type": "command", "command": "termaxa hook" }]
-        }));
+        return ShellHook::Widened;
     }
-    ShellHook::Widened
+    arr.push(json!({
+        "matcher": left_out.join("|"),
+        "hooks": [{ "type": "command", "command": "termaxa hook" }]
+    }));
+    if left_out.len() == SHELL_TOOLS.len() {
+        ShellHook::Added
+    } else {
+        ShellHook::Widened
+    }
 }
 
 /// Claude Code treats `matcher` as a regex over the tool name, so the write
@@ -3914,6 +4007,7 @@ fn print_hook_snippet_text() -> String {
         entry(BASH_MATCHER),
         entry(WRITE_MATCHER),
         entry(MCP_MATCHER),
+        entry(LAUNCH_MATCHER),
     ];
     fail_closed(&mut pre);
     let snippet = json!({
@@ -3922,9 +4016,15 @@ fn print_hook_snippet_text() -> String {
             "PostToolUse": [entry(BASH_MATCHER), entry(WRITE_MATCHER)],
         }
     });
+    let skills = json!({
+        "hooks": { (crate::claude::SKILL_EVENT): [crate::claude::skill_entry()] }
+    });
     format!(
-        "\n  .claude/settings.json snippet:\n{}",
-        serde_json::to_string_pretty(&snippet).unwrap_or_default()
+        "\n  .claude/settings.json snippet:\n{}\n\n  .claude/settings.local.json snippet, for \
+         Claude Code {} or later:\n{}",
+        serde_json::to_string_pretty(&snippet).unwrap_or_default(),
+        crate::claude::shown(crate::claude::ASKS_ABOUT_SKILLS),
+        serde_json::to_string_pretty(&skills).unwrap_or_default()
     )
 }
 
@@ -4322,6 +4422,54 @@ mod tests {
         crate::resolve::EvalContext::at(std::path::Path::new("."))
     }
     use crate::testutil::{TempTree, TestEnv};
+
+    /// Cursor's and Copilot's hook files can hold a person's own hooks, and
+    /// `init` adds the gate's beside them, once.
+    #[test]
+    fn a_hooks_file_keeps_what_a_person_has_in_it() {
+        let tmp = TempTree::new("init-beside");
+        let path = tmp.path().join("hooks.json");
+        let ours = |command: &str| {
+            serde_json::json!({
+                "preToolUse": { "command": command, "matcher": "Write|Delete" },
+                "postToolUse": { "command": command }
+            })
+        };
+        let read = || -> serde_json::Value {
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap()
+        };
+        write_hooks_beside(&path, &ours("termaxa hook")).unwrap();
+        assert_eq!(read()["version"], 1);
+        assert_eq!(read()["hooks"]["postToolUse"][0]["command"], "termaxa hook");
+        fs::write(
+            &path,
+            r#"{"version":2,"other":true,"hooks":{"preToolUse":[{"command":"./lint.sh"},
+               {"command":"/old/termaxa hook"}],"stop":[{"command":"./notify.sh"}]}}"#,
+        )
+        .unwrap();
+        for _ in 0..2 {
+            write_hooks_beside(&path, &ours("/new/termaxa hook")).unwrap();
+            assert_eq!(
+                read(),
+                serde_json::json!({
+                    "version": 2, "other": true,
+                    "hooks": {
+                        "preToolUse": [
+                            { "command": "./lint.sh" },
+                            { "command": "/new/termaxa hook", "matcher": "Write|Delete" }
+                        ],
+                        "postToolUse": [{ "command": "/new/termaxa hook" }],
+                        "stop": [{ "command": "./notify.sh" }]
+                    }
+                })
+            );
+        }
+        for not_ours in ["{ not JSON", "[]", r#"{"hooks":{"preToolUse":{}}}"#] {
+            fs::write(&path, not_ours).unwrap();
+            assert!(write_hooks_beside(&path, &ours("termaxa hook")).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), not_ours);
+        }
+    }
 
     /// `init --observe` writes the same starter policy with one line changed,
     /// and the result must be a policy the gate loads in observe mode: a
@@ -6114,12 +6262,12 @@ mod tests {
     fn init_registers_the_write_tools_as_well_as_bash() {
         let tmp = TempTree::new("init-write-matcher");
         let proj = tmp.dir("proj");
-        install_claude_hook(&proj).unwrap();
+        install_claude_hook(&proj, None).unwrap();
 
         let settings = proj.join(".claude").join("settings.json");
         assert_eq!(
             pre_matchers(&settings),
-            vec![BASH_MATCHER, WRITE_MATCHER, MCP_MATCHER]
+            vec![BASH_MATCHER, WRITE_MATCHER, MCP_MATCHER, LAUNCH_MATCHER]
         );
 
         // The write matcher is registered at PostToolUse as well (#95): a
@@ -6148,10 +6296,10 @@ mod tests {
             r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"termaxa hook"}]}]}}"#,
         );
 
-        install_claude_hook(&proj).unwrap();
+        install_claude_hook(&proj, None).unwrap();
         assert_eq!(
             pre_matchers(&proj.join(".claude").join("settings.json")),
-            vec![BASH_MATCHER, WRITE_MATCHER, MCP_MATCHER]
+            vec![BASH_MATCHER, WRITE_MATCHER, MCP_MATCHER, LAUNCH_MATCHER]
         );
     }
 
@@ -6159,71 +6307,73 @@ mod tests {
     fn running_init_twice_does_not_duplicate_either_matcher() {
         let tmp = TempTree::new("init-write-matcher-twice");
         let proj = tmp.dir("proj");
-        install_claude_hook(&proj).unwrap();
-        install_claude_hook(&proj).unwrap();
+        install_claude_hook(&proj, None).unwrap();
+        install_claude_hook(&proj, None).unwrap();
 
         assert_eq!(
             pre_matchers(&proj.join(".claude").join("settings.json")),
-            vec![BASH_MATCHER, WRITE_MATCHER, MCP_MATCHER]
+            vec![BASH_MATCHER, WRITE_MATCHER, MCP_MATCHER, LAUNCH_MATCHER]
         );
     }
 
-    /// The upgrade for the PowerShell tool. A settings file as an earlier
-    /// `init` wrote it has the hook on `Bash` alone at both events, which
-    /// left Claude Code's PowerShell tool ungated. Running `init` again
-    /// widens those entries in place and adds no second one beside them, and
-    /// a run after that changes nothing.
+    /// A settings file as an earlier `init` wrote it has the hook on `Bash`
+    /// alone at both events, which left Claude Code's PowerShell tool
+    /// ungated, or on those two, which left out `Monitor`. Running `init`
+    /// again widens those entries in place and adds no second one beside
+    /// them, and a run after that changes nothing.
     #[test]
-    fn a_bash_hook_an_earlier_init_wrote_now_covers_the_powershell_tool() {
-        let tmp = TempTree::new("init-powershell-widen");
-        let proj = tmp.dir("proj");
-        let ours = json!([{ "type": "command", "command": "termaxa hook" }]);
-        let earlier = json!({ "hooks": {
-            "PreToolUse": [
-                { "matcher": "Bash", "hooks": ours.clone() },
-                { "matcher": WRITE_MATCHER, "hooks": ours.clone() },
-            ],
-            "PostToolUse": [
-                { "matcher": "Bash", "hooks": ours.clone() },
-                { "matcher": WRITE_MATCHER, "hooks": ours.clone() },
-            ],
-        }});
-        tmp.file("proj/.claude/settings.json", &earlier.to_string());
-        let settings = proj.join(".claude").join("settings.json");
+    fn a_shell_hook_an_earlier_init_wrote_now_covers_every_shell_tool() {
+        // As 0.25.2 and 0.30.1 wrote it.
+        for matcher in ["Bash", "Bash|PowerShell"] {
+            let tmp = TempTree::new("init-shell-widen");
+            let proj = tmp.dir("proj");
+            let ours = json!([{ "type": "command", "command": "termaxa hook" }]);
+            let earlier = json!({ "hooks": {
+                "PreToolUse": [
+                    { "matcher": matcher, "hooks": ours.clone() },
+                    { "matcher": WRITE_MATCHER, "hooks": ours.clone() },
+                ],
+                "PostToolUse": [
+                    { "matcher": matcher, "hooks": ours.clone() },
+                    { "matcher": WRITE_MATCHER, "hooks": ours.clone() },
+                ],
+            }});
+            tmp.file("proj/.claude/settings.json", &earlier.to_string());
+            let settings = proj.join(".claude").join("settings.json");
 
-        assert!(
-            install_claude_hook(&proj).unwrap(),
-            "a widened hook asks for a restart"
-        );
-        let v: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
-        for (event, expected) in [
-            (
-                "PreToolUse",
-                &[BASH_MATCHER, WRITE_MATCHER, MCP_MATCHER][..],
-            ),
-            ("PostToolUse", &[BASH_MATCHER, WRITE_MATCHER][..]),
-        ] {
-            let matchers: Vec<&str> = v["hooks"][event]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|e| e["matcher"].as_str().unwrap())
-                .collect();
-            assert_eq!(matchers, expected, "{event}");
+            assert!(
+                install_claude_hook(&proj, None).unwrap(),
+                "a widened hook asks for a restart"
+            );
+            let v: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+            for (event, expected) in [
+                (
+                    "PreToolUse",
+                    &[BASH_MATCHER, WRITE_MATCHER, MCP_MATCHER, LAUNCH_MATCHER][..],
+                ),
+                ("PostToolUse", &[BASH_MATCHER, WRITE_MATCHER][..]),
+            ] {
+                let matchers: Vec<&str> = v["hooks"][event]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|e| e["matcher"].as_str().unwrap())
+                    .collect();
+                assert_eq!(matchers, expected, "{event}");
+            }
+            assert!(
+                !install_claude_hook(&proj, None).unwrap(),
+                "nothing left to change"
+            );
+            assert_eq!(
+                pre_matchers(&settings),
+                vec![BASH_MATCHER, WRITE_MATCHER, MCP_MATCHER, LAUNCH_MATCHER]
+            );
         }
-        assert!(
-            !install_claude_hook(&proj).unwrap(),
-            "nothing left to change"
-        );
-        assert_eq!(
-            pre_matchers(&settings),
-            vec![BASH_MATCHER, WRITE_MATCHER, MCP_MATCHER]
-        );
     }
 
     /// A `Bash` entry the person shares with a hook of their own is left as
-    /// it is, and the PowerShell tool gets an entry of its own, so neither
-    /// their hook nor Termaxa's runs twice on a Bash call.
+    /// it is, and the shell tools it leaves out get an entry of their own.
     #[test]
     fn a_shared_bash_entry_is_kept_and_the_powershell_tool_gets_its_own() {
         let tmp = TempTree::new("init-powershell-shared");
@@ -6237,13 +6387,13 @@ mod tests {
             &json!({ "hooks": { "PreToolUse": [shared.clone()] } }).to_string(),
         );
 
-        install_claude_hook(&proj).unwrap();
+        install_claude_hook(&proj, None).unwrap();
         let v: Value = serde_json::from_str(
             &fs::read_to_string(proj.join(".claude").join("settings.json")).unwrap(),
         )
         .unwrap();
         let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(pre.len(), 4, "{pre:?}");
+        assert_eq!(pre.len(), 5, "{pre:?}");
         assert_eq!(pre[0]["matcher"], "Bash");
         // Termaxa's handler in the shared entry fails closed; theirs is as
         // they wrote it.
@@ -6255,7 +6405,7 @@ mod tests {
                 theirs,
             ])
         );
-        assert_eq!(pre[1]["matcher"], "PowerShell");
+        assert_eq!(pre[1]["matcher"], "PowerShell|Monitor");
         assert_eq!(pre[2]["matcher"], WRITE_MATCHER);
     }
 
@@ -6277,12 +6427,12 @@ mod tests {
     fn init_makes_its_pretooluse_hooks_fail_closed_and_no_others() {
         let tmp = TempTree::new("init-fail-closed");
         let proj = tmp.dir("proj");
-        install_claude_hook(&proj).unwrap();
+        install_claude_hook(&proj, None).unwrap();
 
         let settings = proj.join(".claude").join("settings.json");
         let v: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
         let pre = handlers(&v, "PreToolUse");
-        assert_eq!(pre.len(), 3, "{pre:?}");
+        assert_eq!(pre.len(), 4, "{pre:?}");
         for h in pre {
             assert_eq!(h["onFailure"], "block", "{h}");
         }
@@ -6318,20 +6468,20 @@ mod tests {
         assert!(!crate::doctor::hooks_fail_closed(&settings));
 
         assert!(
-            install_claude_hook(&proj).unwrap(),
+            install_claude_hook(&proj, None).unwrap(),
             "a hook that now fails closed asks for a restart"
         );
         assert!(crate::doctor::hooks_fail_closed(&settings));
         let v: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
         assert_eq!(
             pre_matchers(&settings),
-            vec![BASH_MATCHER, WRITE_MATCHER, MCP_MATCHER]
+            vec![BASH_MATCHER, WRITE_MATCHER, MCP_MATCHER, LAUNCH_MATCHER]
         );
         assert!(handlers(&v, "PostToolUse")
             .iter()
             .all(|h| h.get("onFailure").is_none()));
         assert!(
-            !install_claude_hook(&proj).unwrap(),
+            !install_claude_hook(&proj, None).unwrap(),
             "nothing left to change"
         );
     }
@@ -6352,7 +6502,7 @@ mod tests {
             .to_string(),
         );
 
-        install_claude_hook(&proj).unwrap();
+        install_claude_hook(&proj, None).unwrap();
         let settings = proj.join(".claude").join("settings.json");
         let v: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
         assert_eq!(v["hooks"]["PreToolUse"][0]["hooks"][0], theirs);
@@ -6378,13 +6528,24 @@ mod tests {
     #[test]
     fn the_printed_snippet_fails_closed_at_pretooluse() {
         let text = print_hook_snippet_text();
-        let v: Value = serde_json::from_str(&text[text.find('{').unwrap()..]).unwrap();
+        let (shared, own) = text.split_once(".claude/settings.local.json").unwrap();
+        let read = |t: &str| -> Value {
+            serde_json::from_str(&t[t.find('{').unwrap()..=t.rfind('}').unwrap()]).unwrap()
+        };
+        let v = read(shared);
         assert!(handlers(&v, "PreToolUse")
             .iter()
             .all(|h| h["onFailure"] == "block"));
         assert!(handlers(&v, "PostToolUse")
             .iter()
             .all(|h| h.get("onFailure").is_none()));
+        // What a skill runs has a file of its own: an older Claude Code
+        // reads nothing of one that names an event it does not know.
+        let skills = crate::claude::SKILL_EVENT;
+        assert!(v["hooks"].get(skills).is_none());
+        let v = read(own);
+        assert_eq!(v["hooks"].as_object().unwrap().len(), 1);
+        assert_eq!(handlers(&v, skills)[0]["onFailure"], "block");
     }
 
     /// The Claude Code plugin in `claude-code-plugin/` registers what `init`
@@ -6414,7 +6575,7 @@ mod tests {
             (
                 "PreToolUse",
                 &closed,
-                &[BASH_MATCHER, WRITE_MATCHER, MCP_MATCHER][..],
+                &[BASH_MATCHER, WRITE_MATCHER, MCP_MATCHER, LAUNCH_MATCHER][..],
             ),
             ("PostToolUse", &handler, &[BASH_MATCHER, WRITE_MATCHER][..]),
         ] {
@@ -6436,9 +6597,23 @@ mod tests {
         );
         assert_eq!(start[0]["hooks"], handler);
 
+        // The event for a skill's own commands is in a hooks file of its
+        // own, which the manifest names: Claude Code 2.1.250 and earlier
+        // drop every hook in a plugin's file that names an event they do
+        // not know (measured Dec 25, 2026), the gate's among them.
+        let manifest = read("claude-code-plugin/.claude-plugin/plugin.json");
+        assert_eq!(manifest["hooks"], "./hooks/skills.json");
+        let skills = read("claude-code-plugin/hooks/skills.json");
+        let events = skills["hooks"].as_object().expect("hooks by event");
+        assert_eq!(events.len(), 1, "{skills}");
+        let group = &events[crate::claude::SKILL_EVENT][0];
+        assert_eq!(group["hooks"], closed);
+        let mut own = crate::claude::skill_entry();
+        own["hooks"] = closed.clone();
+        assert_eq!(*group, own);
+
         // The manifest says what the crate says, and the repository's own
         // marketplace lists the plugin from this folder.
-        let manifest = read("claude-code-plugin/.claude-plugin/plugin.json");
         assert_eq!(manifest["name"], "termaxa");
         assert_eq!(manifest["license"], env!("CARGO_PKG_LICENSE"));
         assert_eq!(manifest["repository"], env!("CARGO_PKG_REPOSITORY"));

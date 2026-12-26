@@ -53,6 +53,36 @@ pub fn output(
     })
 }
 
+/// The version a program on PATH gives itself (`claude --version`, `codex
+/// --version`): the first `1.2.3` it prints, within three seconds. `None`
+/// when it is not there, does not answer in time or prints none. On Windows
+/// npm installs these as `.cmd` files, which only a shell finds by name.
+pub fn version_of(program: &str) -> Option<[u32; 3]> {
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/d", "/c", program, "--version"]);
+        c
+    } else {
+        let mut c = Command::new(program);
+        c.arg("--version");
+        c
+    };
+    let until = Instant::now() + Duration::from_secs(3);
+    let out = output(&mut cmd, None, None, Some(until)).ok()?;
+    version_in(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn version_in(text: &str) -> Option<[u32; 3]> {
+    text.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .find_map(|w| {
+            let mut parts = w.split('.').map(str::parse::<u32>);
+            match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                (Some(Ok(a)), Some(Ok(b)), Some(Ok(c)), None) => Some([a, b, c]),
+                _ => None,
+            }
+        })
+}
+
 /// What `cmd` prints and how it ends, or `None` when it has not ended at
 /// `until`: it is left to end by itself then. A `terraform plan` that is
 /// killed leaves its providers running, and one that is not holds nothing.
@@ -156,5 +186,23 @@ mod tests {
         let err = output(&mut sh("exec sleep 30"), None, None, Some(until)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::version_in;
+
+    #[test]
+    fn a_version_is_read_out_of_what_a_program_prints() {
+        for (text, v) in [
+            ("2.1.358 (Claude Code)\n", Some([2, 1, 358])),
+            ("codex-cli 0.180.0\n", Some([0, 180, 0])),
+            ("codex-cli 0.181.0-alpha.22", Some([0, 181, 0])),
+            ("v1.2\n", None),
+            ("", None),
+        ] {
+            assert_eq!(version_in(text), v, "{text}");
+        }
     }
 }
