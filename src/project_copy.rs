@@ -12,27 +12,27 @@
 use crate::audit::AuditEntry;
 use crate::backup::{Loss, What};
 use crate::paths::Paths;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::ui::{bold, dim};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use anyhow::Context;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::keep;
 
 /// How long a command waits for its copy. One that would take longer is
 /// made beside the session, and the commands meanwhile are recorded as
 /// having none.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const IN_FRONT: std::time::Duration = std::time::Duration::from_secs(1);
 /// How much the copies of one project may take on the disk.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const CAP: u64 = 5 << 30;
 /// How much of the disk is left free.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const SPARE: u64 = 2 << 30;
 
 /// What the record keeps of the copy made in front of a command.
@@ -117,15 +117,15 @@ fn store_of(paths: &Paths) -> PathBuf {
     paths.state_dir.join("project")
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn made(_: &Path, _: &Path, _: &str) -> Note {
     Note {
-        lacks: Some("the project is not copied on Windows yet".into()),
+        lacks: Some("the project is not copied on this system".into()),
         ..Note::default()
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn made(root: &Path, store: &Path, command: &str) -> Note {
     let start = std::time::Instant::now();
     let took = |note: Note| Note {
@@ -184,7 +184,7 @@ fn made(root: &Path, store: &Path, command: &str) -> Note {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn how<'a>(
     root: &'a Path,
     store: &'a Path,
@@ -207,9 +207,8 @@ fn how<'a>(
 
 /// Copy what there was no time for, without the command waiting for it: in
 /// a process of its own, which outlives the hook.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn beside(root: &Path) {
-    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     if cfg!(test) {
         return;
@@ -219,19 +218,62 @@ fn beside(root: &Path) {
     };
     let mut cmd = Command::new(me);
     cmd.args(["project-copy", "--beside"])
-        .current_dir(root)
+        .current_dir(to_start_in(root))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // A session of its own: a harness that ends its hook's processes does
-    // not end this one.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
+    // On its own: a harness that ends its hook's processes does not end this
+    // one.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let _ = cmd.spawn();
     }
-    let _ = cmd.spawn();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        /// With no console, in a group of its own, and behind everything
+        /// else that wants the machine.
+        const ALONE: u32 = 0x8 | 0x200 | 0x4000;
+        /// Out of the job the harness put its hook in, where that lets it.
+        const NO_JOB: u32 = 0x0100_0000;
+        // What this hook was given to read and to answer on is not handed
+        // on: the harness waits until nobody has it open any more.
+        use std::os::windows::io::AsRawHandle;
+        extern "system" {
+            fn SetHandleInformation(what: *mut core::ffi::c_void, mask: u32, flags: u32) -> i32;
+        }
+        for given in [
+            std::io::stdin().as_raw_handle(),
+            std::io::stdout().as_raw_handle(),
+            std::io::stderr().as_raw_handle(),
+        ] {
+            // `HANDLE_FLAG_INHERIT`.
+            unsafe { SetHandleInformation(given, 1, 0) };
+        }
+        if cmd.creation_flags(ALONE | NO_JOB).spawn().is_err() {
+            let _ = cmd.creation_flags(ALONE).spawn();
+        }
+    }
+}
+
+/// A folder's name as a program can be started in it, which is not the one
+/// Windows spells out.
+#[cfg(any(unix, windows))]
+fn to_start_in(root: &Path) -> PathBuf {
+    let name = root.to_str().unwrap_or_default();
+    let share = name.strip_prefix(r"\\?\UNC\");
+    match (share, name.strip_prefix(r"\\?\")) {
+        (Some(share), _) => format!(r"\\{share}").into(),
+        (None, Some(rest)) => rest.into(),
+        (None, None) => root.into(),
+    }
 }
 
 /// Whether everything in `losses` is a file of the project that the copy
@@ -266,16 +308,17 @@ fn covers(losses: &[Loss], root: &Path, left_out: &[String], git_outside: bool) 
 
 // ---- termaxa project-copy ----
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn now(_: &Paths, _: crate::policy::Retention, _: bool) -> Result<i32> {
-    bail!("the project is not copied on Windows yet");
+    bail!("the project is not copied on this system");
 }
 
 /// Copy the project now, and say what came of it. `aside` is the process
 /// the hook starts for what it has no time for.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn now(paths: &Paths, retention: crate::policy::Retention, aside: bool) -> Result<i32> {
     let (root, store) = (root_of(paths), store_of(paths));
+    #[cfg(unix)]
     if aside {
         // After everything else that wants the machine.
         unsafe { libc::nice(10) };
@@ -300,7 +343,7 @@ pub fn now(paths: &Paths, retention: crate::policy::Retention, aside: bool) -> R
     }
     let copy = copy.map_err(|why| anyhow::anyhow!("the project was not copied: {why}"))?;
     println!("copy     : {}", copy.id);
-    println!("project  : {}", root.display());
+    println!("project  : {}", crate::delete::real_path(&root).display());
     println!(
         "holds    : {} file(s) and folder(s){}",
         copy.files,
@@ -333,7 +376,7 @@ pub fn is_id(id: &str) -> bool {
     id.starts_with("p-")
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn rollback(id: &str, _: &[PathBuf]) -> Result<i32> {
     bail!("no backup with id `{id}`; `termaxa backups` lists them");
 }
@@ -341,7 +384,7 @@ pub fn rollback(id: &str, _: &[PathBuf]) -> Result<i32> {
 /// Put a copy of a project back. The copy is found by its id and says which
 /// project it is of, so this works from anywhere, and when the project's
 /// folder is gone.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn rollback(id: &str, only: &[PathBuf]) -> Result<i32> {
     let projects = crate::paths::home_base()?.join("projects");
     let all = std::fs::read_dir(&projects).into_iter().flatten().flatten();
@@ -367,7 +410,7 @@ pub fn rollback(id: &str, only: &[PathBuf]) -> Result<i32> {
     let back = keep::difference(&how, id, &only)?;
     println!("copy     : {} {}", moment.id, dim(&moment.ts));
     println!("made     : before `{}`", moment.before);
-    println!("project  : {}", root.display());
+    println!("project  : {}", crate::delete::real_path(&root).display());
     if let Some(why) = &moment.lacks {
         println!("lacks    : {why}");
     }
@@ -430,7 +473,7 @@ pub fn rollback(id: &str, only: &[PathBuf]) -> Result<i32> {
 }
 
 /// What differs, with a folder that is gone standing for all that was in it.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn by_folder(different: &[(String, keep::Is)]) -> Vec<(&str, keep::Is, usize)> {
     let mut out: Vec<(&str, keep::Is, usize)> = Vec::new();
     for (path, is) in different {
@@ -449,9 +492,8 @@ fn by_folder(different: &[(String, keep::Is)]) -> Vec<(&str, keep::Is, usize)> {
 }
 
 /// `path`, as given in `cwd`, from the project's top.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn below(cwd: &Path, path: &Path, root: &Path) -> Result<Vec<u8>> {
-    use std::os::unix::ffi::OsStrExt;
     let full = cwd.join(path);
     // What it names may be gone, and the folders it was in with it.
     let mut there = full.as_path();
@@ -474,32 +516,34 @@ fn below(cwd: &Path, path: &Path, root: &Path) -> Result<Vec<u8>> {
     };
     let full = rest.iter().rev().fold(real, |p, name| p.join(name));
     match full.strip_prefix(root) {
-        Ok(below) => Ok(below.as_os_str().as_bytes().to_vec()),
-        Err(_) => bail!("{} is not in {}", path.display(), root.display()),
+        Ok(below) => Ok(keep::bytes(below.as_os_str())),
+        Err(_) => {
+            let root = crate::delete::real_path(root);
+            bail!("{} is not in {}", path.display(), root.display())
+        }
     }
 }
 
 /// How the copies of a project stand, for `termaxa doctor`: whether all is
 /// well with them, and in words.
-#[cfg(unix)]
-pub fn state(state_dir: &Path) -> (bool, String) {
-    let store = state_dir.join("project");
+#[cfg(any(unix, windows))]
+pub fn state(paths: &Paths) -> (bool, String) {
+    let (store, state_dir) = (store_of(paths), &paths.state_dir);
+    let all = keep::moments(&store);
+    let slow = keep::slow(&root_of(paths)).map_or(String::new(), |why| format!(". {why}"));
     // What the last command had, which may be less than the copies say: a
     // full disk leaves the last good one standing.
-    let last = crate::audit::AuditLog::new(state_dir)
-        .and_then(|log| log.read_last(200))
-        .unwrap_or_default();
-    let last = last.iter().rev().filter_map(|e| e.project_copy.as_ref());
-    if let Some(why) = last
-        .take(1)
-        .find(|n| n.id.is_none())
-        .and_then(|n| n.lacks.as_ref())
-    {
-        return (false, format!("the last command had none: {why}"));
+    let noted = last_note(state_dir);
+    if let Some(Note { id: None, .. }) = &noted {
+        let why = noted.and_then(|n| n.lacks).unwrap_or_default();
+        return (false, format!("the last command had none: {why}{slow}"));
     }
-    let all = keep::moments(&store);
+    if let Some(gone) = noted.and_then(|n| not_there(&n, &all)) {
+        return (false, gone);
+    }
     let Some(last) = all.last() else {
-        return (true, "none yet, the first command makes one".into());
+        let words = "none yet, the first command makes one";
+        return (true, format!("{words}{slow}"));
     };
     let taken = keep::stored(&store).map_or(String::new(), |b| format!(", {}", keep::size(b)));
     let left = match last.left_out.is_empty() {
@@ -511,14 +555,46 @@ pub fn state(state_dir: &Path) -> (bool, String) {
         .as_ref()
         .map_or("whole".to_string(), |why| format!("not whole: {why}"));
     let words = format!(
-        "{}{taken}; the last, {}, is {what}{left}",
+        "{}{taken}; the last, {}, is {what}{left}{slow}",
         number(all.len()),
         last.ts
     );
     (last.lacks.is_none(), words)
 }
 
-#[cfg(unix)]
+/// What the record has of the copy that the last command was to have.
+#[cfg(any(unix, windows))]
+fn last_note(state_dir: &Path) -> Option<Note> {
+    if !state_dir.join("logs").is_dir() {
+        return None;
+    }
+    let log = crate::audit::AuditLog::new(state_dir).ok()?;
+    let last = log.read_last(200).ok()?;
+    let runs = |e: &AuditEntry| e.decision != "deny" || e.enforced == Some(false);
+    let mut notes = last.into_iter().rev().filter(runs);
+    notes.find_map(|e| e.project_copy)
+}
+
+/// The newest copies are never taken away by Termaxa. When the last one on
+/// the record is not among them, and none after it, something else did that.
+#[cfg(any(unix, windows))]
+fn not_there(last: &Note, all: &[keep::Moment]) -> Option<String> {
+    let id = last.id.as_ref()?;
+    let left = match all.last() {
+        // Their names are the times they were made at.
+        Some(newest) if newest.id >= *id => return None,
+        Some(_) => format!(
+            "; {} from before it can still be put back",
+            number(all.len())
+        ),
+        None => String::new(),
+    };
+    Some(format!(
+        "the last one, {id}, is not there any more: deleted, moved or damaged{left}"
+    ))
+}
+
+#[cfg(any(unix, windows))]
 fn number(copies: usize) -> String {
     match copies {
         1 => "1 copy".into(),
@@ -526,18 +602,25 @@ fn number(copies: usize) -> String {
     }
 }
 
-#[cfg(not(unix))]
-pub fn state(_: &Path) -> (bool, String) {
-    (false, "not on Windows yet".into())
+#[cfg(not(any(unix, windows)))]
+pub fn state(_: &Paths) -> (bool, String) {
+    (false, "not on this system".into())
 }
 
 /// The copies of a project, for `termaxa backups`: the newest, and how many
 /// there are.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn show(state_dir: &Path) -> bool {
     let all = keep::moments(&state_dir.join("project"));
+    let gone = last_note(state_dir).and_then(|n| not_there(&n, &all));
+    if let Some(gone) = &gone {
+        println!(
+            "{} copies of the whole project: {gone}",
+            crate::ui::amber("!")
+        );
+    }
     if all.is_empty() {
-        return false;
+        return gone.is_some();
     }
     println!(
         "{}",
@@ -565,7 +648,7 @@ pub fn show(state_dir: &Path) -> bool {
     true
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn show(_: &Path) -> bool {
     false
 }

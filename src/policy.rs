@@ -606,8 +606,8 @@ pub struct Policy {
     /// Copy the whole project in front of every command that is let through
     /// and does more than read (`project_copy`). It changes no verdict: the
     /// copy is there for `termaxa rollback`, and the record of the command
-    /// says whether it was whole. Off unless the file turns it on, and on
-    /// Linux and macOS only. `retention` holds for these copies too.
+    /// says whether it was whole. Off unless the file turns it on.
+    /// `retention` holds for these copies too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub project_copy: bool,
     /// The keys of git's configuration an agent may set (decision #203):

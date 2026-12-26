@@ -90,7 +90,7 @@ const REPRODUCIBLE: &[(&str, &str)] = &[
 ];
 
 /// Is this the name of a directory a build or an install rebuilds?
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn a_build_fills(name: &std::ffi::OsStr) -> bool {
     let name = name.to_string_lossy();
     REPRODUCIBLE

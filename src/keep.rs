@@ -24,19 +24,48 @@
 //! Between copies its folders take no new names and lose none (0500), and
 //! its files are read-only (0400). That stops an ordinary `rm -rf`, `mv` out
 //! of it and `>`; it does not stop a program that changes the permissions
-//! first.
+//! first. On Windows they take new names and lose none, and what changes with
+//! every copy (`seen`, `lock`, `tmp`) is in a folder beside them, `work`.
+//!
+//! What each system says of a file, and how it is asked, is in `keep/unix.rs`
+//! and `keep/windows.rs`.
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+#[path = "keep/unix.rs"]
+mod disk;
+#[cfg(windows)]
+#[path = "keep/windows.rs"]
+mod disk;
+
+pub use disk::bytes;
+
 type Sum = [u8; 32];
-type Attrs = Vec<(Vec<u8>, Vec<u8>)>;
+type Attr = (Vec<u8>, Vec<u8>);
+
+/// What a thing has beside its content, by name and in order. Most things
+/// have nothing, or the same as all others: that is in memory once.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Attrs(Option<std::sync::Arc<Vec<Attr>>>);
+
+impl From<Vec<Attr>> for Attrs {
+    fn from(mut all: Vec<Attr>) -> Attrs {
+        all.sort();
+        Attrs((!all.is_empty()).then(|| all.into()))
+    }
+}
+
+impl std::ops::Deref for Attrs {
+    type Target = [Attr];
+    fn deref(&self) -> &[Attr] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+}
 
 /// A file up to this size is read, stored and compared in one piece.
 const PIECE: usize = 1 << 20;
@@ -49,8 +78,6 @@ const BUILD_AGAIN: u64 = 24 * 60 * 60 * 1000;
 const LARGEST: u64 = 1 << 30;
 /// More files than this is not a project, it is a disk.
 const MOST_FILES: u64 = 300_000;
-/// How many stored files each copy looks at again.
-const LOOKED_AT_AGAIN: usize = 300;
 /// The time every stored file is given, so that one written to since shows.
 const STAMP: i64 = 1_000_000_000;
 
@@ -123,10 +150,14 @@ pub fn size(bytes: u64) -> String {
     }
 }
 
+fn too_large_a_file(bytes: u64) -> String {
+    format!("{}, too large to copy", size(bytes))
+}
+
 fn broke(what: &str, e: &io::Error) -> Why {
-    match e.raw_os_error() {
-        Some(libc::ENOSPC | libc::EDQUOT) => Why::Room(0),
-        _ => Why::Broke(format!("{what}: {e}")),
+    match disk::is_full(e) {
+        true => Why::Room(0),
+        false => Why::Broke(format!("{what}: {e}")),
     }
 }
 
@@ -163,23 +194,6 @@ enum Kind {
 }
 
 impl Kind {
-    fn of(m: &fs::Metadata) -> Kind {
-        let t = m.file_type();
-        if t.is_symlink() {
-            Kind::Link
-        } else if t.is_dir() {
-            Kind::Folder
-        } else if t.is_file() {
-            Kind::File
-        } else if t.is_fifo() {
-            Kind::Pipe
-        } else if t.is_socket() {
-            Kind::Socket
-        } else {
-            Kind::Device
-        }
-    }
-
     fn code(self) -> u64 {
         self as u64
     }
@@ -213,18 +227,38 @@ struct Facts {
     ctime: Time,
 }
 
-impl Facts {
-    fn of(m: &fs::Metadata) -> Facts {
-        Facts {
-            ino: m.ino(),
-            links: m.nlink(),
-            size: m.size(),
-            mode: m.mode() & 0o7777,
-            uid: m.uid(),
-            gid: m.gid(),
-            mtime: Time(m.mtime(), m.mtime_nsec() as u32),
-            ctime: Time(m.ctime(), m.ctime_nsec() as u32),
-        }
+/// A line in the record a disk keeps of its changes: which record, and up to
+/// where it was read (`disk::Watch`).
+type Spot = (u64, i64);
+
+/// What was written into that record since such a line.
+#[derive(Debug, Default)]
+struct Since {
+    /// The last line about each thing, by the thing's number.
+    things: HashMap<u64, i64>,
+    /// The folders in which something came, went or was changed.
+    folders: HashSet<u64>,
+    /// A name came or went in a folder that no line names: of a file that has
+    /// several, each line has the folder of the first.
+    anywhere: bool,
+}
+
+impl Since {
+    /// Whether nothing was written about a thing since it had these facts.
+    /// Where there is such a record, their `ctime` is the last line about it.
+    fn same(&self, facts: &Facts) -> bool {
+        let line = self.things.get(&facts.ino);
+        line.is_none_or(|line| *line <= facts.ctime.0)
+    }
+
+    /// Whether no line names a folder.
+    fn quiet(&self, folder: &Facts) -> bool {
+        !self.folders.contains(&folder.ino) && self.same(folder)
+    }
+
+    /// Whether a folder has the names it had, and each the file it had.
+    fn still(&self, folder: &Facts) -> bool {
+        !self.anywhere && self.quiet(folder)
     }
 }
 
@@ -301,7 +335,7 @@ fn at(root: &Path, path: &[u8]) -> PathBuf {
     if path.is_empty() {
         root.to_path_buf()
     } else {
-        root.join(OsStr::from_bytes(path))
+        root.join(disk::path(path))
     }
 }
 
@@ -334,149 +368,23 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .then(|| digits.chunks(2).map(pair).collect())?
 }
 
-// ---- extended attributes ----
-
-/// The attributes a person or a program set on a file, and its access list.
-/// Not the system's own (`security.*`, macOS's provenance), which cannot be
-/// put back by who owns the file.
-fn ours(name: &[u8]) -> bool {
-    if cfg!(target_os = "macos") {
-        !name.starts_with(b"com.apple.provenance")
-            && !name.starts_with(b"com.apple.macl")
-            && !name.starts_with(b"com.apple.lastuseddate")
-    } else {
-        name.starts_with(b"user.") || name.starts_with(b"system.posix_acl_")
-    }
-}
-
-fn c_path(path: &Path) -> std::ffi::CString {
-    std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap_or_default()
-}
-
-/// The attributes of what stands at `path`, which is no link.
-fn attrs_of(path: &Path) -> Attrs {
-    let path = c_path(path);
-    let list = |to: *mut libc::c_char, len: usize| unsafe {
-        #[cfg(target_os = "macos")]
-        return libc::listxattr(path.as_ptr(), to, len, libc::XATTR_NOFOLLOW);
-        #[cfg(not(target_os = "macos"))]
-        return libc::llistxattr(path.as_ptr(), to, len);
-    };
-    let get = |name: &std::ffi::CStr, to: *mut libc::c_void, len: usize| unsafe {
-        #[cfg(target_os = "macos")]
-        return libc::getxattr(
-            path.as_ptr(),
-            name.as_ptr(),
-            to,
-            len,
-            0,
-            libc::XATTR_NOFOLLOW,
-        );
-        #[cfg(not(target_os = "macos"))]
-        return libc::lgetxattr(path.as_ptr(), name.as_ptr(), to, len);
-    };
-    // Asked for with room for most, and again with as much as it says.
-    let mut names = vec![0u8; 1024];
-    let mut n = list(names.as_mut_ptr().cast(), names.len());
-    if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ERANGE) {
-        n = list(std::ptr::null_mut(), 0);
-        names = vec![0u8; n.max(0) as usize];
-        n = list(names.as_mut_ptr().cast(), names.len());
-    }
-    if n <= 0 {
-        return Vec::new();
-    }
-    let mut out: Attrs = Vec::new();
-    for name in names[..n as usize].split(|b| *b == 0) {
-        if name.is_empty() || !ours(name) {
-            continue;
-        }
-        let Ok(c) = std::ffi::CString::new(name) else {
-            continue;
-        };
-        let len = get(&c, std::ptr::null_mut(), 0);
-        if len < 0 {
-            continue;
-        }
-        let mut value = vec![0u8; len as usize];
-        let len = get(&c, value.as_mut_ptr().cast(), value.len());
-        if len >= 0 {
-            value.truncate(len as usize);
-            out.push((name.to_vec(), value));
-        }
-    }
-    out.sort();
-    out
-}
-
-/// Give what stands at `path`, which is no link, these attributes and no
-/// others. What cannot be set shows when the restore is checked.
-fn set_attrs(path: &Path, attrs: &Attrs) {
-    let now = attrs_of(path);
-    let path = c_path(path);
-    for (name, value) in attrs.iter().filter(|a| !now.contains(a)) {
-        let Ok(name) = std::ffi::CString::new(name.as_slice()) else {
-            continue;
-        };
-        unsafe {
-            #[cfg(target_os = "macos")]
-            libc::setxattr(
-                path.as_ptr(),
-                name.as_ptr(),
-                value.as_ptr().cast(),
-                value.len(),
-                0,
-                libc::XATTR_NOFOLLOW,
-            );
-            #[cfg(not(target_os = "macos"))]
-            libc::lsetxattr(
-                path.as_ptr(),
-                name.as_ptr(),
-                value.as_ptr().cast(),
-                value.len(),
-                0,
-            );
-        }
-    }
-    for (name, _) in now
-        .iter()
-        .filter(|(n, _)| !attrs.iter().any(|(m, _)| m == n))
-    {
-        let Ok(name) = std::ffi::CString::new(name.as_slice()) else {
-            continue;
-        };
-        unsafe {
-            #[cfg(target_os = "macos")]
-            libc::removexattr(path.as_ptr(), name.as_ptr(), libc::XATTR_NOFOLLOW);
-            #[cfg(not(target_os = "macos"))]
-            libc::lremovexattr(path.as_ptr(), name.as_ptr());
-        }
-    }
-}
-
-fn set_mtime(path: &Path, t: Time) {
-    let t = libc::timespec {
-        tv_sec: t.0 as _,
-        tv_nsec: t.1 as _,
-    };
-    unsafe {
-        libc::utimensat(
-            libc::AT_FDCWD,
-            c_path(path).as_ptr(),
-            [t, t].as_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        );
-    }
-}
-
-fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-}
-
 // ---- how a list and what was seen are written down ----
 
+/// What is written, and the last few attributes in it that are not the same.
 #[derive(Default)]
-struct Out(Vec<u8>);
+struct Out(Vec<u8>, Vec<Attrs>);
+
+/// Written where a thing has the same attributes as one before it, and with
+/// which of the last few those are: on Windows nearly everything has the
+/// same permissions. Nothing has this many attributes.
+const AS_BEFORE: u64 = 1 << 16;
+
+fn remember(before: &mut Vec<Attrs>, attrs: &Attrs) {
+    if before.len() == 8 {
+        before.remove(0);
+    }
+    before.push(attrs.clone());
+}
 
 impl Out {
     fn n(&mut self, mut v: u64) {
@@ -498,10 +406,16 @@ impl Out {
     }
 
     fn attrs(&mut self, attrs: &Attrs) {
+        if let Some(at) = self.1.iter().position(|before| before == attrs) {
+            return self.n(AS_BEFORE + at as u64);
+        }
         self.n(attrs.len() as u64);
-        for (name, value) in attrs {
+        for (name, value) in attrs.iter() {
             self.bytes(name);
             self.bytes(value);
+        }
+        if !attrs.is_empty() {
+            remember(&mut self.1, attrs);
         }
     }
 
@@ -522,7 +436,7 @@ impl Out {
 }
 
 /// Reads what `Out` wrote, and gives `None` for anything that is not that.
-struct In<'a>(&'a [u8]);
+struct In<'a>(&'a [u8], Vec<Attrs>);
 
 impl<'a> In<'a> {
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -559,9 +473,15 @@ impl<'a> In<'a> {
 
     fn attrs(&mut self) -> Option<Attrs> {
         let n = self.n()?;
-        (0..n)
-            .map(|_| Some((self.bytes()?, self.bytes()?)))
-            .collect()
+        if n >= AS_BEFORE {
+            return self.1.get((n - AS_BEFORE) as usize).cloned();
+        }
+        let attrs = (0..n).map(|_| Some((self.bytes()?, self.bytes()?)));
+        let attrs = Attrs::from(attrs.collect::<Option<Vec<Attr>>>()?);
+        if n > 0 {
+            remember(&mut self.1, &attrs);
+        }
+        Some(attrs)
     }
 
     fn sum(&mut self) -> Option<Sum> {
@@ -585,7 +505,7 @@ impl<'a> In<'a> {
 /// A folder's list, as it is stored: what a restore needs of each thing in
 /// it, and nothing that differs where the project is the same.
 fn list(folders: &[Folder], at: usize, inside: &HashMap<(usize, usize), usize>) -> Vec<u8> {
-    let mut out = Out(vec![1]);
+    let mut out = Out(vec![1], Vec::new());
     let folder = &folders[at];
     out.n(folder.items.len() as u64);
     for (i, item) in folder.items.iter().enumerate() {
@@ -624,7 +544,7 @@ fn list(folders: &[Folder], at: usize, inside: &HashMap<(usize, usize), usize>) 
 }
 
 fn read_list(all: &[u8]) -> Option<Vec<Item>> {
-    let mut from = In(all);
+    let mut from = In(all, Vec::new());
     if from.take(1)? != [1] {
         return None;
     }
@@ -634,11 +554,11 @@ fn read_list(all: &[u8]) -> Option<Vec<Item>> {
         let kind = Kind::read(from.n()?)?;
         let name = from.bytes()?;
         // It goes into a path. No list of ours holds one of these.
-        if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
+        if name.is_empty() || name == b"." || name == b".." || !disk::a_name(&name) {
             return None;
         }
         let mut facts = Facts {
-            mode: from.n()? as u32 & 0o7777,
+            mode: from.n()? as u32 & disk::MODES,
             uid: from.n()? as u32,
             gid: from.n()? as u32,
             ..Facts::default()
@@ -694,6 +614,8 @@ struct Look {
     /// It is time to read a large file once more (`Sure::Once`), and this
     /// is not the copy to do it.
     again: bool,
+    /// The line in the disk's record up to which all is in it.
+    spot: Option<Spot>,
 }
 
 /// Where a folder that may be left out for its size began.
@@ -708,15 +630,16 @@ struct Build {
 }
 
 /// Go through the project once, against `before`, what was seen of it last.
+/// Where the disk says what was changed `since` then, only that is asked
+/// for, and the rest is as it was.
 ///
 /// A folder's own facts are asked for after it was listed and everything in
 /// it was asked about, so that whatever came, went or was put in another's
 /// place meanwhile shows in them.
-fn look(how: &How, before: &[Folder]) -> Result<Look, Why> {
+fn look(how: &How, before: &[Folder], since: Option<&Since>) -> Result<Look, Why> {
     let late = || Why::Time { files: 0, bytes: 0 };
-    let top = fs::metadata(how.root).map_err(|e| broke("the project cannot be read", &e))?;
-    let own = how.leave.and_then(|p| fs::metadata(p).ok());
-    let own = own.map(|m| (m.dev(), m.ino()));
+    let top = disk::whereabouts(how.root).map_err(|e| broke("the project cannot be read", &e))?;
+    let own = how.leave.and_then(|p| disk::whereabouts(p).ok());
     let known: HashMap<&[u8], &Folder> = before.iter().map(|f| (f.path.as_slice(), f)).collect();
     let now = Time::now();
     let now_ms = now.0 as u64 * 1000;
@@ -730,6 +653,7 @@ fn look(how: &How, before: &[Folder]) -> Result<Look, Why> {
         bytes: 0,
         moved: None,
         again: false,
+        spot: None,
     };
     let mut build: Option<Build> = None;
     // A folder to go into: its path, its place in the one it is in, and
@@ -759,24 +683,44 @@ fn look(how: &How, before: &[Folder]) -> Result<Look, Why> {
         let in_git = path == b".git" || path.starts_with(b".git/") || {
             path.ends_with(b"/.git") || path.windows(6).any(|w| w == b"/.git/")
         };
+        // The folder of this name may be another one than it was.
+        let is = up.map_or(top.1, |(f, i)| out.folders[f].items[i].facts.ino);
+        let still = was.zip(since);
+        let still = still.filter(|(w, since)| w.facts.ino == is && since.still(&w.facts));
         let listed = (|| -> io::Result<Option<(Vec<Item>, Facts)>> {
             let mut items = Vec::with_capacity(was.map_or(8, |w| w.items.len() + 1));
-            for entry in fs::read_dir(&dir)? {
-                let entry = entry?;
+            // Its names and what each is, from the disk or as they were.
+            type Each<'a> = Box<dyn Iterator<Item = io::Result<Named>> + 'a>;
+            type Named = (Vec<u8>, io::Result<(Kind, Facts, u64)>);
+            let each: Each = match still {
+                Some((w, since)) => Box::new(w.items.iter().map(|item| {
+                    // One that has another name in another folder.
+                    let is = match item.kind != Kind::Folder && !since.same(&item.facts) {
+                        true => ask(&dir.join(disk::path(&item.name)), item.kind, item.facts),
+                        false => Ok((item.kind, item.facts)),
+                    };
+                    Ok((item.name.clone(), is.map(|(k, f)| (k, f, top.0))))
+                })),
+                None => Box::new(disk::entries(&dir)?.map(|entry| {
+                    let entry = entry?;
+                    let name = entry.name();
+                    let is = entry.ask(was.and_then(|w| w.find(&name)), since);
+                    Ok((name, is))
+                })),
+            };
+            for named in each {
+                let (name, is) = named?;
                 if items.len() % 512 == 511 && over(how.until) {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
-                let m = match entry.metadata() {
-                    Ok(m) => m,
+                let (kind, mut facts, on) = match is {
+                    Ok(is) => is,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        let name = entry.file_name().into_vec();
                         out.moved.get_or_insert_with(|| below(&path, &name));
                         continue;
                     }
                     Err(e) => return Err(e),
                 };
-                let name = entry.file_name().into_vec();
-                let (kind, mut facts) = (Kind::of(&m), Facts::of(&m));
                 let was = was.and_then(|w| w.find(&name)).filter(|w| w.kind == kind);
                 let mut item = Item {
                     name,
@@ -789,11 +733,11 @@ fn look(how: &How, before: &[Folder]) -> Result<Look, Why> {
                         .filter(|w| kind == Kind::Folder || w.facts == facts)
                         .map_or([0; 32], |w| w.sum),
                     to: Vec::new(),
-                    attrs: Vec::new(),
+                    attrs: Attrs::default(),
                 };
                 if kind == Kind::Folder {
                     let left = match was.map(|w| &w.held) {
-                        _ if m.dev() != top.dev() || own == Some((m.dev(), m.ino())) => Some(0),
+                        _ if on != top.0 || own == Some((on, facts.ino)) => Some(0),
                         Some(Held::LeftOut(since))
                             if was.is_some_and(|w| w.facts.ino == facts.ino)
                                 && now_ms.saturating_sub(*since) < BUILD_AGAIN =>
@@ -819,19 +763,17 @@ fn look(how: &How, before: &[Folder]) -> Result<Look, Why> {
                     continue;
                 }
                 out.latest = out.latest.max(match kind {
-                    Kind::File => facts.ctime.plus(writing(facts.size)),
-                    _ => facts.ctime,
+                    Kind::File => disk::changed(&facts).plus(writing(facts.size)),
+                    _ => disk::changed(&facts),
                 });
                 let same = was.filter(|w| w.facts == facts);
                 out.changed |= same.is_none();
                 match kind {
                     Kind::File => {
                         out.bytes += facts.size.min(LARGEST);
-                        let later = facts.ctime.plus(how.rest) < now;
+                        let later = disk::changed(&facts).plus(how.rest) < now;
                         item.held = match same.map(|w| &w.held) {
-                            _ if facts.size > LARGEST => {
-                                Held::Never(format!("{}, too large to copy", size(facts.size)))
-                            }
+                            _ if facts.size > LARGEST => Held::Never(too_large_a_file(facts.size)),
                             // By a copy that nothing waits for.
                             Some(Held::Yes(Sure::Once)) if later && how.until.is_none() => Held::No,
                             Some(held @ (Held::Yes(Sure::Once | Sure::Yes) | Held::Never(_))) => {
@@ -844,8 +786,8 @@ fn look(how: &How, before: &[Folder]) -> Result<Look, Why> {
                     }
                     Kind::Link => match same {
                         Some(w) => item.to = w.to.clone(),
-                        None => match fs::read_link(entry.path()) {
-                            Ok(to) => item.to = to.into_os_string().into_vec(),
+                        None => match disk::read_link(&dir.join(disk::path(&item.name))) {
+                            Ok(to) => item.to = to,
                             Err(_) => {
                                 // Gone, or no link any more.
                                 out.moved.get_or_insert_with(|| below(&path, &item.name));
@@ -853,14 +795,17 @@ fn look(how: &How, before: &[Folder]) -> Result<Look, Why> {
                             }
                         },
                     },
-                    Kind::Device => item.held = Held::Never("a device".into()),
+                    Kind::Device => item.held = Held::Never(disk::ODD.into()),
                     _ => {}
                 }
                 items.push(item);
             }
             items.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-            match fs::symlink_metadata(&dir) {
-                Ok(m) if m.is_dir() => Ok(Some((items, Facts::of(&m)))),
+            if let Some((w, _)) = still {
+                return Ok(Some((items, w.facts)));
+            }
+            match disk::ask(&dir) {
+                Ok((Kind::Folder, facts)) => Ok(Some((items, facts))),
                 Ok(_) => Ok(None),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(e),
@@ -892,11 +837,11 @@ fn look(how: &How, before: &[Folder]) -> Result<Look, Why> {
             }
         };
         out.files += items.len() as u64;
-        out.latest = out.latest.max(facts.ctime);
+        out.latest = out.latest.max(disk::changed(&facts));
         out.changed |= was.is_none_or(|w| w.facts != facts || w.items.len() != items.len());
         let attrs = match was {
             Some(w) if w.facts == facts => w.attrs.clone(),
-            _ => attrs_of(&dir),
+            _ => disk::attrs_of(&dir),
         };
         let place = out.folders.len();
         for (i, item) in items.iter().enumerate().rev() {
@@ -907,8 +852,8 @@ fn look(how: &How, before: &[Folder]) -> Result<Look, Why> {
                     out.todo.push((place, i))
                 }
                 (Kind::Folder, Held::Yes(_)) => {
-                    let name = OsStr::from_bytes(&item.name);
-                    let built = !in_git && crate::delete::a_build_fills(name);
+                    let name = disk::path(&item.name);
+                    let built = !in_git && crate::delete::a_build_fills(name.as_os_str());
                     stack.push((below(&path, &item.name), Some((place, i)), built));
                 }
                 _ => {}
@@ -948,11 +893,26 @@ fn look(how: &How, before: &[Folder]) -> Result<Look, Why> {
     Ok(out)
 }
 
+/// Ask a thing that its folder has by these facts. One that cannot be asked
+/// is not as it was: that it cannot be read either is said when it is tried.
+fn ask(path: &Path, kind: Kind, facts: Facts) -> io::Result<(Kind, Facts)> {
+    match disk::ask(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Ok((
+            kind,
+            Facts {
+                ctime: Time::default(),
+                ..facts
+            },
+        )),
+        asked => asked,
+    }
+}
+
 /// An error, as a person reads it: without the number behind it.
 fn words(e: &io::Error) -> String {
     let all = e.to_string();
     let end = all.find(" (os error").unwrap_or(all.len());
-    all[..end].to_lowercase()
+    all[..end].trim_end_matches('.').to_lowercase()
 }
 
 /// What is left out of a look, and what of it cannot be copied.
@@ -973,48 +933,6 @@ fn lacking(folders: &[Folder]) -> (Vec<String>, Option<Why>) {
     }
     left.sort();
     (left, first.map(|first| Why::Without { files, first }))
-}
-
-/// What the clock of the project's file system is worth: how much later than
-/// a change its time may read, and whether that clock is this machine's.
-fn clock(root: &Path) -> (Duration, bool) {
-    let others = (Duration::from_secs(2), false);
-    #[cfg(test)]
-    if tests::OTHERS_CLOCK.get() {
-        return others;
-    }
-    let mut s = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    let ok = unsafe { libc::statfs(c_path(root).as_ptr(), s.as_mut_ptr()) } == 0;
-    let fine = ok && {
-        let s = unsafe { s.assume_init() };
-        #[cfg(target_os = "macos")]
-        {
-            let name: Vec<u8> = s.f_fstypename.iter().map(|c| *c as u8).collect();
-            name.starts_with(b"apfs\0")
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            // ext4, xfs, btrfs, tmpfs, overlayfs, f2fs, zfs, bcachefs.
-            const OWN: [u32; 8] = [
-                0xEF53,
-                0x5846_5342,
-                0x9123_683E,
-                0x0102_1994,
-                0x794C_7630,
-                0xF2F5_2010,
-                0x2FC1_2FC1,
-                0xCA45_1A4E,
-            ];
-            OWN.contains(&(s.f_type as u32))
-        }
-    };
-    if fine {
-        // A file's times are read from a clock that moves every tick, ten
-        // milliseconds at the longest.
-        (Duration::from_millis(20), true)
-    } else {
-        others
-    }
 }
 
 /// How long after the time a file carries it may still be being written. A
@@ -1038,7 +956,7 @@ pub const REST_SIZE: u64 = 64 << 20;
 /// What is known of a file that was read at `read` and had `facts` before
 /// and after.
 fn sure(facts: &Facts, read: Time, tick: Duration, how: &How) -> Sure {
-    let past = |wait| facts.ctime.plus(wait) < read;
+    let past = |wait| disk::changed(facts).plus(wait) < read;
     match past(tick + writing(facts.size)) {
         true if past(how.rest) => Sure::Yes,
         true if facts.size > how.rest_size => Sure::Once,
@@ -1046,27 +964,7 @@ fn sure(facts: &Facts, read: Time, tick: Duration, how: &How) -> Sure {
     }
 }
 
-/// Whether a write shows in a file's times only when it is over, and not
-/// when it begins, so that a file can be read in the middle of one and look
-/// untouched. It is so on a Mac's disk (APFS, seen on Dec 25, 2026).
-fn shows_late() -> bool {
-    #[cfg(test)]
-    if tests::SHOWS_LATE.get() {
-        return true;
-    }
-    cfg!(target_os = "macos")
-}
-
 // ---- the store ----
-
-/// A file of the project, for reading: never through a link, and without
-/// waiting for whoever is at the other end of a pipe.
-fn open(path: &Path) -> io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-}
 
 /// What one attempt to copy a file came to.
 enum Got {
@@ -1074,18 +972,31 @@ enum Got {
         sum: Sum,
         attrs: Attrs,
         wrote: u64,
+        /// What the disk said of it while it was read.
+        facts: Facts,
+        /// Something may write to it that shows nowhere.
+        unseen: bool,
     },
     /// It is not the file that was looked at any more.
     Moved,
-    Not(String),
+    /// Why it could not be read, and what the disk said of it then.
+    Not(String, Facts),
 }
 
 struct Store {
     top: PathBuf,
     lock: fs::File,
     until: Option<Instant>,
-    /// The folders made writable, to be closed again.
+    /// The folders that take new names meanwhile, to be closed again.
     opened: BTreeSet<PathBuf>,
+    /// And those of them that names may be taken out of.
+    loose: BTreeSet<PathBuf>,
+    /// The disk's record of changes to the store, where it keeps one.
+    watch: Option<disk::Watch>,
+    /// Ask for every file of the project once, whatever the disk's record
+    /// says. That tells of all that is done to one, and a file's time may
+    /// move with nothing done.
+    ask_all: bool,
     tmp: u32,
     added: u64,
 }
@@ -1094,19 +1005,15 @@ impl Store {
     /// The store at `top`, made when it is not there, with its lock held.
     fn open(top: &Path, until: Option<Instant>) -> Result<Store, Why> {
         let bad = |e: &io::Error| broke("the copies' folder cannot be written to", e);
-        let name = top.join("lock");
-        let mut how = fs::OpenOptions::new();
-        how.read(true).write(true).mode(0o600);
+        let work = disk::work(top);
+        let name = work.join("lock");
         let mut opened = BTreeSet::new();
-        let lock = match how.open(&name) {
+        let lock = match disk::open_lock(&name, false) {
             Ok(lock) => lock,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let mut make = fs::DirBuilder::new();
-                make.recursive(true).mode(0o700);
-                make.create(top).map_err(|e| bad(&e))?;
-                set_mode(top, 0o700).map_err(|e| bad(&e))?;
+                disk::make_store(top).map_err(|e| bad(&e))?;
                 opened.insert(top.to_path_buf());
-                how.create(true).open(&name).map_err(|e| bad(&e))?
+                disk::open_lock(&name, true).map_err(|e| bad(&e))?
             }
             Err(e) => return Err(bad(&e)),
         };
@@ -1115,12 +1022,20 @@ impl Store {
             lock,
             until: Some(until.unwrap_or_else(|| Instant::now() + Duration::from_secs(60))),
             opened,
+            loose: BTreeSet::new(),
+            watch: disk::Watch::open(top),
+            ask_all: false,
             tmp: 0,
             added: 0,
         };
-        use std::os::fd::AsRawFd;
-        while unsafe { libc::flock(store.lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            if over(store.until) {
+        // The first copy may take a minute, and no command waits for that.
+        let no_copy = || {
+            let copies = fs::read_dir(top.join("moments"));
+            copies.map_or(true, |mut all| all.next().is_none())
+        };
+        let little = Some(Instant::now() + Duration::from_millis(50));
+        while !disk::try_lock(&store.lock) {
+            if over(store.until) || (until.is_some() && over(little) && no_copy()) {
                 // Whoever has it closes what it opened.
                 store.opened.clear();
                 return Err(Why::Busy);
@@ -1130,11 +1045,8 @@ impl Store {
         store.until = until;
         // What a copy that was cut short left behind: nobody else has the
         // lock, so nobody is writing it.
-        let left = fs::read_dir(top.join("tmp"))
-            .into_iter()
-            .flatten()
-            .flatten();
-        for file in left {
+        let left = fs::read_dir(work.join("tmp")).into_iter().flatten();
+        for file in left.flatten() {
             let _ = fs::remove_file(file.path());
         }
         Ok(store)
@@ -1145,11 +1057,11 @@ impl Store {
         if self.opened.contains(dir) {
             return Ok(());
         }
-        match set_mode(dir, 0o700) {
+        match disk::let_in(dir) {
             Err(e) if e.kind() == io::ErrorKind::NotFound && dir != self.top => {
                 let parent = dir.parent().unwrap_or(&self.top).to_path_buf();
                 self.writable(&parent)?;
-                fs::DirBuilder::new().mode(0o700).create(dir)?;
+                disk::new_shelf(dir)?;
             }
             done => done?,
         }
@@ -1157,12 +1069,21 @@ impl Store {
         Ok(())
     }
 
+    /// Take a file out of the store.
+    fn take_out(&mut self, file: &Path) -> io::Result<()> {
+        let dir = file.parent().unwrap_or(&self.top).to_path_buf();
+        self.writable(&dir)?;
+        if !self.loose.contains(&dir) {
+            disk::let_out(&dir)?;
+            self.loose.insert(dir);
+        }
+        fs::remove_file(file)
+    }
+
     fn close(&mut self) {
+        let loose = std::mem::take(&mut self.loose);
         for dir in std::mem::take(&mut self.opened).iter().rev() {
-            // What is being written stays where it can be taken away.
-            if !dir.ends_with("tmp") {
-                let _ = set_mode(dir, 0o500);
-            }
+            disk::shut(dir, loose.contains(dir));
         }
     }
 
@@ -1177,54 +1098,32 @@ impl Store {
     /// Whether the store holds this, as it was left: not a proof of what is
     /// in it, which is read again before anything is put back from it.
     fn holds(&self, sum: &Sum, size: Option<u64>) -> bool {
-        fs::symlink_metadata(self.object(sum)).is_ok_and(|m| {
-            m.is_file()
-                && size.is_none_or(|size| m.size() == size)
-                && m.mode() & 0o777 == 0o400
-                && m.mtime() == STAMP
+        disk::ask(&self.object(sum)).is_ok_and(|(kind, facts)| {
+            kind == Kind::File
+                && size.is_none_or(|size| facts.size == size)
+                && disk::is_sealed(&facts)
         })
     }
 
     /// A new file to write into.
     fn sheet(&mut self) -> Result<(PathBuf, fs::File), Why> {
         let bad = |e: &io::Error| broke("the copy cannot be written", e);
-        let dir = self.top.join("tmp");
+        let dir = disk::work(&self.top).join("tmp");
         self.writable(&dir).map_err(|e| bad(&e))?;
         self.tmp += 1;
         let path = dir.join(format!("{}-{}", std::process::id(), self.tmp));
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| bad(&e))?;
+        let file = disk::new_file(&path).map_err(|e| bad(&e))?;
         Ok((path, file))
-    }
-
-    /// Finish a file: its time, its mode, and on its way to the disk.
-    fn seal(&self, file: &fs::File) -> io::Result<()> {
-        use std::os::fd::AsRawFd;
-        // Its data goes out now, unwaited for. On ext4 what a rename and a
-        // delete do to the disk is written in the order it was done, so a
-        // power cut does not leave the delete without the copy.
-        #[cfg(target_os = "linux")]
-        unsafe {
-            libc::sync_file_range(file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE);
-        }
-        let t = libc::timespec {
-            tv_sec: STAMP as _,
-            tv_nsec: 0,
-        };
-        if unsafe { libc::futimens(file.as_raw_fd(), [t, t].as_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        file.set_permissions(fs::Permissions::from_mode(0o400))
     }
 
     fn place(&mut self, from: &Path, sum: &Sum, size: u64) -> io::Result<()> {
         self.writable(&self.shelf(sum[0]))?;
-        fs::rename(from, self.object(sum))?;
+        let object = self.object(sum);
+        if disk::ONLY_IN && fs::symlink_metadata(&object).is_ok() {
+            // One that was written to since.
+            self.take_out(&object)?;
+        }
+        disk::rename(from, &object)?;
         self.added += size;
         if !self.holds(sum, Some(size)) {
             // A Windows drive under WSL that is mounted without them.
@@ -1245,7 +1144,7 @@ impl Store {
         let has: HashSet<Sum> = items.map(|i| i.sum).collect();
         let (mut files, mut bytes) = (0, 0);
         wrote.retain(|(sum, size)| {
-            let stays = has.contains(sum) || fs::remove_file(self.object(sum)).is_err();
+            let stays = has.contains(sum) || self.take_out(&self.object(sum)).is_err();
             if !stays {
                 files += 1;
                 bytes += size;
@@ -1266,7 +1165,7 @@ impl Store {
         let (tmp, mut file) = self.sheet()?;
         let done = (|| {
             file.write_all(all)?;
-            self.seal(&file)?;
+            disk::seal(&file)?;
             if fs::read(&tmp)? != all {
                 return Err(io::Error::other(
                     "what was read back is not what was written",
@@ -1283,34 +1182,48 @@ impl Store {
 
     /// Copy the file at `path`, which is to be the one `facts` are of.
     fn keep(&mut self, path: &Path, facts: &Facts) -> Result<Got, Why> {
-        let is = |f: &fs::File| f.metadata().is_ok_and(|m| Facts::of(&m) == *facts);
-        let mut from = match open(path) {
-            Ok(f) => f,
-            Err(e) => {
-                let gone = [libc::ENOENT, libc::ENOTDIR, libc::ELOOP];
-                return Ok(match e.raw_os_error() {
-                    Some(n) if gone.contains(&n) => Got::Moved,
-                    _ => Got::Not(words(&e)),
-                });
-            }
+        let not = |e: &io::Error, facts: &Facts| match disk::went(e) {
+            true => Got::Moved,
+            false => Got::Not(words(e), *facts),
         };
-        if !is(&from) {
-            return Ok(Got::Moved);
+        let mut from = match disk::Source::open(path) {
+            Ok(from) => from,
+            Err(e) => return Ok(not(&e, facts)),
+        };
+        let facts = match from.begin(facts) {
+            Ok(Some(facts)) => facts,
+            Ok(None) => return Ok(Got::Moved),
+            Err(why) => return Ok(Got::Not(why, *facts)),
+        };
+        if facts.size > LARGEST {
+            return Ok(Got::Not(too_large_a_file(facts.size), facts));
         }
         if facts.size <= PIECE as u64 {
             let mut all = Vec::with_capacity(facts.size as usize + 1);
             if let Err(e) = (&mut from).take(facts.size + 1).read_to_end(&mut all) {
-                return Ok(Got::Not(words(&e)));
+                return Ok(not(&e, &facts));
             }
-            let attrs = attrs_of(path);
-            if !is(&from) || all.len() as u64 != facts.size {
+            let attrs = match from.attrs() {
+                Ok(attrs) => attrs,
+                Err(why) => return Ok(Got::Not(why, facts)),
+            };
+            if !from.still(&facts) || all.len() as u64 != facts.size {
                 return Ok(Got::Moved);
             }
+            let unseen = from.unseen();
+            // Let go of before the store is written to, which takes longer.
+            drop(from);
             let (sum, wrote) = self.put(&all)?;
-            return Ok(Got::Kept { sum, attrs, wrote });
+            return Ok(Got::Kept {
+                sum,
+                attrs,
+                wrote,
+                facts,
+                unseen,
+            });
         }
         let (tmp, mut to) = self.sheet()?;
-        let done = self.keep_large(path, facts, &mut from, &tmp, &mut to);
+        let done = self.keep_large(path, &facts, &mut from, &tmp, &mut to);
         if !matches!(done, Ok(Got::Kept { wrote: 1.., .. })) {
             let _ = fs::remove_file(&tmp);
         }
@@ -1321,7 +1234,7 @@ impl Store {
         &mut self,
         path: &Path,
         facts: &Facts,
-        from: &mut fs::File,
+        from: &mut disk::Source,
         tmp: &Path,
         to: &mut fs::File,
     ) -> Result<Got, Why> {
@@ -1344,20 +1257,29 @@ impl Store {
                     size += n as u64;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Ok(Got::Not(words(&e))),
+                Err(e) if disk::went(&e) => return Ok(Got::Moved),
+                Err(e) => return Ok(Got::Not(words(&e), *facts)),
             }
         }
         let sum: Sum = hasher.finalize().into();
-        let attrs = attrs_of(path);
-        let still = from.metadata().is_ok_and(|m| Facts::of(&m) == *facts);
-        if !still || size != facts.size {
+        let attrs = match from.attrs() {
+            Ok(attrs) => attrs,
+            Err(why) => return Ok(Got::Not(why, *facts)),
+        };
+        if !from.still(facts) || size != facts.size {
             return Ok(Got::Moved);
         }
+        let kept = |wrote| Got::Kept {
+            sum,
+            attrs,
+            wrote,
+            facts: *facts,
+            unseen: from.unseen(),
+        };
         if self.holds(&sum, Some(size)) {
-            let wrote = 0;
-            return Ok(Got::Kept { sum, attrs, wrote });
+            return Ok(kept(0));
         }
-        self.seal(to).map_err(|e| bad(&e))?;
+        disk::seal(to).map_err(|e| bad(&e))?;
         if self.sum_of(tmp)? != sum {
             return Err(Why::Broke(format!(
                 "what was read back of {} is not what was written",
@@ -1365,8 +1287,7 @@ impl Store {
             )));
         }
         self.place(tmp, &sum, size).map_err(|e| bad(&e))?;
-        let wrote = size;
-        Ok(Got::Kept { sum, attrs, wrote })
+        Ok(kept(size))
     }
 
     /// The SHA-256 of a file of the store.
@@ -1376,7 +1297,7 @@ impl Store {
         self.sum_read(from)
     }
 
-    fn sum_read(&self, mut from: fs::File) -> Result<Sum, Why> {
+    fn sum_read(&self, mut from: impl Read) -> Result<Sum, Why> {
         let bad = |e: &io::Error| broke("the copy cannot be read back", e);
         let mut piece = vec![0u8; PIECE];
         let mut hasher = Sha256::new();
@@ -1441,19 +1362,19 @@ impl Store {
     /// Whether the file at `path` is the one that was read, as far as its
     /// facts tell, and a large one its content.
     fn is_still(&self, path: &Path, item: &Item) -> Result<bool, Why> {
-        let same = |m: io::Result<fs::Metadata>| m.is_ok_and(|m| Facts::of(&m) == item.facts);
+        let same = || disk::ask(path).is_ok_and(|(_, facts)| facts == item.facts);
         if item.facts.size <= PIECE as u64 {
-            return Ok(same(fs::symlink_metadata(path)));
+            return Ok(same());
         }
-        let Ok(from) = open(path) else {
+        let Ok(mut from) = disk::Source::open(path) else {
             return Ok(false);
         };
-        if !same(from.metadata()) {
+        if from.begin(&item.facts) != Ok(Some(item.facts)) {
             return Ok(false);
         }
         match self.sum_read(from) {
             Err(why @ Why::Time { .. }) => Err(why),
-            sum => Ok(sum.is_ok_and(|sum| sum == item.sum) && same(fs::symlink_metadata(path))),
+            sum => Ok(sum.is_ok_and(|sum| sum == item.sum) && same()),
         }
     }
 
@@ -1467,8 +1388,7 @@ impl Store {
 impl Drop for Store {
     fn drop(&mut self) {
         self.close();
-        use std::os::fd::AsRawFd;
-        unsafe { libc::flock(self.lock.as_raw_fd(), libc::LOCK_UN) };
+        disk::unlock(&self.lock);
     }
 }
 
@@ -1483,13 +1403,21 @@ struct Index {
     current: bool,
     /// Every folder of objects as it was left: a file that was taken out of
     /// one, or put in, moves its times.
-    shelves: BTreeMap<u8, (Time, Time)>,
+    shelves: BTreeMap<u8, Facts>,
+    /// The line in the disk's record of changes up to which all is in
+    /// `folders`, and the one after which nobody but a copy wrote to the
+    /// store.
+    spot: Option<Spot>,
+    store_spot: Option<Spot>,
     stored: u64,
     /// Until when the project is not tried again in front of a command,
     /// having been found too large to copy, and why.
     refused: Option<(u64, String)>,
     /// When old copies were last taken away.
     tidied: u64,
+    /// How long it took to go through all of the project and ask for every
+    /// file, the last time that was done to its end. In milliseconds.
+    asking: u64,
 }
 
 /// The newest copy.
@@ -1509,19 +1437,22 @@ fn millis() -> u64 {
 impl Index {
     fn new(root: &Path) -> Index {
         Index {
-            root: root.as_os_str().as_bytes().to_vec(),
+            root: disk::bytes(root.as_os_str()),
             folders: Vec::new(),
             last: None,
             current: false,
             shelves: BTreeMap::new(),
+            spot: None,
+            store_spot: None,
             stored: 0,
             refused: None,
             tidied: millis(),
+            asking: 0,
         }
     }
 
     fn write(&self) -> Vec<u8> {
-        let mut out = Out(vec![1]);
+        let mut out = Out(vec![2], Vec::new());
         out.bytes(&self.root);
         out.n(self.current as u64);
         out.n(self.stored);
@@ -1539,11 +1470,17 @@ impl Index {
         out.n(at);
         out.bytes(what.as_bytes());
         out.n(self.tidied);
+        out.n(self.asking);
         out.n(self.shelves.len() as u64);
-        for (first, (mtime, ctime)) in &self.shelves {
+        for (first, facts) in &self.shelves {
             out.n(*first as u64);
-            out.time(*mtime);
-            out.time(*ctime);
+            out.facts(facts);
+        }
+        for spot in [self.spot, self.store_spot] {
+            let (record, line) = spot.unwrap_or_default();
+            out.n(spot.is_some() as u64);
+            out.n(record);
+            out.n(line as u64);
         }
         out.n(self.folders.len() as u64);
         for folder in &self.folders {
@@ -1587,9 +1524,9 @@ impl Index {
         if hash(body) != sum {
             return None;
         }
-        let mut from = In(body);
+        let mut from = In(body, Vec::new());
         let text = |b: Vec<u8>| String::from_utf8(b).ok();
-        if from.take(1)? != [1] {
+        if from.take(1)? != [2] {
             return None;
         }
         let root = from.bytes()?;
@@ -1607,10 +1544,15 @@ impl Index {
             }),
         };
         let (at, what) = (from.n()?, text(from.bytes()?)?);
-        let tidied = from.n()?;
+        let (tidied, asking) = (from.n()?, from.n()?);
         let shelves = (0..from.n()?)
-            .map(|_| Some((from.n()? as u8, (from.time()?, from.time()?))))
+            .map(|_| Some((from.n()? as u8, from.facts()?)))
             .collect::<Option<_>>()?;
+        let mut a_spot = || -> Option<Option<Spot>> {
+            let (is, record, line) = (from.n()?, from.n()?, from.n()?);
+            Some((is == 1).then_some((record, line as i64)))
+        };
+        let (spot, store_spot) = (a_spot()?, a_spot()?);
         let folders = (0..from.n()?)
             .map(|_| {
                 let (path, facts, attrs) = (from.bytes()?, from.facts()?, from.attrs()?);
@@ -1659,9 +1601,12 @@ impl Index {
             last,
             current,
             shelves,
+            spot,
+            store_spot,
             stored,
             refused: (at > 0).then_some((at, what)),
             tidied,
+            asking,
         })
     }
 }
@@ -1688,8 +1633,8 @@ pub struct Moment {
 impl Store {
     /// What the last copy saw, when it was of the project at `root`.
     fn index(&self, root: &Path) -> Option<Index> {
-        let all = fs::read(self.top.join("seen")).ok()?;
-        Index::read(&all).filter(|i| i.root == root.as_os_str().as_bytes())
+        let all = fs::read(disk::work(&self.top).join("seen")).ok()?;
+        Index::read(&all).filter(|i| i.root == disk::bytes(root.as_os_str()))
     }
 
     /// Put `all` at `name` in the store, in one step.
@@ -1697,9 +1642,9 @@ impl Store {
         let (tmp, mut file) = self.sheet()?;
         let done = (|| {
             file.write_all(all)?;
-            self.seal(&file)?;
+            disk::seal(&file)?;
             self.writable(dir)?;
-            fs::rename(&tmp, dir.join(name))
+            disk::rename(&tmp, &dir.join(name))
         })();
         done.map_err(|e| {
             let _ = fs::remove_file(&tmp);
@@ -1720,16 +1665,16 @@ impl Store {
         for shelf in shelves {
             let first = shelf.file_name().and_then(|n| n.to_str());
             let first = first.and_then(|n| u8::from_str_radix(n, 16).ok());
-            let _ = set_mode(&shelf, 0o500);
+            disk::shut(&shelf, self.loose.remove(&shelf));
             self.opened.remove(&shelf);
-            if let (Some(first), Ok(m)) = (first, fs::symlink_metadata(&shelf)) {
-                let facts = Facts::of(&m);
-                index.shelves.insert(first, (facts.mtime, facts.ctime));
+            if let (Some(first), Ok((_, facts))) = (first, disk::ask(&shelf)) {
+                index.shelves.insert(first, facts);
             }
         }
         index.stored += std::mem::take(&mut self.added);
-        let top = self.top.clone();
-        self.write(&top, "seen", &index.write())
+        index.store_spot = self.watch.as_mut().and_then(|w| w.now());
+        let work = disk::work(&self.top);
+        self.write(&work, "seen", &index.write())
     }
 
     /// Whether anything in the store is not as it was left, and if so
@@ -1737,9 +1682,24 @@ impl Store {
     /// objects is looked at, and some of the files, others each time.
     fn disturbed(&mut self, index: &mut Index) -> bool {
         let mut odd: HashSet<u8> = HashSet::new();
-        for (first, times) in &index.shelves {
-            let now = fs::symlink_metadata(self.shelf(*first)).map(|m| Facts::of(&m));
-            if !now.is_ok_and(|f| (f.mtime, f.ctime) == *times && f.mode == 0o500) {
+        // Where the disk keeps a record of what was changed, it says all
+        // there is to know.
+        let mut spot = index.store_spot;
+        let since = match (&mut self.watch, spot) {
+            (Some(watch), Some(_)) => watch.since(&mut spot, None).ok().flatten(),
+            _ => None,
+        };
+        for (first, was) in &index.shelves {
+            let as_left = match &since {
+                Some(since) => since.quiet(&Facts {
+                    ctime: Time::default(),
+                    ..*was
+                }),
+                None => disk::ask(&self.shelf(*first)).is_ok_and(|(_, now)| {
+                    (now.mtime, now.ctime, now.mode) == (was.mtime, was.ctime, was.mode)
+                }),
+            };
+            if !as_left {
                 odd.insert(*first);
             }
         }
@@ -1752,7 +1712,10 @@ impl Store {
             .skip(from)
             .chain(ring.take(from))
             .filter(files)
-            .take(LOOKED_AT_AGAIN)
+            .take(match since {
+                Some(_) => 0,
+                None => disk::LOOKED_AT_AGAIN,
+            })
         {
             if !odd.contains(&item.sum[0]) && !self.holds(&item.sum, Some(item.facts.size)) {
                 odd.insert(item.sum[0]);
@@ -1769,10 +1732,17 @@ impl Store {
                 item.held = Held::No;
             }
         }
+        // Closed again when all is written, and with their times taken. Who
+        // opened them may have opened what they are in.
+        let (objects, moments) = (self.top.join("objects"), self.top.join("moments"));
+        let mut open = vec![self.top.clone(), objects, moments];
         for first in odd {
-            // Closed again, and its times taken, when all is written.
             index.shelves.remove(&first);
-            let _ = self.writable(&self.shelf(first));
+            open.push(self.shelf(first));
+        }
+        for dir in open {
+            let _ = self.writable(&dir);
+            self.loose.insert(dir);
         }
         true
     }
@@ -1799,32 +1769,16 @@ pub fn moments(store: &Path) -> Vec<Moment> {
     all
 }
 
-/// What the copies in a store take, as last written down.
-pub fn stored(store: &Path) -> Option<u64> {
-    let all = fs::read(store.join("seen")).ok()?;
-    Index::read(&all).map(|i| i.stored)
+/// Why copies of the project at `root` take longer than they have to, where
+/// something can be said to that.
+pub fn slow(root: &Path) -> Option<String> {
+    disk::slow(root)
 }
 
-/// What is left on the disk the store is on. Under WSL that disk is a file
-/// on a Windows drive, which is full long before Linux says so.
-fn room(store: &Path) -> u64 {
-    let left = |path: &Path| {
-        let mut s = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-        let ok = unsafe { libc::statvfs(c_path(path).as_ptr(), s.as_mut_ptr()) } == 0;
-        ok.then(|| {
-            let s = unsafe { s.assume_init() };
-            #[allow(clippy::unnecessary_cast)]
-            (s.f_bavail as u64).saturating_mul(s.f_frsize as u64)
-        })
-    };
-    let here = left(store).unwrap_or(u64::MAX);
-    let wsl = fs::read_to_string("/proc/sys/kernel/osrelease")
-        .is_ok_and(|v| v.to_ascii_lowercase().contains("microsoft"));
-    let drive = Path::new("/mnt/c");
-    match wsl && drive.is_dir() {
-        true => here.min(left(drive).unwrap_or(u64::MAX)),
-        false => here,
-    }
+/// What the copies in a store take, as last written down.
+pub fn stored(store: &Path) -> Option<u64> {
+    let all = fs::read(disk::work(store).join("seen")).ok()?;
+    Index::read(&all).map(|i| i.stored)
 }
 
 // ---- taking a copy ----
@@ -1869,6 +1823,11 @@ pub struct Copy {
     pub again: bool,
 }
 
+/// How much of the disk's record is read again by each copy before one
+/// writes down that nothing in it was about the project: some forty thousand
+/// lines, a few milliseconds.
+const MUCH_TO_READ: i64 = 4 << 20;
+
 /// How many times a project that does not stand still is looked through
 /// again, where no time ends it. It ends sooner once what was copied again
 /// for that comes to an eighth of what all copies may take.
@@ -1884,12 +1843,17 @@ const LOOKS: u32 = 60;
 /// what the look then found: that is the moment. Where something was, or where
 /// the times are another machine's, the project is looked through again
 /// until two looks one after the other find the same, and the moment is the
-/// one between them. One that never stands still is kept as it was read, and
-/// says so.
+/// one between them. The first of the two may be the last copy's. One that
+/// never stands still is kept as it was read, and says so.
 ///
 /// Where a write shows only when it is over (`shows_late`), the moment is
 /// before every write that was still under way: a file it goes to is held as
 /// it was, and one that was read in the middle of it is read again (`settle`).
+///
+/// Where the disk keeps a record of its changes (`disk::Watch`), no time has
+/// to pass and none is compared. A look begins at a line of that record, and
+/// takes in what was changed since the line the look before it began at.
+/// When there was nothing, the project is as that look read it.
 pub fn take(how: &How) -> Result<Copy, Why> {
     let mut store = Store::open(how.store, how.until)?;
     Ok(take_into(&mut store, how)?.0)
@@ -1925,8 +1889,27 @@ fn copy_into(store: &mut Store, how: &How, index: &mut Index) -> Result<Copy, Wh
             (index.last, odd) = (None, true);
         }
     }
-    let (tick, ours) = clock(how.root);
-    let late = shows_late();
+    let (tick, ours) = disk::clock(how.root);
+    let late = disk::shows_late();
+    let mut watch = disk::Watch::open(how.root);
+    let record = |spot: Option<Spot>| spot.map(|(id, _)| id);
+    let now = watch.as_mut().and_then(|w| w.now());
+    if now.is_some() && record(now) != record(index.spot) {
+        // What was known of its files goes by the lines of another record.
+        for item in index.folders.iter_mut().flat_map(|f| &mut f.items) {
+            if item.kind == Kind::File && matches!(item.held, Held::Yes(_)) {
+                item.held = Held::No;
+            }
+        }
+    }
+    if let (Some(until), None) = (how.until, &watch) {
+        // Where it took far longer than there is, no command waits to see it
+        // take that long again. The copy beside the session tells anew.
+        let left = until.saturating_duration_since(Instant::now());
+        if Duration::from_millis(index.asking) > left * 3 / 2 {
+            return Err(no_time(0, 0));
+        }
+    }
     let (mut new_files, mut new_bytes) = (0, 0);
     // What this copy wrote, and how much it copied after its first look.
     let (mut wrote_here, mut copied_again) = (Vec::new(), 0);
@@ -1945,8 +1928,29 @@ fn copy_into(store: &mut Store, how: &How, index: &mut Index) -> Result<Copy, Wh
     };
     let (mut seen, moving) = loop {
         let start = Time::now();
-        let before = last.as_ref().map_or(&index.folders, |look| &look.folders);
-        let mut look = match (look(how, before), last.take()) {
+        let before = last.as_ref();
+        let mut spot = match before {
+            Some(look) => look.spot,
+            None if store.ask_all => None,
+            None => index.spot,
+        };
+        let before = before.map_or(&index.folders, |look| &look.folders);
+        let since = match &mut watch {
+            Some(watch) => watch.since(&mut spot, how.until),
+            None => Ok(None),
+        };
+        let began = Instant::now();
+        let all = !matches!(since, Ok(Some(_)));
+        let looked = match since {
+            Ok(since) => look(how, before, since.as_ref()),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Err(Why::Time { files: 0, bytes: 0 }),
+            // Every file is asked, now and the next time.
+            Err(_) => {
+                spot = None;
+                look(how, before, None)
+            }
+        };
+        let mut look = match (looked, last.take()) {
             (Err(Why::Size(what)), _) => return Err(too_large(store, index, what)),
             (Err(Why::Time { .. }), Some(last)) => break kept_moving(last),
             (Err(Why::Time { files, bytes }), None) => return Err(no_time(files, bytes)),
@@ -1955,6 +1959,12 @@ fn copy_into(store: &mut Store, how: &How, index: &mut Index) -> Result<Copy, Wh
                 looked?
             }
         };
+        look.spot = spot;
+        if all {
+            let took = began.elapsed().as_millis() as u64;
+            anew |= how.until.is_none() && index.asking.abs_diff(took) > 100 + took / 2;
+            index.asking = took;
+        }
         let todo = std::mem::take(&mut look.todo);
         let cost = |left: &[(usize, usize)], folders: &[Folder]| {
             let items = left.iter().map(|&(f, i)| &folders[f].items[i]);
@@ -1967,7 +1977,7 @@ fn copy_into(store: &mut Store, how: &How, index: &mut Index) -> Result<Copy, Wh
         let new: Vec<(usize, usize)> = todo.iter().filter(new).copied().collect();
         let (_, more) = cost(&new, &look.folders);
         if more > 0 {
-            let left = room(how.store);
+            let left = disk::room(how.store);
             let all = index.stored + store.added + more;
             let why = match left < how.spare.saturating_add(more) {
                 true => Some(Why::Room(left)),
@@ -2014,15 +2024,25 @@ fn copy_into(store: &mut Store, how: &How, index: &mut Index) -> Result<Copy, Wh
             };
             let item = &mut look.folders[f].items[i];
             match got {
-                Ok(Got::Kept { sum, attrs, wrote }) => {
+                Ok(Got::Kept {
+                    sum,
+                    attrs,
+                    wrote,
+                    facts,
+                    unseen,
+                }) => {
                     if late && item.sum != sum {
                         read.push(((f, i), Instant::now()));
                     }
                     content |= item.sum != sum || item.attrs != attrs;
-                    let sure = sure(&facts, read_at, tick, how);
+                    let sure = match &watch {
+                        Some(_) if unseen => Sure::No,
+                        Some(_) => Sure::Yes,
+                        None => sure(&facts, read_at, tick, how),
+                    };
                     anew |= sure != Sure::No;
                     item.held = Held::Yes(sure);
-                    (item.sum, item.attrs) = (sum, attrs);
+                    (item.facts, item.sum, item.attrs) = (facts, sum, attrs);
                     if wrote > 0 {
                         wrote_here.push((sum, wrote));
                         new_files += 1;
@@ -2032,10 +2052,10 @@ fn copy_into(store: &mut Store, how: &How, index: &mut Index) -> Result<Copy, Wh
                 Ok(Got::Moved) => {
                     look.moved.get_or_insert(path);
                 }
-                Ok(Got::Not(why)) => {
+                Ok(Got::Not(why, facts)) => {
                     let held = Held::Never(why);
                     content |= item.held != held;
-                    item.held = held;
+                    (item.held, item.facts) = (held, facts);
                 }
                 Err(why) => {
                     stopped = Some((n, why));
@@ -2054,7 +2074,7 @@ fn copy_into(store: &mut Store, how: &How, index: &mut Index) -> Result<Copy, Wh
             (Some((_, Why::Time { .. })), Some(last)) => break kept_moving(last),
             (Some((n, why)), _) => {
                 let (files, bytes) = cost(&todo[n..], &look.folders);
-                index.folders = look.folders;
+                (index.folders, index.spot) = (look.folders, look.spot);
                 return Err(match why {
                     Why::Time { .. } => no_time(files, bytes),
                     why => why,
@@ -2070,9 +2090,10 @@ fn copy_into(store: &mut Store, how: &How, index: &mut Index) -> Result<Copy, Wh
             (None, _) => {}
         }
         other |= look.changed || content;
-        let quiet = ours && look.latest.plus(tick) < start;
-        let still = looks > 0 && !look.changed && !content;
-        if look.moved.is_none() && (quiet || still) {
+        // As the look before it found everything, be that the last copy's.
+        let still = !look.changed && !content;
+        let quiet = watch.is_none() && ours && look.latest.plus(tick) < start;
+        if look.moved.is_none() && (still || quiet) {
             break (look, None);
         }
         looks += 1;
@@ -2080,7 +2101,9 @@ fn copy_into(store: &mut Store, how: &How, index: &mut Index) -> Result<Copy, Wh
             break kept_moving(look);
         }
         last = Some(look);
-        std::thread::sleep(tick.min(Duration::from_millis(20)));
+        if watch.is_none() || looks > 2 {
+            std::thread::sleep(tick.min(Duration::from_millis(20)));
+        }
         #[cfg(test)]
         tests::BETWEEN_LOOKS.with_borrow_mut(|go| go.iter_mut().for_each(|go| go()));
     };
@@ -2108,7 +2131,10 @@ fn copy_into(store: &mut Store, how: &How, index: &mut Index) -> Result<Copy, Wh
         })
     };
     if let (false, Some(last)) = (other, index.last.clone().filter(same)) {
-        index.folders = seen.folders;
+        // Nor does the next one go through all of the record again.
+        let line = |spot: Option<Spot>| spot.map_or(0, |(_, line)| line);
+        anew |= line(seen.spot) - line(index.spot) > MUCH_TO_READ;
+        (index.folders, index.spot) = (seen.folders, seen.spot);
         if anew {
             store.write_index(index)?;
         }
@@ -2138,7 +2164,7 @@ fn copy_into(store: &mut Store, how: &How, index: &mut Index) -> Result<Copy, Wh
     let own = Folder {
         path: Vec::new(),
         facts: Facts::default(),
-        attrs: Vec::new(),
+        attrs: Attrs::default(),
         items: vec![Item {
             name: b"top".to_vec(),
             kind: Kind::Folder,
@@ -2185,7 +2211,7 @@ fn copy_into(store: &mut Store, how: &How, index: &mut Index) -> Result<Copy, Wh
         }
     };
     index.last = Some(last.clone());
-    index.folders = seen.folders;
+    (index.folders, index.spot) = (seen.folders, seen.spot);
     index.current = moving.is_none();
     index.refused = None;
     store.write_index(index)?;
@@ -2216,7 +2242,7 @@ fn last_changed(folders: &[Folder]) -> Option<Vec<u8>> {
         .flat_map(|f| f.items.iter().map(move |i| (f, i)));
     items
         .filter(|(_, i)| i.kind != Kind::Folder)
-        .max_by_key(|(_, i)| i.facts.ctime)
+        .max_by_key(|(_, i)| (i.facts.ctime.0.max(0), disk::changed(&i.facts)))
         .map(|(f, i)| below(&f.path, &i.name))
 }
 
@@ -2248,8 +2274,7 @@ pub fn tidy(how: &How, keep: usize, days: u64) -> Result<Tidied, Why> {
     loop {
         let dir = store.top.join("moments");
         for moment in left.drain(..go) {
-            store.writable(&dir).map_err(bad)?;
-            fs::remove_file(dir.join(&moment.id)).map_err(bad)?;
+            store.take_out(&dir.join(&moment.id)).map_err(bad)?;
         }
         index.stored = store.sweep(&index, &left).map_err(bad)?;
         if !full || index.stored <= how.cap / 10 * 7 || left.len() <= 1 {
@@ -2302,10 +2327,9 @@ impl Store {
                 let (first, rest) = (shelf.file_name().unwrap_or_default(), file.file_name());
                 let name = format!("{}{}", first.to_string_lossy(), rest.to_string_lossy());
                 if sum_from(&name).is_some_and(|sum| held.contains(&sum)) {
-                    stored += file.metadata()?.size();
+                    stored += file.metadata()?.len();
                 } else {
-                    self.writable(&shelf)?;
-                    fs::remove_file(file.path())?;
+                    self.take_out(&file.path())?;
                 }
             }
         }
@@ -2349,12 +2373,23 @@ pub struct Back {
 }
 
 /// Every thing in a project by its path, with the folder it is when it is
-/// one.
+/// one. The project's own folder has the empty path. It is in no list.
 type Things<'a> = BTreeMap<Vec<u8>, (&'a Item, Option<&'a Folder>)>;
 
 fn things(folders: &[Folder]) -> Things<'_> {
+    static TOP: std::sync::OnceLock<Item> = std::sync::OnceLock::new();
+    let top = TOP.get_or_init(|| Item {
+        name: Vec::new(),
+        kind: Kind::Folder,
+        facts: Facts::default(),
+        held: Held::Yes(Sure::Yes),
+        sum: [0; 32],
+        to: Vec::new(),
+        attrs: Attrs::default(),
+    });
     let by_path: HashMap<&[u8], &Folder> = folders.iter().map(|f| (f.path.as_slice(), f)).collect();
     let mut out = BTreeMap::new();
+    out.insert(Vec::new(), (top, by_path.get(&b""[..]).copied()));
     for folder in folders {
         for item in &folder.items {
             let path = below(&folder.path, &item.name);
@@ -2368,13 +2403,13 @@ fn things(folders: &[Folder]) -> Things<'_> {
 }
 
 /// The names that are one file, by any of them, where there is more than one
-/// in the project.
-fn shared(things: &Things) -> HashMap<Vec<u8>, BTreeSet<Vec<u8>>> {
+/// in the project, or among what was chosen of it.
+fn shared(things: &Things, only: &[Vec<u8>]) -> HashMap<Vec<u8>, BTreeSet<Vec<u8>>> {
     let mut files: HashMap<u64, BTreeSet<Vec<u8>>> = HashMap::new();
     for (path, (item, _)) in things {
         // In a list, the number is there only for a file of several names.
         let several = item.facts.links > 1 || (item.facts.links == 0 && item.facts.ino != 0);
-        if item.kind == Kind::File && several {
+        if item.kind == Kind::File && several && chosen(path, only) {
             files
                 .entry(item.facts.ino)
                 .or_default()
@@ -2407,7 +2442,7 @@ impl Names {
         let (mut was, mut is) = (BTreeMap::new(), HashMap::<&[u8], Vec<u8>>::new());
         // A folder comes before what is in it.
         for path in then.keys().filter(|p| !now.contains_key(*p)) {
-            let Ok(m) = fs::symlink_metadata(at(root, path)) else {
+            let Ok((_, facts)) = disk::ask(&at(root, path)) else {
                 continue;
             };
             let (folder, name) = split(path);
@@ -2415,7 +2450,7 @@ impl Names {
             let Some(there) = folders.get(folder) else {
                 continue;
             };
-            let same = || there.items.iter().filter(|i| i.facts.ino == m.ino());
+            let same = || there.items.iter().filter(|i| i.facts.ino == facts.ino);
             let own = same().find(|i| small(&i.name) == small(name));
             if let Some(item) = own.or_else(|| same().next()) {
                 let now = below(folder, &item.name);
@@ -2477,16 +2512,16 @@ fn split(path: &[u8]) -> (&[u8], &[u8]) {
 
 /// Whether `path` is one of `only` or under one, or `only` is empty.
 fn chosen(path: &[u8], only: &[Vec<u8>]) -> bool {
-    only.is_empty()
-        || only.iter().any(|o| {
-            path == o.as_slice() || (path.starts_with(o) && path.get(o.len()) == Some(&b'/'))
-        })
+    let under = |o: &Vec<u8>| path.starts_with(o) && path.get(o.len()) == Some(&b'/');
+    // Everything is under the project's own folder.
+    let one = |o: &Vec<u8>| o.is_empty() || path == o.as_slice() || under(o);
+    only.is_empty() || only.iter().any(one)
 }
 
 /// What of `then` is not so in `now`, a folder before what is in it.
 fn compare(then: &Things, now: &Things, only: &[Vec<u8>]) -> Vec<(Vec<u8>, Is)> {
-    let (one_then, one_now) = (shared(then), shared(now));
-    let root = unsafe { libc::geteuid() } == 0;
+    let (one_then, one_now) = (shared(then, only), shared(now, only));
+    let root = disk::gives_away();
     let owner = |a: &Facts, b: &Facts| !root || (a.uid, a.gid) == (b.uid, b.gid);
     let mut out = Vec::new();
     for (path, (was, was_folder)) in then {
@@ -2623,7 +2658,15 @@ pub fn difference(how: &How, id: &str, only: &[Vec<u8>]) -> anyhow::Result<Back>
 }
 
 fn named(different: &[(Vec<u8>, Is)]) -> Vec<(String, Is)> {
-    different.iter().map(|(p, is)| (shown(p), *is)).collect()
+    different.iter().map(|(p, is)| (told(p), *is)).collect()
+}
+
+/// A path of the project, for who reads it. Its own folder has an empty one.
+fn told(path: &[u8]) -> String {
+    match path {
+        [] => ".".into(),
+        path => shown(path),
+    }
 }
 
 /// What the copy says was there and does not hold, and is gone.
@@ -2657,9 +2700,9 @@ fn present(store: &mut Store, how: &How) -> anyhow::Result<(Copy, Vec<Folder>)> 
 /// what was put back is read again.
 pub fn put_back(how: &How, id: &str, only: &[Vec<u8>]) -> anyhow::Result<Back> {
     let mut store = Store::open(how.store, None).map_err(|why| anyhow::anyhow!("{why}"))?;
+    store.ask_all = true;
     let moment = store.moment(id)?;
     let then_folders = store.folders(&moment)?;
-    let gone = fs::symlink_metadata(how.root).is_err();
     let (present, now_folders) = present(&mut store, how)?;
     let (then, now) = (things(&then_folders), things(&now_folders));
     let names = Names::of(how.root, &then, &now, &now_folders);
@@ -2689,6 +2732,7 @@ pub fn put_back(how: &How, id: &str, only: &[Vec<u8>]) -> anyhow::Result<Back> {
     different.sort_by(|a, b| a.0.cmp(&b.0));
     different.dedup();
 
+    let work = disk::work(how.store);
     for (path, is) in &different {
         let (was, _) = then[path];
         if was.kind == Kind::File && store.sum_of(&store.object(&was.sum)).ok() != Some(was.sum) {
@@ -2696,6 +2740,9 @@ pub fn put_back(how: &How, id: &str, only: &[Vec<u8>]) -> anyhow::Result<Back> {
                 "nothing was put back: the copy of {} is gone or damaged",
                 shown(path)
             );
+        }
+        if let Some(why) = disk::cannot_make(was, &work) {
+            anyhow::bail!("nothing was put back: {} is a link. {why}", shown(path));
         }
         if *is == Is::Gone {
             continue;
@@ -2713,6 +2760,16 @@ pub fn put_back(how: &How, id: &str, only: &[Vec<u8>]) -> anyhow::Result<Back> {
                 shown(p)
             );
         }
+        // A folder that stays is not taken from who works in it.
+        let stays = *is == Is::Changed && was.kind == Kind::Folder;
+        let mut goes = now.keys().filter(|p| under(p) && !stays);
+        if let Some(p) = goes.find(|p| disk::in_use(&at(how.root, p))) {
+            anyhow::bail!(
+                "nothing was put back: {} is in use by another program. Close that, and roll back \
+                 again",
+                shown(p)
+            );
+        }
     }
 
     let mut hand = Hand {
@@ -2721,6 +2778,7 @@ pub fn put_back(how: &How, id: &str, only: &[Vec<u8>]) -> anyhow::Result<Back> {
         then: &then,
         now: &now,
         made: HashMap::new(),
+        files: Vec::new(),
         touched: BTreeMap::new(),
         count: 0,
     };
@@ -2729,16 +2787,14 @@ pub fn put_back(how: &How, id: &str, only: &[Vec<u8>]) -> anyhow::Result<Back> {
         failed = done.err().map(|e| (path.clone(), e.to_string()));
         failed.is_none()
     };
+    // What only had another name is as it was then, and still the one file
+    // that it is under other names, which one made anew would not be.
+    let mut rest = different.iter().filter(|(_, is)| *is != Is::Renamed);
     let _ = names
         .renamed(only)
         .all(|(path, name)| put(path, hand.rename(path, name)))
-        && different.iter().all(|(path, _)| put(path, hand.put(path)));
+        && rest.all(|(path, _)| put(path, hand.put(path)));
     hand.finish(&different);
-    if gone {
-        let own = &then_folders[0].facts;
-        let _ = set_mode(how.root, own.mode);
-        set_mtime(how.root, own.mtime);
-    }
 
     let after = take_into(&mut store, how);
     let left = match &after {
@@ -2753,7 +2809,7 @@ pub fn put_back(how: &How, id: &str, only: &[Vec<u8>]) -> anyhow::Result<Back> {
     if let Some((path, why)) = failed {
         anyhow::bail!(
             "{} could not be put back ({why}), and what comes after it was not tried. {kept}",
-            shown(&path)
+            told(&path)
         );
     }
     if let Err(why) = after {
@@ -2766,7 +2822,7 @@ pub fn put_back(how: &How, id: &str, only: &[Vec<u8>]) -> anyhow::Result<Back> {
         };
         anyhow::bail!(
             "{}{more} is still not as it was after the restore. {kept}",
-            shown(path)
+            told(path)
         );
     }
     let (newer, goes) = newer(&then, &now, &different, only);
@@ -2787,6 +2843,8 @@ struct Hand<'a> {
     now: &'a Things<'a>,
     /// The first name made of each file that had several.
     made: HashMap<u64, PathBuf>,
+    /// The files that were put back, and what each had.
+    files: Vec<(PathBuf, &'a Attrs)>,
     /// The folders something was put into, as they stood before that.
     touched: BTreeMap<Vec<u8>, Facts>,
     count: u32,
@@ -2798,30 +2856,26 @@ impl Hand<'_> {
     /// not followed.
     fn enter(&mut self, folder: &[u8]) -> io::Result<PathBuf> {
         let dir = at(self.root, folder);
-        let m = fs::symlink_metadata(&dir)?;
-        if !m.is_dir() {
+        let (kind, facts) = disk::ask(&dir)?;
+        if kind != Kind::Folder {
             return Err(io::Error::other("its folder is not a folder"));
         }
-        self.touched
-            .entry(folder.to_vec())
-            .or_insert_with(|| Facts::of(&m));
-        if m.mode() & 0o300 != 0o300 {
-            set_mode(&dir, m.mode() & 0o7777 | 0o700)?;
-        }
+        self.touched.entry(folder.to_vec()).or_insert(facts);
+        disk::let_into(&dir, facts.mode)?;
         Ok(dir)
     }
 
     /// Give what is `name` now the name it had (`Names`).
     fn rename(&mut self, path: &[u8], name: &[u8]) -> io::Result<()> {
         let dir = self.enter(split(path).0)?;
-        fs::rename(dir.join(OsStr::from_bytes(name)), at(self.root, path))
+        disk::rename(&dir.join(disk::path(name)), &at(self.root, path))
     }
 
     fn put(&mut self, path: &[u8]) -> io::Result<()> {
         let (was, was_folder) = self.then[path];
         let dir = self.enter(split(path).0)?;
         let place = at(self.root, path);
-        let there = fs::symlink_metadata(&place).ok();
+        let there = disk::ask(&place).ok();
         // Changed since it was copied, a moment ago: what is in it now is in
         // no copy.
         let copied = self
@@ -2830,9 +2884,8 @@ impl Hand<'_> {
             .map(|(i, f)| f.map_or(i.facts, |f| f.facts));
         let expected = match (&there, copied) {
             (None, _) => true,
-            (Some(m), Some(facts)) if m.is_dir() => m.ino() == facts.ino,
-            (Some(m), Some(facts)) => {
-                let now = Facts::of(m);
+            (Some((Kind::Folder, now)), Some(facts)) => now.ino == facts.ino,
+            (Some((_, now)), Some(facts)) => {
                 (now.ino, now.size, now.mtime) == (facts.ino, facts.size, facts.mtime)
                     || self.made.values().any(|p| *p == place)
             }
@@ -2843,88 +2896,61 @@ impl Hand<'_> {
                 "it was changed while the copy was put back",
             ));
         }
-        let folder_there = there.as_ref().is_some_and(|m| m.is_dir());
+        let folder_there = matches!(there, Some((Kind::Folder, _)));
         if folder_there && was.kind != Kind::Folder {
-            take_away(&place)?;
+            disk::take_away(&place)?;
         }
         if was.kind == Kind::Folder {
             if !folder_there {
                 if there.is_some() {
-                    fs::remove_file(&place)?;
+                    disk::remove(&place)?;
                 }
-                fs::DirBuilder::new().mode(0o700).create(&place)?;
+                disk::new_folder(&place)?;
             } else {
                 // Its own mode is given back when all is in it (`finish`).
-                set_mode(&place, 0o700)?;
+                disk::let_into(&place, 0)?;
             }
             if let Some(own) = was_folder {
-                set_attrs(&place, &own.attrs);
-                self.own(&place, &own.facts);
+                disk::set_attrs(&place, &own.attrs);
+                disk::give(&place, &own.facts);
             }
             return Ok(());
         }
         self.count += 1;
         let tmp = dir.join(format!(".termaxa-{}-{}", std::process::id(), self.count));
-        let done = self.make(was, &tmp).and_then(|()| fs::rename(&tmp, &place));
+        let done = self
+            .make(was, &tmp)
+            .and_then(|()| disk::put_in(&tmp, &place));
         // Also after a rename that did nothing, as one onto another name of
         // the same file does.
-        let _ = fs::remove_file(&tmp);
+        let _ = disk::remove(&tmp);
         done?;
-        if was.kind == Kind::File && was.facts.ino != 0 {
-            self.made.entry(was.facts.ino).or_insert(place);
+        if was.kind == Kind::File {
+            if was.facts.ino != 0 {
+                self.made.entry(was.facts.ino).or_insert(place.clone());
+            }
+            self.files.push((place, &was.attrs));
         }
         Ok(())
     }
 
     /// Make at `tmp` what `was` describes.
     fn make(&self, was: &Item, tmp: &Path) -> io::Result<()> {
-        match was.kind {
-            Kind::File => {
-                if let Some(first) = self.made.get(&was.facts.ino).filter(|_| was.facts.ino != 0) {
-                    return fs::hard_link(first, tmp);
-                }
-                let mut from = fs::File::open(self.store.object(&was.sum))?;
-                let mut to = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(tmp)?;
-                io::copy(&mut from, &mut to)?;
-                drop(to);
-                self.own(tmp, &was.facts);
-                // Before the mode: a file that cannot be written to takes no
-                // attribute either.
-                set_attrs(tmp, &was.attrs);
-                set_mode(tmp, was.facts.mode)?;
-                set_mtime(tmp, was.facts.mtime);
+        if was.kind == Kind::File && was.facts.ino != 0 {
+            if let Some(first) = self.made.get(&was.facts.ino) {
+                return fs::hard_link(first, tmp);
             }
-            Kind::Link => {
-                std::os::unix::fs::symlink(OsStr::from_bytes(&was.to), tmp)?;
-                set_mtime(tmp, was.facts.mtime);
-            }
-            Kind::Pipe => {
-                if unsafe { libc::mkfifo(c_path(tmp).as_ptr(), 0o600) } != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                set_mode(tmp, was.facts.mode)?;
-            }
-            _ => return Err(io::Error::other("it cannot be made again")),
         }
-        Ok(())
-    }
-
-    /// Give it to who had it, where that is this user's to do.
-    fn own(&self, path: &Path, was: &Facts) {
-        if unsafe { libc::geteuid() } == 0 {
-            unsafe { libc::lchown(c_path(path).as_ptr(), was.uid, was.gid) };
-        }
+        disk::make(was, tmp, &self.store.object(&was.sum))
     }
 
     /// The folders last, from the innermost out: what goes into one moves
     /// its time, and one that nothing may be put into has to stay open until
     /// all is in it.
     fn finish(&self, different: &[(Vec<u8>, Is)]) {
+        for (place, attrs) in &self.files {
+            disk::set_permissions(place, attrs);
+        }
         let restored = different.iter().map(|(p, _)| p);
         let mut folders: BTreeSet<&Vec<u8>> = self.touched.keys().collect();
         folders.extend(restored.filter(|p| self.then[*p].0.kind == Kind::Folder));
@@ -2942,48 +2968,45 @@ impl Hand<'_> {
             // Its time is of the names in it. Where newer ones are, the time
             // it had goes with them.
             let names = fs::read_dir(&place).into_iter().flatten().flatten();
-            let names: BTreeSet<Vec<u8>> = names.map(|e| e.file_name().into_vec()).collect();
+            let names: BTreeSet<Vec<u8>> = names.map(|e| disk::bytes(&e.file_name())).collect();
             let same = |own: &Folder| own.items.iter().map(|i| &i.name).eq(&names);
             let time = match (was, stood) {
                 (Some(own), _) if same(own) => Some(own.facts.mtime),
-                (_, Some(stood)) if self.now.contains_key(path) || path.is_empty() => {
-                    Some(stood.mtime)
-                }
+                (_, Some(stood)) if self.now.contains_key(path) => Some(stood.mtime),
                 _ => None,
             };
-            let _ = set_mode(&place, mode);
             if let Some(time) = time {
-                set_mtime(&place, time);
+                disk::set_mtime(&place, time);
+            }
+            let _ = disk::set_mode(&place, mode);
+            let stood = self.now.get(path).and_then(|(_, f)| *f);
+            if let Some(own) = own.filter(|_| chosen).or(stood) {
+                disk::set_permissions(&place, &own.attrs);
             }
         }
     }
-}
-
-/// Take a folder away with all that is in it, whatever its modes.
-fn take_away(dir: &Path) -> io::Result<()> {
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        set_mode(&dir, 0o700)?;
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                stack.push(entry.path());
-            }
-        }
-    }
-    fs::remove_dir_all(dir)
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use super::disk::c_path;
+    #[cfg(unix)]
+    use super::disk::clock;
+    use super::disk::{set_mode, set_mtime, shows_late};
     use super::*;
     use crate::testutil::TempTree;
+    use on::*;
+
+    /// What the tests do and see with each system's own means.
+    #[cfg(unix)]
+    #[path = "unix.rs"]
+    pub(super) mod on;
+    #[cfg(windows)]
+    #[path = "windows.rs"]
+    pub(super) mod on;
 
     thread_local! {
-        /// Take the disk for one with another machine's clock.
-        pub(super) static OTHERS_CLOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        /// Take it for one that shows a write only when it is over.
-        pub(super) static SHOWS_LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// What is done to the project before each further look at it.
         pub(super) static BETWEEN_LOOKS: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
             const { std::cell::RefCell::new(None) };
@@ -3002,8 +3025,9 @@ mod tests {
             Place { tree }
         }
 
+        /// As the system names it, which is how the program does.
         fn root(&self) -> PathBuf {
-            self.tree.path().join("p")
+            real(&self.tree.path().join("p"))
         }
 
         fn store(&self) -> PathBuf {
@@ -3055,114 +3079,14 @@ mod tests {
         }
     }
 
-    fn open_all(dir: &Path) {
-        let _ = set_mode(dir, 0o700);
-        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                open_all(&entry.path());
-            }
-        }
-    }
-
-    fn root_user() -> bool {
-        unsafe { libc::geteuid() == 0 }
-    }
+    // ---- a random project, damaged at random ----
 
     /// Everything a project is, seen without any of the code above: what is
     /// in every file, its mode, its time, its attributes, and which names
     /// are one file.
     type Seen = BTreeMap<PathBuf, String>;
 
-    fn seen(root: &Path) -> Seen {
-        let (mut out, mut names) = (Seen::new(), HashMap::<u64, Vec<PathBuf>>::new());
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            for entry in fs::read_dir(&dir).expect("a folder of the project") {
-                let path = entry.unwrap().path();
-                let m = fs::symlink_metadata(&path).unwrap();
-                let rel = path.strip_prefix(root).unwrap().to_path_buf();
-                let time = (m.mtime(), m.mtime_nsec());
-                let mode = m.mode() & 0o7777;
-                let told = if m.is_symlink() {
-                    format!("link to {:?} {time:?}", fs::read_link(&path).unwrap())
-                } else if m.is_dir() {
-                    stack.push(path.clone());
-                    format!("folder {mode:o}")
-                } else if m.is_file() {
-                    if m.nlink() > 1 {
-                        names.entry(m.ino()).or_default().push(rel.clone());
-                    }
-                    let tag = attr(&path);
-                    format!("file {mode:o} {time:?} {tag:?} {:?}", fs::read(&path).ok())
-                } else {
-                    format!("other {mode:o}")
-                };
-                out.insert(rel, told);
-            }
-        }
-        for mut one in names.into_values().filter(|n| n.len() > 1) {
-            one.sort();
-            for name in &one {
-                out.get_mut(name)
-                    .unwrap()
-                    .push_str(&format!(" one of {one:?}"));
-            }
-        }
-        out
-    }
-
-    const TAG: &std::ffi::CStr = c"user.tag";
-
-    fn attr(path: &Path) -> Option<Vec<u8>> {
-        let mut value = vec![0u8; 64];
-        let n = unsafe {
-            #[cfg(target_os = "macos")]
-            let n = libc::getxattr(
-                c_path(path).as_ptr(),
-                TAG.as_ptr(),
-                value.as_mut_ptr().cast(),
-                64,
-                0,
-                0,
-            );
-            #[cfg(not(target_os = "macos"))]
-            let n = libc::getxattr(
-                c_path(path).as_ptr(),
-                TAG.as_ptr(),
-                value.as_mut_ptr().cast(),
-                64,
-            );
-            n
-        };
-        value.truncate(usize::try_from(n).ok()?);
-        Some(value)
-    }
-
-    fn set_tag(path: &Path, value: &[u8]) {
-        unsafe {
-            #[cfg(target_os = "macos")]
-            libc::setxattr(
-                c_path(path).as_ptr(),
-                TAG.as_ptr(),
-                value.as_ptr().cast(),
-                value.len(),
-                0,
-                0,
-            );
-            #[cfg(not(target_os = "macos"))]
-            libc::setxattr(
-                c_path(path).as_ptr(),
-                TAG.as_ptr(),
-                value.as_ptr().cast(),
-                value.len(),
-                0,
-            );
-        }
-    }
-
-    // ---- a random project, damaged at random ----
-
-    struct Dice(u64);
+    pub(super) struct Dice(u64);
 
     impl Dice {
         fn roll(&mut self, sides: usize) -> usize {
@@ -3179,33 +3103,6 @@ mod tests {
         fn of<'a, T>(&mut self, from: &'a [T]) -> &'a T {
             let n = self.roll(from.len());
             &from[n]
-        }
-
-        fn name(&mut self) -> std::ffi::OsString {
-            const NAMES: [&str; 13] = [
-                "a",
-                "b",
-                "c",
-                "notes.md",
-                "x y",
-                "-rf",
-                "new\nline",
-                "\u{fc}\u{2603}",
-                "tab\t",
-                "q'\"",
-                "back\\slash",
-                "$HOME",
-                ".hid",
-            ];
-            let mut name = self.of(&NAMES).as_bytes().to_vec();
-            if self.one_in(3) {
-                name.extend(self.roll(9).to_string().bytes());
-            }
-            // macOS takes no name that is not UTF-8.
-            if cfg!(target_os = "linux") && self.one_in(20) {
-                name.extend([0xff, 0xfe]);
-            }
-            std::ffi::OsString::from_vec(name)
         }
 
         fn content(&mut self) -> Vec<u8> {
@@ -3244,192 +3141,39 @@ mod tests {
         fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
     }
 
-    fn mode_of(path: &Path) -> u32 {
-        fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    /// So many random projects, each by its number. `TERMAXA_TEST_SECONDS`
+    /// goes on for as long instead, and `TERMAXA_TEST_SEED` starts elsewhere.
+    fn seeds(so_many: u64) -> impl Iterator<Item = u64> {
+        let number = |name: &str| std::env::var(name).ok()?.parse::<u64>().ok();
+        let first = number("TERMAXA_TEST_SEED").unwrap_or(1);
+        let end = number("TERMAXA_TEST_SECONDS").map(|s| Instant::now() + Duration::from_secs(s));
+        let more = move |seed: &u64| match end {
+            Some(end) => Instant::now() < end,
+            None => *seed < first + so_many,
+        };
+        (first..).take_while(more)
     }
 
-    fn open_up(path: &Path) {
-        let dir = path.parent().unwrap();
-        set_mode(dir, mode_of(dir) | 0o700).unwrap();
-    }
-
-    fn remove(path: &Path) {
-        open_up(path);
-        if is_folder(path) {
-            open_all(path);
-            fs::remove_dir_all(path).unwrap();
-        } else {
-            fs::remove_file(path).unwrap();
-        }
-    }
-
-    fn make(dice: &mut Dice, root: &Path) {
-        let mut dirs: Vec<PathBuf> = all(root).into_iter().filter(|p| is_folder(p)).collect();
-        dirs.push(root.to_path_buf());
-        let path = dice.of(&dirs).join(dice.name());
-        open_up(&path);
-        if fs::symlink_metadata(&path).is_ok() {
-            return;
-        }
-        match dice.roll(100) {
-            0..=61 => {
-                fs::write(&path, dice.content()).unwrap();
-                set_mode(
-                    &path,
-                    *dice.of(&[0o644, 0o644, 0o600, 0o755, 0o444, 0o400, 0o664]),
-                )
-                .unwrap();
-                if dice.one_in(5) {
-                    let secs = 1_000_000_000 + dice.roll(700_000_000) as i64;
-                    set_mtime(&path, Time(secs, dice.roll(1_000_000_000) as u32));
-                }
-                if dice.one_in(10) {
-                    set_tag(&path, &dice.0.to_le_bytes());
-                }
-            }
-            62..=77 => fs::create_dir(&path).unwrap(),
-            78..=91 => {
-                let outside = root.parent().unwrap().join("outside");
-                let to = [
-                    PathBuf::from("a"),
-                    PathBuf::from("../b"),
-                    PathBuf::from("nowhere"),
-                    outside.join("o.txt"),
-                    outside,
-                    PathBuf::from("."),
-                ];
-                std::os::unix::fs::symlink(dice.of(&to), &path).unwrap();
-            }
-            92..=96 => {
-                let files: Vec<PathBuf> = all(root).into_iter().filter(|p| is_file(p)).collect();
-                if !files.is_empty() {
-                    fs::hard_link(dice.of(&files), &path).unwrap();
-                }
-            }
-            _ => {
-                unsafe { libc::mkfifo(c_path(&path).as_ptr(), 0o644) };
-            }
-        }
-    }
-
-    fn damage(dice: &mut Dice, root: &Path) {
-        let things = all(root);
-        if things.is_empty() {
-            return make(dice, root);
-        }
-        let files: Vec<PathBuf> = things.iter().filter(|p| is_file(p)).cloned().collect();
-        let path = dice.of(&things).clone();
-        let outside = root.parent().unwrap().join("outside");
-        match dice.roll(18) {
-            0..=2 => remove(&path),
-            3 => make(dice, root),
-            4 => {
-                let mut dirs: Vec<&PathBuf> = things.iter().filter(|p| is_folder(p)).collect();
-                let top = root.to_path_buf();
-                dirs.push(&top);
-                let dir = (*dice.of(&dirs)).clone();
-                set_mode(&dir, mode_of(&dir) | 0o700).unwrap();
-                for entry in fs::read_dir(&dir).unwrap().flatten().collect::<Vec<_>>() {
-                    remove(&entry.path());
-                }
-            }
-            5 => {
-                remove(&path);
-                open_up(&path);
-                match dice.roll(4) {
-                    0 => fs::write(&path, dice.content()).unwrap(),
-                    1 => fs::create_dir(&path).unwrap(),
-                    2 => std::os::unix::fs::symlink(&outside, &path).unwrap(),
-                    _ => std::os::unix::fs::symlink(outside.join("o.txt"), &path).unwrap(),
-                }
-            }
-            6 => {
-                let to = dice.of(&things).clone();
-                if to != path && !to.starts_with(&path) && !path.starts_with(&to) {
-                    if is_folder(&path) {
-                        remove(&to);
-                    }
-                    if !is_folder(&to) {
-                        open_up(&path);
-                        open_up(&to);
-                        fs::rename(&path, &to).unwrap();
-                    }
-                }
-            }
-            7 if is_folder(&path) => {
-                set_mode(&path, *dice.of(&[0o700, 0o755, 0o555, 0o500, 0o2775])).unwrap();
-            }
-            17 => {
-                // The same name in other capitals.
-                let mut name = path.file_name().unwrap().to_os_string().into_vec();
-                for b in &mut name {
-                    *b = match b.is_ascii_lowercase() {
-                        true => b.to_ascii_uppercase(),
-                        false => b.to_ascii_lowercase(),
-                    };
-                }
-                let to = path.with_file_name(std::ffi::OsString::from_vec(name));
-                let ino = |path: &Path| fs::symlink_metadata(path).map(|m| m.ino()).ok();
-                if to != path && ino(&to).is_none_or(|there| Some(there) == ino(&path)) {
-                    open_up(&path);
-                    fs::rename(&path, &to).unwrap();
-                }
-            }
-            n if !files.is_empty() => {
-                let path = dice.of(&files).clone();
-                let m = fs::symlink_metadata(&path).unwrap();
-                let old = fs::read(&path).unwrap_or_default();
-                set_mode(&path, mode_of(&path) | 0o600).unwrap();
-                let other = |dice: &mut Dice| -> Vec<u8> {
-                    (0..old.len()).map(|_| dice.roll(256) as u8).collect()
-                };
-                match n {
-                    7..=9 => fs::write(&path, dice.content()).unwrap(),
-                    10 => {
-                        let mut to = fs::OpenOptions::new().append(true).open(&path).unwrap();
-                        to.write_all(b"more\n").unwrap();
-                    }
-                    11 => fs::write(&path, other(dice)).unwrap(),
-                    12..=13 => {
-                        // As large as it was, with its time put back.
-                        fs::write(&path, other(dice)).unwrap();
-                        set_mtime(&path, Time(m.mtime(), m.mtime_nsec() as u32));
-                    }
-                    14 => {
-                        let to = fs::OpenOptions::new().write(true).open(&path).unwrap();
-                        to.set_len(old.len() as u64 / 2).unwrap();
-                    }
-                    15 => set_tag(&path, &dice.0.to_le_bytes()),
-                    _ => {
-                        // Another file, with the same in it.
-                        open_up(&path);
-                        let mut name = path.clone().into_os_string();
-                        name.push(".tmp");
-                        fs::write(&name, &old).unwrap();
-                        fs::rename(&name, &path).unwrap();
-                    }
-                }
-                if !dice.one_in(5) {
-                    set_mode(&path, m.mode() & 0o7777).unwrap();
-                }
-            }
-            _ => {}
-        }
+    /// What is not in `now` as it is in `then`, the first few of it.
+    fn differs(then: &Seen, now: &Seen) -> String {
+        let cut = |s: &String| s.chars().take(300).collect::<String>();
+        let other = then
+            .iter()
+            .filter(|(path, was)| now.get(*path) != Some(was));
+        let told = other.map(|(path, was)| {
+            let is = now.get(path).map(cut);
+            format!("\n{path:?}\nwas {}\nis  {is:?}", cut(was))
+        });
+        told.take(4).collect()
     }
 
     /// Random projects of awkward things, copied, damaged at random, and put
     /// back as they were at a moment picked at random: everything there was
     /// then is there again exactly, and nothing outside the project moved.
-    /// `TERMAXA_TEST_SECONDS` runs it for longer, `TERMAXA_TEST_SEED` from
-    /// another start.
     #[test]
     fn a_damaged_project_comes_back_exactly() {
-        let number = |name: &str| std::env::var(name).ok()?.parse::<u64>().ok();
-        let first = number("TERMAXA_TEST_SEED").unwrap_or(1);
-        let end = number("TERMAXA_TEST_SECONDS").map(|s| Instant::now() + Duration::from_secs(s));
         let (mut restores, mut things, mut project) = (0, 0, 0);
-        while end.map_or(project < 120, |end| Instant::now() < end) {
-            let seed = first + project;
+        for seed in seeds(if cfg!(windows) { 40 } else { 120 }) {
             project += 1;
             let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
             let place = Place::new();
@@ -3454,22 +3198,13 @@ mod tests {
             }
             for _ in 0..1 + dice.roll(3) {
                 let (id, then) = dice.of(&kept);
-                if let Err(e) = place.back(id) {
-                    panic!("seed {seed}: {e}");
-                }
-                restores += 1;
-                let now = seen(&root);
-                for (path, was) in then {
-                    things += 1;
-                    let is = now.get(path);
-                    let cut = |s: &String| s.chars().take(160).collect::<String>();
-                    assert!(
-                        is == Some(was),
-                        "seed {seed}: {path:?}\nwas {}\nis  {:?}",
-                        cut(was),
-                        is.map(cut)
-                    );
-                }
+                let done = place.back(id).err();
+                let now = differs(then, &seen(&root));
+                assert!(
+                    done.is_none() && now.is_empty(),
+                    "seed {seed}: {done:?}{now}"
+                );
+                (restores, things) = (restores + 1, things + then.len());
                 let still = seen(&place.tree.path().join("outside"));
                 assert!(
                     still == outside,
@@ -3481,6 +3216,156 @@ mod tests {
             }
         }
         eprintln!("{project} projects, {restores} restores, {things} things compared, no failure");
+    }
+
+    /// What is known of a project, but for the times of its folders.
+    fn says(folders: &[Folder]) -> Vec<String> {
+        let each = folders.iter().map(|f| {
+            let items = f.items.iter().map(|i| {
+                let mut facts = (i.kind != Kind::Folder).then_some(i.facts);
+                if cfg!(windows) && i.facts.size == 0 {
+                    // It may move with nothing written down (`seen`).
+                    facts.iter_mut().for_each(|f| f.mtime = Time::default());
+                }
+                (shown(&i.name), i.kind, facts, shown(&i.to))
+            });
+            let items: Vec<_> = items.collect();
+            let (path, mode) = (shown(&f.path), f.facts.mode);
+            format!("{path} {mode:o} {:?} {items:?}", f.attrs)
+        });
+        each.collect()
+    }
+
+    /// Where the disk keeps a record of its changes, only what that names is
+    /// looked at again, and looking through all of the project finds nothing
+    /// that is not so.
+    #[test]
+    fn what_was_written_down_is_all_there_is_to_look_at() {
+        let (mut changed, mut project) = (0, 0);
+        for seed in seeds(if cfg!(windows) { 15 } else { 40 }) {
+            project += 1;
+            let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let place = Place::new();
+            let (root, store) = (place.root(), place.store());
+            for _ in 0..dice.roll(40) {
+                make(&mut dice, &root);
+            }
+            keeps_a_record(true);
+            let mut kept = vec![(place.whole(), seen(&root))];
+            for _ in 0..5 {
+                changed += written_down(&root, || {
+                    for _ in 0..dice.roll(4) {
+                        damage(&mut dice, &root);
+                    }
+                }) as usize;
+                kept.push((place.whole(), seen(&root)));
+                let now = Store::open(&store, None).unwrap().index(&root).unwrap();
+                let all = look(&how(&root, &store, None), &now.folders, None).unwrap();
+                assert_eq!(says(&now.folders), says(&all.folders), "seed {seed}");
+            }
+            keeps_a_record(false);
+            for (id, then) in kept.iter().rev() {
+                let done = place.back(id).err();
+                let now = differs(then, &seen(&root));
+                assert!(
+                    done.is_none() && now.is_empty(),
+                    "seed {seed}: {done:?}{now}"
+                );
+            }
+        }
+        assert!(changed > 30, "{changed}");
+        eprintln!("{project} projects, {changed} times something was written down");
+    }
+
+    /// A file may have names in several folders, and what is done to one of
+    /// them may be written down as done in the folder of another.
+    #[test]
+    fn every_name_of_a_file_is_seen() {
+        for record in [true, false] {
+            keeps_a_record(record);
+            let place = Place::new();
+            let root = place.root();
+            place.file("a/x", "one");
+            for dir in ["a", "b", "c", "d"] {
+                place.file(&format!("{dir}/other"), dir);
+            }
+            let outside = place.tree.file("outside/z", "from outside");
+            let in_it = |name: &str| root.join(name);
+            type Step<'a> = (&'a str, &'a dyn Fn());
+            let steps: [Step; 8] = [
+                ("one more name", &|| {
+                    fs::hard_link(in_it("a/x"), in_it("b/y")).unwrap()
+                }),
+                ("it moves", &|| {
+                    fs::rename(in_it("b/y"), in_it("c/y")).unwrap()
+                }),
+                ("the first goes", &|| fs::remove_file(in_it("a/x")).unwrap()),
+                ("the other moves", &|| {
+                    fs::rename(in_it("c/y"), in_it("d/y")).unwrap()
+                }),
+                ("a name of a file outside", &|| {
+                    fs::hard_link(&outside, in_it("a/z")).unwrap()
+                }),
+                ("that moves", &|| {
+                    fs::rename(in_it("a/z"), in_it("b/z")).unwrap()
+                }),
+                ("it is written to from outside", &|| {
+                    fs::write(&outside, "changed").unwrap()
+                }),
+                ("that goes", &|| fs::remove_file(in_it("b/z")).unwrap()),
+            ];
+            let mut last = place.whole();
+            for (what, step) in steps {
+                match record {
+                    true => drop(written_down(&root, step)),
+                    false => step(),
+                }
+                let id = place.whole();
+                assert_ne!(id, last, "{what}: not seen");
+                let before = seen(&root);
+                let store = Store::open(&place.store(), None).unwrap();
+                let folders = store.folders(&store.moment(&id).unwrap()).unwrap();
+                let has: Vec<PathBuf> = things(&folders).keys().map(|p| disk::path(p)).collect();
+                let is: Vec<PathBuf> = before.keys().cloned().collect();
+                assert_eq!(BTreeSet::from_iter(has), BTreeSet::from_iter(is), "{what}");
+                last = id;
+            }
+            // What a restore does is in no record that is only imitated.
+            keeps_a_record(false);
+            let before = seen(&root);
+            for dir in ["a", "b", "c", "d"] {
+                fs::remove_dir_all(in_it(dir)).unwrap();
+            }
+            place.back(&last).unwrap();
+            assert_eq!(seen(&root), before);
+        }
+    }
+
+    /// Two folders change places. What is in them is as it was, and nothing
+    /// is written down of that, but it is in the other one now.
+    #[test]
+    fn folders_that_change_places_are_not_mixed_up() {
+        let place = Place::new();
+        let root = place.root();
+        for side in ["a", "b"] {
+            for name in ["x/y/deep.txt", "x/other.txt", "top.txt"] {
+                place.file(&format!("{side}/{name}"), &format!("{side}'s {name}"));
+            }
+        }
+        keeps_a_record(true);
+        let first = (place.whole(), seen(&root));
+        written_down(&root, || {
+            for (from, to) in [("a", "c"), ("b", "a"), ("c", "b")] {
+                fs::rename(root.join(from), root.join(to)).unwrap();
+            }
+        });
+        let second = (place.whole(), seen(&root));
+        assert_ne!(first, second);
+        keeps_a_record(false);
+        for (id, was) in [first, second] {
+            place.back(&id).unwrap();
+            assert_eq!(seen(&root), was);
+        }
     }
 
     /// What is in the store, added up from the disk.
@@ -3520,10 +3405,12 @@ mod tests {
         }
         let start = Instant::now();
         let mut tries = 0;
+        // Opening a file takes ten times as long on Windows.
+        let little = Duration::from_millis(if cfg!(windows) { 300 } else { 60 });
         let copy = loop {
             tries += 1;
             assert!(tries < 400, "it never got to the end");
-            match place.take_until(Some(Instant::now() + Duration::from_millis(60))) {
+            match place.take_until(Some(Instant::now() + little)) {
                 Ok(copy) if copy.lacks.is_none() => break copy,
                 Ok(_) => {}
                 Err(why) => assert_eq!(why, Why::First, "after {:?}", start.elapsed()),
@@ -3544,6 +3431,29 @@ mod tests {
         }
         let copy = place.take();
         assert_eq!((copy.lacks, copy.stored), (None, on_disk(&place.store())));
+    }
+
+    /// Nor is a command kept waiting for a look through the project that has
+    /// always taken longer than it waits.
+    #[test]
+    fn a_project_that_takes_too_long_is_not_waited_for() {
+        keeps_a_record(false);
+        let place = Place::new();
+        place.file("a.txt", "one");
+        let id = place.whole();
+        {
+            let mut store = Store::open(&place.store(), None).unwrap();
+            let mut index = store.index(&place.root()).unwrap();
+            index.asking = 60_000;
+            store.write_index(&mut index).unwrap();
+        }
+        let within = |secs| Some(Instant::now() + Duration::from_secs(secs));
+        let (start, none) = (Instant::now(), Why::Time { files: 0, bytes: 0 });
+        assert_eq!(place.take_until(within(30)).unwrap_err(), none);
+        assert!(start.elapsed() < Duration::from_secs(10));
+        // One that nothing waits for sees how long it takes now.
+        assert_eq!(place.whole(), id);
+        assert_eq!(place.take_until(within(30)).unwrap().id, id);
     }
 
     /// Written over with as many bytes and its time put back, a file looks
@@ -3585,8 +3495,11 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let done = AtomicBool::new(false);
         let (mut whole, mut others) = (0, 0);
-        // Three seconds, and on a machine with much else to do for as long
-        // as it takes to have some, with longer and longer rests.
+        // Three seconds, or `TERMAXA_TEST_SECONDS`, and on a machine with much
+        // else to do for as long as it takes to have some, with longer and
+        // longer rests. A new file costs far more on Windows.
+        let long = std::env::var("TERMAXA_TEST_SECONDS").ok();
+        let long = long.and_then(|s| s.parse().ok()).unwrap_or(3);
         let start = Instant::now();
         std::thread::scope(|scope| {
             let _ends = Ends(&done);
@@ -3598,10 +3511,11 @@ mod tests {
                         mover(n);
                     }
                     let longer = 1 + start.elapsed().as_secs() / 10;
+                    let longer = longer * if cfg!(windows) { 4 } else { 1 };
                     std::thread::sleep(Duration::from_millis(rest(n) * longer));
                 }
             });
-            let some = |whole| start.elapsed().as_secs() < if whole < 9 { 90 } else { 3 };
+            let some = |whole| start.elapsed().as_secs() < if whole < 9 { 180 } else { long };
             while some(whole) {
                 let copy = place.take();
                 if copy.lacks.is_some() {
@@ -3622,7 +3536,7 @@ mod tests {
                 check(&files.map(|(name, sum)| (shown(&name), text(sum))).collect());
             }
         });
-        println!("{whole} whole copies, {others} others");
+        println!("{whole} whole copies, {others} others{}", refused());
         assert!(whole > 8, "only {whole} whole copies, {others} others");
     }
 
@@ -3642,13 +3556,13 @@ mod tests {
         let write = |name: &str, n: u64| {
             let tmp = root.join(format!("{name}.new"));
             fs::write(&tmp, n.to_string()).unwrap();
-            fs::rename(&tmp, root.join(name)).unwrap();
+            give_the_name(&tmp, &root.join(name));
         };
         let mover = |n: u64| {
-            fs::rename(root.join("a/token"), root.join("z/token")).unwrap();
+            give_the_name(&root.join("a/token"), &root.join("z/token"));
             write("a/first", n);
             write("z/second", n);
-            fs::rename(root.join("z/token"), root.join("a/token")).unwrap();
+            give_the_name(&root.join("z/token"), &root.join("a/token"));
         };
         while_it_moves(
             &place,
@@ -3671,6 +3585,7 @@ mod tests {
     /// does not show in what the disk says of it, and a write shows there
     /// before it shows in the file, or when it is over (`shows_late`).
     #[test]
+    #[cfg(unix)]
     fn a_disk_says_what_changed() {
         use std::os::unix::fs::FileExt;
         let place = Place::new();
@@ -3772,7 +3687,6 @@ mod tests {
     /// A file written to in one long call, over and over, with a rest between.
     #[test]
     fn a_write_that_goes_on_is_not_copied_half() {
-        use std::os::unix::fs::FileExt;
         let place = Place::new();
         let sizes = [300 << 10, 2 << 20, 12 << 20];
         let files = sizes.map(|size| {
@@ -3786,7 +3700,7 @@ mod tests {
                 n += 1;
                 let at = n % sizes.len();
                 let all = vec![b'a' + (n % 26) as u8; sizes[at]];
-                files[at].write_all_at(&all, 0).unwrap();
+                write_at(&files[at], &all, 0);
                 std::thread::sleep(Duration::from_millis(n as u64 * 37 % 260));
             }
         });
@@ -3802,15 +3716,15 @@ mod tests {
         let folder = Folder {
             path: Vec::new(),
             facts: Facts::default(),
-            attrs: Vec::new(),
+            attrs: Attrs::default(),
             items: vec![Item {
                 name: b"f".to_vec(),
                 kind: Kind::File,
-                facts: Facts::of(&fs::symlink_metadata(&path).unwrap()),
+                facts: super::disk::ask(&path).unwrap().1,
                 held: Held::Yes(Sure::Yes),
                 sum: hash(&fs::read(&path).unwrap()),
                 to: Vec::new(),
-                attrs: Vec::new(),
+                attrs: Attrs::default(),
             }],
             up: None,
         };
@@ -3838,6 +3752,7 @@ mod tests {
     /// large file twice: here its bytes change through memory, which moves
     /// its time once and then not for a while.
     #[test]
+    #[cfg(unix)]
     fn a_large_file_is_read_twice_where_a_write_shows_late() {
         SHOWS_LATE.set(true);
         let place = Place::new();
@@ -3919,24 +3834,30 @@ mod tests {
     /// drive under WSL. What tells there is that two looks find the same.
     #[test]
     fn a_disk_with_another_clock_is_looked_at_twice() {
-        OTHERS_CLOCK.set(true);
+        another_clock();
         let place = Place::new();
         place.file("a.txt", "one");
         let closed = place.file("closed", "a key");
         let before = seen(&place.root());
+        let looks = std::rc::Rc::new(std::cell::Cell::new(1));
+        let count = looks.clone();
+        BETWEEN_LOOKS.set(Some(Box::new(move || count.set(count.get() + 1))));
         let first = place.whole();
+        assert!(looks.replace(1) >= 2);
         assert_eq!(place.whole(), first);
+        assert_eq!(looks.replace(1), 1, "the last copy's look was the other");
         place.file("a.txt", "two");
         place.file("d/new", "");
         let second = place.whole();
         assert_ne!(first, second);
+        assert!(looks.replace(1) >= 2);
         if !root_user() {
             // One that cannot be read is no change each time.
-            set_mode(&closed, 0o000).unwrap();
-            let lacks = "without closed (permission denied)";
-            assert_eq!(place.take().lacks.as_deref(), Some(lacks));
-            assert_eq!(place.take().lacks.as_deref(), Some(lacks));
-            set_mode(&closed, 0o644).unwrap();
+            let kept = Kept::from_reading(&closed);
+            let lacks = format!("without closed ({})", unread());
+            assert_eq!(place.take().lacks.as_ref(), Some(&lacks));
+            assert_eq!(place.take().lacks.as_ref(), Some(&lacks));
+            drop(kept);
         }
         place.back(&first).unwrap();
         fs::remove_dir_all(place.root().join("d")).unwrap();
@@ -3979,6 +3900,11 @@ mod tests {
         place.file("z/second", "0");
         let (root, store) = (place.root(), place.store());
         let (tick, _) = clock(&root);
+        // Not cut to nothing first: it would have been that for a moment too.
+        let write = |name: &str, n: u8| {
+            let file = fs::OpenOptions::new().write(true).open(root.join(name));
+            file.unwrap().write_all(&[b'0' + n]).unwrap();
+        };
         let take = || {
             let how = How {
                 rest: Duration::ZERO,
@@ -4003,8 +3929,8 @@ mod tests {
                 scope.spawn(|| {
                     let mut event = [0; 4096];
                     assert!((&watch).read(&mut event).unwrap() > 0);
-                    fs::write(root.join("a/first"), n.to_string()).unwrap();
-                    fs::write(root.join("z/second"), n.to_string()).unwrap();
+                    write("a/first", n);
+                    write("z/second", n);
                 });
                 take()
             });
@@ -4023,6 +3949,7 @@ mod tests {
     /// The new file is there before the old one goes, so one of the two
     /// always is. The old one goes while its folder is being listed.
     #[test]
+    #[cfg(unix)]
     fn a_folder_that_changes_while_it_is_listed_is_not_quiet() {
         let place = Place::new();
         place.tree.dir("p/a");
@@ -4038,7 +3965,7 @@ mod tests {
             fs::write(root.join(format!("a/old{n}")), "x").unwrap();
             fs::remove_file(root.join(format!("b/old{n}"))).unwrap();
         };
-        let once = || look(&how(&root, &store, None), &[]).unwrap();
+        let once = || look(&how(&root, &store, None), &[], None).unwrap();
         changed_meanwhile(once, change, |start, look| {
             if !ours || look.latest.plus(tick) >= start {
                 return !ours;
@@ -4057,7 +3984,6 @@ mod tests {
     /// facts were taken: they carry the time that began (the next test).
     #[test]
     fn a_file_that_changes_while_it_is_read_is_not_kept() {
-        use std::os::unix::fs::FileExt;
         // One that is read at once, and one that is read in pieces.
         for size in [PIECE - 1, 3 * PIECE] {
             let place = Place::new();
@@ -4065,22 +3991,25 @@ mod tests {
             let path = place.root().join("a.bin");
             fs::write(&path, text(199)).unwrap();
             let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
-            let (tick, ours) = clock(&place.root());
+            let root = place.root();
             let store = std::cell::RefCell::new(Store::open(&place.store(), None).unwrap());
             let once = || {
-                let facts = Facts::of(&fs::metadata(&path).unwrap());
+                let facts = super::disk::ask(&path).unwrap().1;
                 let got = store.borrow_mut().keep(&path, &facts).unwrap();
                 (facts.ctime, got)
             };
             let whole: HashSet<Sum> = (0..200).map(|n| hash(&text(n))).collect();
-            let change = |n| file.write_all_at(&text(n), 0).unwrap();
-            changed_meanwhile(once, change, |start, (began, got)| match got {
-                _ if !ours || began.plus(tick) >= start => !ours,
-                Got::Kept { sum, .. } => {
-                    assert!(whole.contains(&sum), "two of them in one");
-                    false
+            let change = |n| write_at(&file, &text(n), 0);
+            changed_meanwhile(once, change, |start, (began, got)| {
+                match (rested(&root, began, start), got) {
+                    (None, _) => true,
+                    (Some(false), _) => false,
+                    (_, Got::Kept { sum, .. }) => {
+                        assert!(whole.contains(&sum), "two of them in one");
+                        false
+                    }
+                    _ => true,
                 }
-                _ => true,
             });
         }
     }
@@ -4096,13 +4025,13 @@ mod tests {
 
     /// The same on a disk that shows a write late, as a Mac's does.
     #[test]
+    #[cfg(unix)]
     fn a_file_written_over_is_of_one_moment_where_a_write_shows_late() {
         SHOWS_LATE.set(true);
         written_over_is_of_one_moment();
     }
 
     fn written_over_is_of_one_moment() {
-        use std::os::unix::fs::FileExt;
         let place = Place::new();
         for i in 0..40 {
             place.file(&format!("m{}/f{i}", i % 3), "a file between the others");
@@ -4111,7 +4040,7 @@ mod tests {
         let path = place.root().join("n.bin");
         fs::write(&path, text(0)).unwrap();
         let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
-        let mover = |n| file.write_all_at(&text(n), 0).unwrap();
+        let mover = |n| write_at(&file, &text(n), 0);
         // Where a write shows late, a look at a file this large takes ten
         // times as long.
         let late = shows_late();
@@ -4163,7 +4092,7 @@ mod tests {
     #[test]
     fn a_file_that_never_stands_still_is_kept_once() {
         // With another clock nothing is at rest for the time it carries.
-        OTHERS_CLOCK.set(true);
+        another_clock();
         let place = Place::new();
         place.file("other", "at rest");
         let path = place.file("log", "");
@@ -4190,15 +4119,18 @@ mod tests {
         let copy = take(&how(1 << 30)).unwrap();
         assert_eq!((copy.new_files, looks.get()), (2, LOOKS as u64));
         // One more is an eighth of what all may take.
+        write(1_000_001);
         let copy = take(&how(copy.stored + 5 * size)).unwrap();
         assert_eq!((copy.new_files, copy.new_bytes), (1, size));
         assert_eq!(looks.get(), LOOKS as u64 + 1);
-        // There is no room for one more.
-        let copy = take(&how(copy.stored + size / 2)).unwrap();
-        assert_eq!((copy.new_files, copy.new_bytes), (0, 0));
+        // There is room for one more and not for two.
+        write(1_000_002);
+        let copy = take(&how(copy.stored + size + size / 2)).unwrap();
+        assert_eq!((copy.new_files, copy.new_bytes), (1, size));
         assert_eq!(looks.get(), LOOKS as u64 + 2);
         // The time is over when a further look has written its version, and
         // is not yet sure of it. On a slow machine it is over sooner.
+        #[cfg(unix)]
         SHOWS_LATE.set(true);
         for n in 1..6 {
             let until = Instant::now() + Duration::from_millis(150);
@@ -4225,14 +4157,13 @@ mod tests {
     /// to an end as well.
     #[test]
     fn a_file_that_changes_all_the_time_is_not_read_for_ever() {
-        use std::os::unix::fs::FileExt;
         use std::sync::atomic::{AtomicBool, Ordering};
         let place = Place::new();
         let file = fs::File::create(place.root().join("log")).unwrap();
         let size = 2 * PIECE;
         let write = |n: u64| {
             let all = n.to_le_bytes().repeat(size / 8);
-            file.write_all_at(&all, 0).unwrap()
+            write_at(&file, &all, 0)
         };
         write(0);
         let done = AtomicBool::new(false);
@@ -4260,8 +4191,9 @@ mod tests {
     /// when the file has gone on to something else in the next look.
     #[test]
     fn what_an_older_copy_lost_is_not_let_go() {
-        // With another clock there is always a further look.
-        OTHERS_CLOCK.set(true);
+        // With another clock there is a further look whenever something is
+        // new.
+        another_clock();
         let place = Place::new();
         let path = place.file("f", "one");
         let id = place.whole();
@@ -4271,6 +4203,7 @@ mod tests {
         };
         open_all(&place.store());
         fs::remove_file(&object).unwrap();
+        place.file("new", "");
         between_looks(move |n| {
             if n == 1 {
                 fs::write(&path, "two").unwrap();
@@ -4284,6 +4217,7 @@ mod tests {
 
     /// A file still being written carries the time that began.
     #[test]
+    #[cfg(unix)]
     fn a_large_file_rests_for_longer() {
         let place = Place::new();
         let (root, store) = (place.root(), place.store());
@@ -4307,7 +4241,7 @@ mod tests {
         let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.set_len(large).unwrap();
         let began = Facts::of(&fs::metadata(&path).unwrap()).ctime;
-        let seen = look(&how, &[]).unwrap();
+        let seen = look(&how, &[], None).unwrap();
         assert_eq!(seen.latest, began.plus(writing(large)));
     }
 
@@ -4332,36 +4266,55 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap()[0], b'1');
         place.back(&second).unwrap();
         assert_eq!(fs::read(&path).unwrap()[0], b'2');
+        // Where no time tells when all was at rest, a look that found one like
+        // that is not the last.
+        another_clock();
+        let map = Map::of(&path);
+        map.set(b'3');
+        place.whole();
+        map.set(b'4');
+        let looks = between_looks(|_| {});
+        assert_ne!(place.whole(), second);
+        assert_eq!(looks.get(), 1);
     }
 
-    /// The first page of a file, written through memory.
-    #[cfg(target_os = "linux")]
-    struct Map(*mut libc::c_void);
-
-    #[cfg(target_os = "linux")]
-    impl Map {
-        fn of(path: &Path) -> Map {
-            use std::os::fd::AsRawFd;
-            let file = fs::OpenOptions::new().read(true).write(true).open(path);
-            let file = file.unwrap();
-            let how = libc::PROT_READ | libc::PROT_WRITE;
-            let fd = file.as_raw_fd();
-            let map =
-                unsafe { libc::mmap(std::ptr::null_mut(), 4096, how, libc::MAP_SHARED, fd, 0) };
-            assert_ne!(map, libc::MAP_FAILED);
-            Map(map)
-        }
-
-        fn set(&self, first: u8) {
-            unsafe { std::ptr::write_volatile(self.0.cast::<u8>(), first) };
-        }
+    /// A restore goes by the files themselves, and not by what the disk wrote
+    /// down of them.
+    #[test]
+    fn a_restore_asks_for_every_file() {
+        keeps_a_record(true);
+        let place = Place::new();
+        let root = place.root();
+        let path = place.file("d/a.txt", "one");
+        place.file("d/b.txt", "two");
+        let (before, id) = (seen(&root), place.whole());
+        // Where the record is only imitated, it says nothing of this.
+        fs::write(&path, "another").unwrap();
+        place.back(&id).unwrap();
+        assert_eq!(seen(&root), before);
     }
 
+    /// What was known goes by the lines of a record. When that is another
+    /// one than it was, everything is read again.
+    #[test]
     #[cfg(target_os = "linux")]
-    impl Drop for Map {
-        fn drop(&mut self) {
-            unsafe { libc::munmap(self.0, 4096) };
+    fn another_record_tells_nothing_of_what_was() {
+        keeps_a_record(true);
+        let place = Place::new();
+        let path = place.file("a.db", &"0".repeat(4096));
+        let map = Map::of(&path);
+        map.set(b'1');
+        let first = place.whole();
+        // Written down nowhere, and in no time of the file.
+        map.set(b'2');
+        assert_eq!(place.whole(), first);
+        {
+            let mut store = Store::open(&place.store(), None).unwrap();
+            let mut index = store.index(&place.root()).unwrap();
+            index.spot = index.spot.map(|(record, line)| (record + 1, line));
+            store.write_index(&mut index).unwrap();
         }
+        assert_ne!(place.whole(), first);
     }
 
     /// A file too large to be read again in every copy is read once more,
@@ -4440,13 +4393,13 @@ mod tests {
         assert!(object("one").is_file());
         assert_eq!(take(&how).unwrap().new_files, 0);
         // One that was written to, in a folder that shows nothing of it.
-        set_mode(&object("one"), 0o600).unwrap();
+        let_write(&object("one"));
         fs::write(object("one"), "1ne").unwrap();
         assert_eq!(take(&how).unwrap().new_files, 1);
         assert_eq!(fs::read_to_string(object("one")).unwrap(), "one");
 
         open_all(&place.store());
-        set_mode(&object("two"), 0o600).unwrap();
+        let_write(&object("two"));
         fs::write(object("two"), "2wo").unwrap();
         fs::remove_file(place.root().join("d/b.txt")).unwrap();
         fs::remove_file(place.root().join("a.txt")).unwrap();
@@ -4520,7 +4473,7 @@ mod tests {
         let place = Place::new();
         place.file("a.txt", "one");
         let id = place.whole();
-        let index = place.store().join("seen");
+        let index = super::disk::work(&place.store()).join("seen");
         let good = fs::read(&index).unwrap();
         assert!(Index::read(&good).is_some_and(|i| i.write() == good));
         for at in [0, 1, good.len() / 2, good.len() - 1] {
@@ -4551,7 +4504,10 @@ mod tests {
         // A branch named `build/x` is a file in a folder of that name.
         for i in 0..=BUILD_FILES {
             place.file(&format!("web/node_modules/m/{i}"), "");
-            place.file(&format!(".git/refs/heads/build/{i}"), "");
+            if cfg!(unix) {
+                // Making and reading as many takes a minute on Windows.
+                place.file(&format!(".git/refs/heads/build/{i}"), "");
+            }
         }
         let copy = place.take();
         assert_eq!(copy.lacks, None);
@@ -4594,6 +4550,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_file_that_cannot_be_read_is_named() {
         if root_user() {
             return;
@@ -4647,7 +4604,7 @@ mod tests {
     #[test]
     fn a_name_in_other_capitals_is_given_back() {
         type Change = (&'static str, fn(&Path), &'static [&'static str]);
-        let changes: [Change; 7] = [
+        let changes: [Change; 8] = [
             (
                 "a file renamed",
                 |p| fs::rename(p.join("Readme.md"), p.join("README.md")).unwrap(),
@@ -4659,6 +4616,11 @@ mod tests {
                     fs::rename(p.join("Readme.md"), p.join("README.md")).unwrap();
                     fs::write(p.join("README.md"), "new").unwrap();
                 },
+                &[],
+            ),
+            (
+                "one of the two names of a file",
+                |p| fs::rename(p.join("Two.md"), p.join("TWO.md")).unwrap(),
                 &[],
             ),
             (
@@ -4709,6 +4671,7 @@ mod tests {
             for name in ["Readme.md", "Src/a.ts", "Src/deep/b.ts", "Src/deep/c.ts"] {
                 place.file(name, name);
             }
+            fs::hard_link(place.file("One.md", "two names"), root.join("Two.md")).unwrap();
             let one = root.join("readme.MD").exists();
             let then = seen(&root);
             let id = place.whole();
@@ -4765,6 +4728,29 @@ mod tests {
         assert!(root.join("a/deep/y").exists());
     }
 
+    /// One that somebody opened is closed by the next copy.
+    #[test]
+    fn a_store_that_was_opened_is_closed_again() {
+        if root_user() {
+            return;
+        }
+        let place = Place::new();
+        place.file("a.txt", "one");
+        let (id, store) = (place.whole(), place.store());
+        open_all(&store);
+        assert_eq!(place.whole(), id);
+        let shelves = fs::read_dir(store.join("objects")).unwrap();
+        for dir in shelves
+            .map(|e| e.unwrap().path())
+            .chain([store.join("moments"), store.join("objects")])
+        {
+            let gone = dir.with_file_name("gone");
+            assert!(fs::rename(&dir, gone).is_err(), "{dir:?}");
+        }
+        assert!(fs::remove_file(store.join("moments").join(&id)).is_err());
+        assert_eq!(moments(&store).len(), 1);
+    }
+
     /// An ordinary delete does not reach the copies, nor does a write.
     #[test]
     fn the_store_is_closed_between_copies() {
@@ -4776,8 +4762,7 @@ mod tests {
         let id = place.whole();
         assert!(fs::remove_dir_all(place.store()).is_err());
         for path in all(&place.store()) {
-            let inside = !path.ends_with("lock") && !path.starts_with(place.store().join("tmp"));
-            if is_file(&path) && inside {
+            if is_file(&path) && is_shut(&place.store(), &path) {
                 assert!(fs::write(&path, "x").is_err(), "{path:?}");
                 assert!(fs::remove_file(&path).is_err(), "{path:?}");
             }
@@ -4898,7 +4883,69 @@ mod tests {
         );
     }
 
+    /// Who asks for one name of a file that has two gets what was in it under
+    /// that name, and the other one is left as it is.
     #[test]
+    fn one_of_two_names_is_put_back_alone() {
+        let place = Place::new();
+        let (root, store) = (place.root(), place.store());
+        let one = place.file("one.txt", "one");
+        let two = root.join("two.txt");
+        fs::hard_link(&one, &two).unwrap();
+        let (before, id) = (seen(&root), place.whole());
+        let back = |only: &[&[u8]]| {
+            let only: Vec<Vec<u8>> = only.iter().map(|o| o.to_vec()).collect();
+            let done = put_back(&how(&root, &store, None), &id, &only).unwrap();
+            let read = |path| fs::read_to_string(path).unwrap();
+            (done.different.len(), read(&one), read(&two))
+        };
+        fs::write(&one, "new").unwrap();
+        assert_eq!(back(&[b"one.txt"]), (1, "one".into(), "new".into()));
+        fs::remove_file(&one).unwrap();
+        assert_eq!(back(&[b"one.txt"]), (1, "one".into(), "new".into()));
+        // Both of them are one file again.
+        assert_eq!(
+            back(&[b"one.txt", b"two.txt"]),
+            (2, "one".into(), "one".into())
+        );
+        assert_eq!(seen(&root), before);
+        fs::write(&one, "in both").unwrap();
+        assert_eq!(fs::read_to_string(&two).unwrap(), "in both");
+    }
+
+    /// The project's own folder is put back as every other one is. Its name
+    /// here is `.`, and who asks for that asks for everything.
+    #[test]
+    fn the_projects_own_folder_comes_back_too() {
+        let place = Place::new();
+        let (root, store) = (place.root(), place.store());
+        place.file("d/a.txt", "one");
+        let (before, id) = (seen(&root), place.whole());
+        let back = |only: &[u8]| {
+            // Hidden, on Windows, where nobody may make a hidden thing anew.
+            let modes = if cfg!(windows) {
+                [0, 2]
+            } else {
+                [0o755, 0o700]
+            };
+            set_mode(&root, modes[0]).unwrap();
+            set_tag(&root, b"x");
+            set_mode(&root, modes[1]).unwrap();
+            place.file("d/a.txt", "another");
+            let done = put_back(&how(&root, &store, None), &id, &[only.to_vec()]);
+            (done.unwrap().different, seen(&root))
+        };
+        let changed = |name: &str| (name.to_string(), Is::Changed);
+        let (different, now) = back(b"d/a.txt");
+        assert_eq!(different, [changed("d/a.txt")]);
+        assert_ne!(now, before);
+        let (different, now) = back(b"");
+        assert_eq!(different, [changed("."), changed("d/a.txt")]);
+        assert_eq!(now, before);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn a_project_that_is_gone_comes_back() {
         let place = Place::new();
         place.file("a.txt", "one");
@@ -4951,6 +4998,41 @@ mod tests {
         drop(held);
         let long = Some(Instant::now() + Duration::from_secs(30));
         assert_eq!(place.take_until(long).unwrap().lacks, None);
+        // Nor for the first one, which another makes, at all.
+        let place = Place::new();
+        let held = Store::open(&place.store(), None).unwrap();
+        let (start, long) = (Instant::now(), Instant::now() + Duration::from_secs(30));
+        assert_eq!(place.take_until(Some(long)).unwrap_err(), Why::Busy);
+        assert!(start.elapsed() < Duration::from_secs(10));
+        drop(held);
+    }
+
+    /// Attributes that many things have are written once, and each thing has
+    /// its own again when they are read.
+    #[test]
+    fn the_same_attributes_are_written_once() {
+        let mut dice = Dice(5);
+        let one = |n: usize| {
+            let each = (0..n).map(|i| (vec![b'n', i as u8], vec![n as u8; 90]));
+            Attrs::from(each.collect::<Vec<Attr>>())
+        };
+        let mut both_ways = |sorts: usize| {
+            let all: Vec<Attrs> = (0..3000).map(|_| one(dice.roll(sorts))).collect();
+            let mut out = Out::default();
+            all.iter().for_each(|attrs| out.attrs(attrs));
+            let mut from = In(&out.0, Vec::new());
+            for attrs in &all {
+                assert_eq!(from.attrs().as_ref(), Some(attrs));
+            }
+            assert!(from.0.is_empty());
+            out.0.len()
+        };
+        let size = both_ways(3);
+        assert!(size < 10_000, "{size} bytes");
+        // More of them than are remembered.
+        both_ways(20);
+        let mut none = In(&[0x80, 0x80, 0x04], Vec::new());
+        assert_eq!(none.attrs(), None);
     }
 
     /// No name in a list leads out of the project.
@@ -4963,12 +5045,12 @@ mod tests {
             held: Held::Yes(Sure::Yes),
             sum: [0; 32],
             to: Vec::new(),
-            attrs: Vec::new(),
+            attrs: Attrs::default(),
         };
         let folder = |name: &[u8]| Folder {
             path: Vec::new(),
             facts: Facts::default(),
-            attrs: Vec::new(),
+            attrs: Attrs::default(),
             items: vec![item(name)],
             up: None,
         };
@@ -4976,6 +5058,9 @@ mod tests {
         assert!(read(b"a name").is_some());
         for name in [&b".."[..], b".", b"", b"a/b", b"/etc"] {
             assert!(read(name).is_none(), "{:?}", shown(name));
+        }
+        for name in [&b"a\\b"[..], b"a:b", b"C:", b"\\\\server"] {
+            assert_eq!(read(name).is_none(), cfg!(windows), "{:?}", shown(name));
         }
     }
 }

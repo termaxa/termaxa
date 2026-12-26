@@ -17,7 +17,7 @@ mod hermes;
 mod hook;
 mod init;
 mod intent;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod keep;
 mod names;
 mod notify;

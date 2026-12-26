@@ -2960,8 +2960,8 @@ git_keys: [
 # desktop_notify: off
 # The whole project copied in front of every command that is let through and
 # does more than read, so that `termaxa rollback` undoes what a script or a
-# build did as well. It changes no verdict. Linux and macOS; what it costs
-# and what it leaves out is in docs/project-copy.md.
+# build did as well. It changes no verdict. What it costs and what it leaves
+# out is in docs/project-copy.md.
 # project_copy: true
 "#;
 

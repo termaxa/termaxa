@@ -514,7 +514,7 @@ pub fn run(dir: &Path) -> Result<i32> {
             let copied =
                 crate::policy::Policy::load(&p.policy_file()).is_ok_and(|p| p.project_copy);
             if copied {
-                let (fine, words) = crate::project_copy::state(&p.state_dir);
+                let (fine, words) = crate::project_copy::state(p);
                 let mark = if fine { green("✓") } else { amber("!") };
                 println!("  {mark} the whole project, copied first: {}", dim(&words));
             }
