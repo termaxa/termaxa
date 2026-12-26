@@ -1180,6 +1180,7 @@ fn append_write_entry(
         enforced: fields.enforced,
         floor: fields.floor,
         coverage: fields.coverage,
+        project_copy: None,
         ts_ms,
         ts,
         source: source.into(),
@@ -1274,6 +1275,7 @@ fn record_mcp_call(call: &McpCall) {
         enforced: None,
         floor: None,
         coverage: None,
+        project_copy: None,
         ts_ms,
         ts,
         source: "hook".into(),
@@ -1335,6 +1337,7 @@ fn protected_write(w: &FileWrite, path: &str, protected: crate::protect::Protect
                 enforced: Some(true),
                 floor: Some(true),
                 coverage: Some("floor".to_string()),
+                project_copy: None,
                 ts_ms,
                 ts,
                 source: "hook".into(),
@@ -2113,6 +2116,7 @@ fn hermes_unreadable(raw: &str) -> Option<Outcome> {
                 enforced: None,
                 floor: None,
                 coverage: None,
+                project_copy: None,
                 ts_ms,
                 ts,
                 source: "hook".into(),
@@ -2795,6 +2799,7 @@ fn record_late(raw: &str) {
         escalated: false,
         session: call.session,
         backup: None,
+        project_copy: None,
         preview: None,
         approved: None,
         exit_code: None,
@@ -2852,6 +2857,7 @@ fn refuse_unrecognised(raw: &str) -> Option<Outcome> {
             enforced: None,
             floor: None,
             coverage: None,
+            project_copy: None,
             ts_ms,
             ts,
             source: "hook".into(),
@@ -3084,6 +3090,7 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
                     enforced: None,
                     floor: None,
                     coverage: None,
+                    project_copy: None,
                     ts_ms,
                     ts,
                     source: "post".into(),
@@ -3488,6 +3495,17 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
     // the sentinel session id, and `doctor` is the only thing that sends the
     // sentinel. An agent command cannot set its harness's env; a leaked env
     // var without the sentinel changes nothing.
+    //
+    // The whole project before that, where the policy asks for it
+    // (`project_copy`): what the copies below pin in its repository is not
+    // the project's. It decides nothing, and what came of it goes on the
+    // record. Not for a Hermes profile, whose policy is no project's.
+    let project_copy = if policy.project_copy && !is_probe && input.dialect != Dialect::Hermes {
+        let cwd = std::path::Path::new(&input.cwd);
+        crate::project_copy::before(&paths, &command, cwd, will_run)
+    } else {
+        None
+    };
     let mut backup_id: Option<String> = None;
     let mut uncopied = false;
     if !is_probe && will_run {
@@ -3554,6 +3572,7 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
                 } else {
                     None
                 },
+                project_copy,
                 ts_ms,
                 ts,
                 source: "hook".into(),

@@ -62,6 +62,11 @@ pub struct AuditEntry {
     pub floor: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<String>,
+    /// The copy of the whole project made in front of the command, where
+    /// the policy has `project_copy`. Serde-defaulted: older lines parse as
+    /// None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_copy: Option<crate::project_copy::Note>,
 
     // ---- provenance (v0.16, roadmap 2.6) ----
     //
@@ -683,6 +688,7 @@ mod tests {
             enforced: None,
             floor: None,
             coverage: None,
+            project_copy: None,
             ts_ms,
             ts,
             source: "test".into(),

@@ -28,6 +28,15 @@ ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# The project copy names what it stores by its SHA-256 (keep.rs). Already in
+# the tree through lzma-rust2; the gate's own (fingerprint.rs) does not use
+# the processor's instructions for it, and a copy hashes every byte twice.
+sha2 = { version = "0.11", default-features = false }
+
+# Every byte of a project copy is hashed twice, and the tests make thousands:
+# without this they spend their time in it.
+[profile.dev.package.sha2]
+opt-level = 3
 
 [profile.release]
 lto = true

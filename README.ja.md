@@ -403,7 +403,8 @@ circuit_breaker:
 | `termaxa hook` | エージェントのフックモード（標準入力の JSON → 判断） |
 | `termaxa log [-n N] [-f] [--decision D] [--source S] [--json]` | 監査ログ。`-f` で追跡する |
 | `termaxa stats` | 合計、セッション、ブロックが多いもの |
-| `termaxa backups [--prune]` · `termaxa rollback <id>` | バックアップの一覧表示・削除・復元 |
+| `termaxa backups [--prune]` · `termaxa rollback <id> [paths…]` | バックアップの一覧表示・削除・復元。プロジェクト全体のコピー(`p-…`)は一部だけの復元もできる |
+| `termaxa project-copy` | プロジェクト全体を今コピーする。`project_copy: true` がコマンドの前に行うのと同じ([docs/project-copy.md](docs/project-copy.md)) |
 | `termaxa report [--session ID] [--all] [--days N] [--md]` | セッションの要約 + 集計。observe モードでは、強制していたら何をしたか |
 | `termaxa breaker status` | このプロジェクトでサーキットブレーカーが作動中のもの |
 | `termaxa breaker resume --reason "…"` | 作動を解除する。誰が、いつ、なぜ解除したかが記録される（`reset` は理由が不要） |
