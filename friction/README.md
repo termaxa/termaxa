@@ -81,7 +81,7 @@ breaker, but not when the line also carries a command that asks.
 ## The published advisories' lines
 
 `corpus/advisories.yaml` holds what each published advisory showed the gate let through,
-and what a guard change no advisory asked for refuses, 598 lines in 34 groups, one group
+and what a guard change no advisory asked for refuses, 622 lines in 36 groups, one group
 per advisory and one per such change, named for its class, with the verdict its fix
 gives. It runs through the same harness, in enforce and in observe mode, with `--strict`,
 on every push, pull request and night: a line off its verdict fails the job, baseline or
@@ -102,16 +102,17 @@ waits for this corpus and the ordinary one. The file's header names what is not 
 here (a path under `/mnt/<letter>`, a moved configuration directory with its variable set,
 the Windows-only readings and PowerShell's cmdlets, what a preview runs, a file in the
 home reached only through its directory or a link, the supervisor's socket and a policy's
-acceptance, the archives only a byte-by-byte writer makes, and what a copy holds, what a
-rollback writes and what the hook runs and sends, which no verdict shows) and why.
+acceptance, the archives only a byte-by-byte writer makes, what a copy holds, what a
+rollback writes and what the hook runs and sends, which no verdict shows, and what an
+agent other than Claude Code sends, a skill's file and a policy other than the starter)
+and why.
 
-On the released 0.30.0, the 544 lines of the groups before them get their verdict in
-enforce mode, and all but three in observe mode: psql lines that lose a table, which 0.30.0
-ran with no copy and no word of it. In the two groups 0.30.1 adds, 0.30.0 asks about 33 of
-the 36 lines the changes refuse in enforce mode and runs the same 33 in observe mode, and
-refuses three in both; of the 18 lines beside them it asks about `make # build it` and
-refuses `rm -rf node_modules # clean install`, which are allowed now. On a static build of
-0.30.1, all 598 lines get their verdict in both modes.
+On the released 0.30.1, the 598 lines of the groups before them get their verdict in both
+modes. In the two groups 0.30.2 adds, 0.30.1 lets three of the 11 lines the changes refuse
+through in enforce mode, asks about five and refuses three, and runs all 11 in observe
+mode; of the 13 lines beside them it allows `git commit -n -m wip` and `git commit -anm
+wip`, which are asked about now. On a static build of 0.30.2, all 622 lines get their
+verdict in both modes.
 
 ## Disagreeing with the gate, or with the corpus
 
@@ -132,7 +133,7 @@ leaves them out.
 | `bin/friction-replay.py` | a corpus through the real hook; `--corpus` names another; `--baseline` diffs and exits 1 on a regression or a verdict off its decision; `--write-baseline` writes a new one; `--policy` measures a project's own policy; `--one-session` lets the breaker trip; `--observe`, where a line's verdict is what the hook did; `--strict`; `--only` one group |
 | `baseline/starter-enforce.json` | the accepted run against the starter, enforce mode: the verdicts, one line per corpus line, without timings, paths or audit records; `REPORT-starter-enforce.md` beside it is that run's report |
 | `baseline/own-enforce.json` | the same against this repository's `.termaxa/policy.yaml`, with `REPORT-own-enforce.md` |
-| `corpus/advisories.yaml` | each published advisory's lines and each guard change's no advisory asked for, 598 in 34 groups, with the verdict its fix gives in enforce mode (`expect`) and, where it differs from the default, in observe mode (`observe`), and the `setup:` steps its groups need |
+| `corpus/advisories.yaml` | each published advisory's lines and each guard change's no advisory asked for, 622 in 36 groups, with the verdict its fix gives in enforce mode (`expect`) and, where it differs from the default, in observe mode (`observe`), and the `setup:` steps its groups need |
 | `baseline/advisories-enforce.json`, `baseline/advisories-observe.json` | the accepted runs of the advisories' lines in each mode, with `REPORT-advisories-enforce.md` and `REPORT-advisories-observe.md` |
 | `../.github/workflows/friction.yml` | push, pull request and nightly: build the gate, run the ordinary corpus against both policies and fail on a regression, run the advisories' lines in both modes and fail on any line off its verdict, put the reports in the job summary and an artifact |
 

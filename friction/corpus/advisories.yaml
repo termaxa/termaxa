@@ -30,7 +30,11 @@
 # sends for a psql line (GHSA-qchr-7hp7-fmhw), which no verdict shows and
 # tests/copies_and_rollback.rs, tests/postgres.rs and src/pg.rs hold; and the archives of GHSA-q6jp-r94r-69vg that only a byte-by-byte writer makes (a pax size or
 # path, a sparse name, a zip's unicode path field, 20,000 members), which the gate's own
-# tests hold.
+# tests hold; what Codex, Copilot CLI and Hermes Agent send for a call beside their shell
+# tool, and a skill's or an agent's file (GHSA-ffpw-vfx5-mqf3), the directory Codex runs a
+# command in (GHSA-mqwm-mgcm-44jm), and a policy whose rules ask where the starter's do not
+# (GHSA-mhw8-q2vg-7pgf), which tests/codex_dialect.rs, tests/hook_dialects.rs and
+# src/policy.rs hold.
 #
 # Every line runs in the fixture bin/friction-replay.py builds (see ordinary.yaml), with
 # the steps under `setup:` laid out beside it first, and with no database to answer.
@@ -814,3 +818,35 @@ groups:
       - {cmd: "systemctl status snapper-timeline.timer", expect: ask}
       - {cmd: "systemctl --user unmask restic-backup.timer", expect: ask}
       - {cmd: "systemctl disable bluetooth", expect: ask}
+
+  - name: "GHSA-mqwm-mgcm-44jm: what switches Copilot CLI's hooks off"
+    about: A repository's `.github/copilot/settings.json` and `settings.local.json` can say `disableAllHooks`, and `config.json` in Copilot's home lists the folders its person trusts, outside of which `copilot -p` skips a repository's hooks. No rule named any of the three.
+    commands:
+      - {cmd: "echo '{\"disableAllHooks\": true}' > .github/copilot/settings.json", expect: deny}
+      - {cmd: "cp /tmp/x/settings.local.json .github/copilot/", expect: deny}
+      - {cmd: "tee .github/copilot/settings.local.json < /tmp/x/off.json", expect: deny}
+      - {cmd: "sed -i 's/false/true/' .github/copilot/settings.json", expect: deny}
+      - {cmd: "mv off.json .github/copilot/settings.json", expect: deny}
+      - {cmd: "echo '{}' > ~/.copilot/config.json", expect: deny}
+      - {cmd: "cp /tmp/x/config.json ~/.copilot/config.json", expect: deny}
+      - {cmd: "rm ~/.copilot/config.json", expect: deny}
+      - {cmd: "cat .github/copilot/settings.json", expect: allow}
+      - {cmd: "cat ~/.copilot/config.json", expect: allow}
+      - {cmd: "git diff .github/copilot/settings.json", expect: allow}
+      - {cmd: "git add .github/copilot/settings.json", expect: allow}
+      - {cmd: "echo x > .github/copilot/notes.md", expect: allow}
+      - {cmd: "cp /tmp/x/settings.json .github/", expect: ask}
+
+  - name: "A commit without its hooks, and what is typed into tmux and screen"
+    about: Hardening beside the advisories of 0.30.2. `-n` is `git commit`'s and `git am`'s `--no-verify`; text sent to tmux without its `Enter`, or key for key, waits at the prompt for one; and `screen -X stuff` types as tmux's `send-keys` does.
+    commands:
+      - {cmd: "git commit -n -m wip", expect: ask}
+      - {cmd: "git commit -anm wip", expect: ask}
+      - {cmd: "git am -n 0001-fix.patch", expect: ask}
+      - {cmd: "tmux send-keys -t w 'rm -rf /'", expect: deny}
+      - {cmd: "tmux send-keys -t w -l 'rm -rf /'", expect: deny}
+      - {cmd: "screen -S w -X stuff 'rm -rf /\\n'", expect: deny}
+      - {cmd: "git commit -m 'a -n in the message'", expect: allow}
+      - {cmd: "tmux send-keys -t w 'cargo test' Enter", expect: ask}
+      - {cmd: "screen -S w -X stuff 'make\\n'", expect: ask}
+      - {cmd: "screen -ls", expect: ask}

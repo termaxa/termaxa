@@ -57,18 +57,19 @@ verdicts send no notifications.
 
 ## The floor
 
-Three things are enforced in both modes:
+Four things are enforced in both modes:
 
 1. Every rule marked `floor: true`, and since v0.27.0 each floor rule of
    the starter's that the policy does not hold, which it takes from Termaxa
-   itself unless its `floor_off` names it. The starter marks 424 of its
+   itself unless its `floor_off` names it. The starter marks 426 of its
    denies, in four groups: the gate's own configuration and state (hook
    configs, Claude Code's plugins since v0.23.0, `.termaxa/` policy,
    record, backups, shims, `core.hooksPath`, and since v0.26.4 a file named
    `termaxa`, and since 0.28.0 that file through the directory that holds
    it, a lookup of its name and its permissions, its install, the gate's
    own `accept`, `init`, `breaker` and `supervise` commands and the
-   `TERMAXA_` variables set for later sessions; since v0.21.3 these are
+   `TERMAXA_` variables set for later sessions, and since 0.30.2 what
+   switches Copilot CLI's hooks off; since v0.21.3 these are
    path rules as well as string rules, so a write into one of those files
    is held however the command is spelled, and reading them, `cat
    .claude/settings.json` or `git diff .termaxa/policy.yaml`, is ordinary
@@ -117,6 +118,12 @@ Three things are enforced in both modes:
    word the shell opens into more names than the gate reads: past 100,000
    words, more than 64 that a rule could be about, or a second spent
    asking which.
+4. A line that opens a program the agent could then type commands into with
+   the gate not told, or shown text and not which program reads it (0.30.2):
+   `bash`, `python3 -i`, `psql shop` or `ssh box` in a terminal of Codex's,
+   or in a background program of Hermes's that has one. The refusal says
+   what to run instead, `bash -c '…'` for one, and an allow rule that names
+   the line lets it run ([docs/dialects.md](dialects.md#what-an-agent-starts-beside-its-shell-tool)).
 
 Since v0.21.9 the floor holds a floor command wherever the gate reads it on
 the line: after another deny, as the first command of a substitution,
@@ -236,8 +243,8 @@ that flag a project with no policy is watched:
 - The built-in starter judges each command and each native write, in
   observe mode, whatever `TERMAXA_MODE` says. Nobody chose that policy, so
   nothing on the machine turns it into one that asks and refuses.
-- The floor above is what is refused, all three parts of it, with the
-  starter's 424 rules as the first. A refusal ends by saying that the
+- The floor above is what is refused, all four parts of it, with the
+  starter's 426 rules as the first. A refusal ends by saying that the
   project is watched by the built-in starter and that `termaxa init` writes
   a policy. The gate's own files are on that floor, so a session cannot
   write the policy, or the hook registration, that would end the watching.

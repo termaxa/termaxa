@@ -23,11 +23,11 @@ bytes.
 
 | Harness | `init` flag | File written | Events | Honours |
 | --- | --- | --- | --- | --- |
-| Claude Code | `--claude-code` | `.claude/settings.json` | `PreToolUse` and `PostToolUse` on `Bash\|PowerShell` and on `Write\|Edit\|MultiEdit\|NotebookEdit`; `PreToolUse` on `mcp__.*` (0.29.0) | `allow`, `ask`, `deny`; no output means no opinion; a hook that cannot start, fails or times out blocks the call where it sets `"onFailure": "block"`, as `init` does at `PreToolUse` (2.1.295 or later; an earlier version ignores it and runs the call) |
-| Codex CLI | `--codex` | `.codex/hooks.json` | `PreToolUse` and `PostToolUse` on `Bash\|apply_patch` | `deny` only: an explicit `allow` is rejected, an `ask` is a refusal, a failed hook falls open to Codex's own prompt. Headless (`codex exec`) a hook runs only once trusted, or with `--dangerously-bypass-hook-trust` |
+| Claude Code | `--claude-code` | `.claude/settings.json`, and since 0.30.2 `.claude/settings.local.json` for the event of a skill's own commands | `PreToolUse` and `PostToolUse` on `Bash\|PowerShell\|Monitor` and on `Write\|Edit\|MultiEdit\|NotebookEdit`; `PreToolUse` on `mcp__.*` (0.29.0) and on `Skill\|Agent\|Task` (0.30.2); `PreSkillShellCommand`, where this machine's Claude Code is 2.1.332 or later (0.30.2) | `allow`, `ask`, `deny`; no output means no opinion; a hook that cannot start, fails or times out blocks the call where it sets `"onFailure": "block"`, as `init` does at `PreToolUse` (2.1.295 or later; an earlier version ignores it and runs the call) |
+| Codex CLI | `--codex` | `.codex/hooks.json`, and since 0.30.2 one setting in `.codex/config.toml` | `PreToolUse` on `Bash\|apply_patch` and on `mcp__.*` (0.30.2), `PostToolUse` on `Bash\|apply_patch` | `deny` only, with exit code 0: an explicit `allow` is rejected, an `ask` is a refusal, and any other exit code is a failed hook. Until 0.30.2 the refusal of a patch exited 2, and the patch was applied. A hook that fails blocks the call where it sets `"onFailure": "block"`, as `init` does since 0.30.2 (0.173.0 or later; an earlier version ignores it and runs the call). A hook runs only once a person has said yes to it in Codex, and again after each change to it, or with `--dangerously-bypass-hook-trust` |
 | Cursor | `--cursor` | `.cursor/hooks.json` | `beforeShellExecution` / `afterShellExecution` for the shell; `preToolUse` / `postToolUse` on `Write\|Delete` for the file tools (3.11) | `permission` in the JSON; exit 2 blocks; other non-zero exits fail open |
-| Copilot CLI | `--copilot` | `.github/hooks/hooks.json`; also reads `.claude/settings.json` as repo settings | `toolName` / `toolArgs` (arguments as a JSON string) | top-level `permissionDecision`; a non-zero exit is a hook error, so a deny exits 0 |
-| Hermes Agent | `--hermes` (the profile a bare `hermes` uses, not a project) | the profile's `config.yaml` (`hooks:`) and `shell-hooks-allowlist.json` (their approval); one policy for every Hermes call, `hermes/.termaxa/policy.yaml` in termaxa's home | `pre_tool_call` and `post_tool_call` on `terminal\|write_file\|patch\|execute_code` | a top-level `decision` or `action`: `block`, and `approve` for its approval gate; exit 2 blocks; a failure falls open unless the entry sets `fail_closed: true` |
+| Copilot CLI | `--copilot` | `.github/hooks/hooks.json`; also reads `.claude/settings.json` as repo settings | `toolName` / `toolArgs` (arguments as a JSON string) | top-level `permissionDecision`; a non-zero exit is a hook error, so a deny exits 0. A repository's hooks run only in a folder a person has told Copilot they trust (below) |
+| Hermes Agent | `--hermes` (the profile a bare `hermes` uses, not a project) | the profile's `config.yaml` (`hooks:`) and `shell-hooks-allowlist.json` (their approval); one policy for every Hermes call, `hermes/.termaxa/policy.yaml` in termaxa's home | `pre_tool_call` on `terminal\|write_file\|patch\|execute_code`, and since 0.30.2 on `browser_exec\|process\|process_manage\|cronjob\|cronjob_manage`; `post_tool_call` on `terminal\|write_file\|patch` | a top-level `decision` or `action`: `block`, and `approve` for its approval gate; exit 2 blocks; a failure falls open unless the entry sets `fail_closed: true` |
 
 A harness with no hooks runs under `termaxa wrap -- <agent>` (Unix), which
 puts shims for `sh`, `bash` and `zsh` on `PATH` and hands the agent the shim
@@ -220,6 +220,32 @@ in, which is why the hook reads a tool with a write verb before it reads a
 command. One patch can carry several files; it is one call and gets one
 verdict, the most severe among its targets.
 
+Read in Codex's own source and measured on 0.155.1, 0.172.0 and 0.180.0
+against a model that plays a fixed list of calls (Dec 25, 2026, Linux):
+
+- **A refusal.** A hook that exits with anything but 0, 2 with nothing on
+  stderr among it, or that answers `ask`, is `PreToolUse Failed`, and the
+  call goes on, unless the hook sets `"onFailure": "block"` on 0.173.0 or
+  later. A deny with exit code 0 blocks the call, and the model reads the
+  reason. Measured on Dec 26, 2026, with patches the gate refused.
+- **The directory.** Before 0.166.0 (Oct 29, 2026) a hook is told the
+  session's directory, whatever `workdir` the model gave the command. On
+  0.155.1, `echo '{}' > hooks.json` run in `.codex` was judged as a write to
+  `./hooks.json` and emptied the gate's own hook file. Since 0.30.2 the hook
+  reads the call out of the session file Codex names (`transcript_path`),
+  which has it before the hook runs, and where the file does not hold it the
+  directory is unknown: a path rule matches a path by its end, and a path not
+  given in full is neither previewed nor copied. A session Codex keeps no
+  file of (`--ephemeral`) names none (`transcript_path` is null): before
+  0.166.0 the session's directory is taken there, as it was.
+- **Code mode.** OpenAI's models since gpt-5.6 call their tools from a program
+  they write (`exec`). Each call it makes comes to the hook as `Bash`, with an
+  id of its own (`exec-…`); the session file has the program.
+- **Trust.** Codex keeps the yes to a hook as a hash of its event, matcher
+  and handler in `~/.codex/config.toml` (`[hooks.state]`). Until it has one
+  for the hook as it is, it runs commands without it, and `codex exec` says
+  nothing. `termaxa doctor` computes the hash and compares.
+
 ## Cursor's file tools, as captured (Sep 19, 2026, cursor 3.11.25)
 
 `preToolUse` and `postToolUse` with `tool_name: "Write"` or `"Delete"`,
@@ -232,6 +258,90 @@ string: `{"file_path":…,"success":true}` for a write,
 `{"file_path":…,"deleted":true}` for a delete) and `duration`. `Delete` had
 no verb the reader knew before this capture and passed through by default;
 it is a delete, judged by its target.
+
+## What an agent starts beside its shell tool
+
+A hook is asked about the calls its harness sends it, and every harness has
+other ways to start a program, or to give a running one its commands. Through
+0.30.1 the gate was asked about the shell tools, the writes, MCP tools and
+Hermes's `execute_code`, and about nothing in this table. Found on Dec 25,
+2026, by going through each harness's source, help and tool list for
+everything that starts something, and run for real with a harmless command:
+on Claude Code 2.1.358, on Codex 0.155.1, 0.172.0 and 0.180.0 and on Copilot
+CLI 1.0.129 against a model that plays a fixed list of calls, and for Hermes
+1.1.1 through its own hook dispatch. Cursor could not be run this way.
+
+| Harness | What starts a program, or takes commands | What its hooks are told | Since 0.30.2 |
+| --- | --- | --- | --- |
+| Claude Code | `Monitor`, a command it watches (2.1.98) | the call; before 2.1.314 only a hook that names the tool | judged as a shell call |
+| | a command written into a skill or a slash command, `` !`git status` `` or a ```` ```! ```` block | `PreSkillShellCommand`, since 2.1.332; nothing before | judged as the skill loads |
+| | the hooks a skill's or an agent's file declares, and an agent's servers | that the skill or agent is launched | what the file declares is judged at the launch |
+| Codex CLI | what it types into a terminal it opened (`write_stdin`) | nothing, by design | Codex opens no terminal; where it could, a line that opens a prompt is refused |
+| Copilot CLI | the servers an agent's file names (`mcp-servers:`) | that the agent is launched | judged at the launch |
+| | JavaScript it writes as a workflow, and its extensions (both behind `--experimental`) | the calls | an ask |
+| | what it types into a shell (`write_bash`, until 1.0.62) | the call | refused where a rule refuses it |
+| Hermes Agent | what it types into a background program (`process_manage`, `process` before 0.21.1) | the call | refused where a rule refuses it |
+| | Python beside a browser's helpers (`browser_exec`, 0.21.0) | the call | an ask |
+| | a script it puts on a schedule (`cronjob_manage`, `cronjob` before 0.21.1) | the call | an ask |
+
+**What is typed into a running program.** `bash` is one command to the gate,
+and what is typed at its prompt afterwards is none. In observe mode an agent
+opened `bash` in Codex, typed a delete into it, and the files were gone with
+no copy and no line in the record. So:
+
+- `termaxa init --codex` writes `unified_exec_tty = false` under `[features]`
+  in the project's `.codex/config.toml`. Codex 0.155.1, 0.172.0 and 0.180.0
+  honour it: they open no terminal, and a program that has none reads an
+  empty input and ends. Commands run as before, in the background too. A
+  person's own setting is left as it is, and `init` and `doctor` say so.
+- A line that opens such a program is refused in every mode, observe mode
+  included, where the harness could type into it: in Codex where the session
+  file says a terminal was asked for, or does not say; in Hermes for a
+  background program with a terminal (`pty`). The refusal says what to run
+  instead: `bash` as `bash -c '…'`, `python3` with a file, `psql` with `-c`,
+  `ssh box` with its command. An allow rule that names the line lets it run
+  (`ssh build-box*`), and one that names only the program does not (`node *`).
+- Text that does come to the hook is read as a line for a shell. A rule that
+  refuses it holds, and everything else runs and is recorded, because `y` is
+  an answer and not a command.
+
+**What a skill or an agent's file runs.** A command in a skill is judged
+while the skill loads. Nobody can be asked there, so a question is a refusal
+when the model launched the skill, and is recorded when a person typed its
+name; a refusal holds for both. What a file declares, a hook of its own or a
+server to start, is judged when the skill or the agent is launched, and the
+question names the file. A file that declares nothing gets no answer and no
+line in the record.
+
+The event for a skill's commands goes into `.claude/settings.local.json`,
+which is one machine's own, because an older Claude Code can lose more than
+the event: before 2.1.101 it read nothing of a settings file that names one
+it does not know (measured on 2.0.77, 2.1.30, 2.1.70 and 2.1.90). `init`
+writes it only where this machine's Claude Code knows it.
+
+**What the hook is still not told**, or cannot read:
+
+- An agent that controls the screen can type into any window, a terminal
+  among them.
+- What an MCP server does with a call ([above](#claude-codes-mcp-tools-as-captured-dec-18-2026-21352)),
+  and a script's own commands.
+- Hermes with `skills.inline_shell: true` runs commands out of its skills.
+  It is off unless a person turns it on. Its `manage_connections` installs an
+  MCP server with a command, and asks a person itself.
+- Copilot asks a person itself before it starts an extension, unless it was
+  told to allow all tools.
+
+### Copilot CLI, as measured (Dec 25, 2026, 1.0.129)
+
+Its file tools are `create` (`path`, `file_text`) and `edit` (`path`,
+`old_str`, `new_str`), in `toolArgs` like a command, and are judged as native
+writes: an `edit` of `.github/hooks/hooks.json` was refused. A repository's
+hooks run only in a folder a person has told Copilot they trust, or in one
+under it (`trustedFolders` in `~/.copilot/config.json`). A session asks when
+it begins; `copilot -p` asks nobody, says that it skipped the hooks, and runs
+every command without them. `init --copilot` and `doctor` say so where the
+folder is not trusted. Under `-p` an `ask` is a refusal. Calls made from its
+`run_program` (off unless a person turns it on) come to the hook one by one.
 
 ## Hermes Agent, as captured (Nov 19, 2026, Hermes 0.23.2)
 
@@ -265,7 +375,8 @@ nobody can answer, and Hermes approves that turn's asks as `--yolo` does
 `hostname` ran with no prompt and kept its receipt, and `rm -rf` was still
 refused; `hermes chat -q` refused the same ask). Every allow is silence.
 `execute_code` is always an ask: its Python cannot be read, as a script file
-cannot.
+cannot. So, since 0.30.2, are `browser_exec`, whose Python runs on this
+machine whichever browser it drives, and a scheduled job with a script.
 
 **The prompt.** Hermes shows a hook's ask under a label of its own,
 `<terminal> (plugin approval rule)`, where the call would be, with the
@@ -280,7 +391,8 @@ this session" for `hostname` let `whoami` run with no prompt. termaxa's key
 names the call alone (the tool, the directory where it is known, and the
 command or paths), so a standing answer allows that call again and nothing
 else, and it is kept by Hermes, not in termaxa's policy, whose record still
-shows each ask.
+shows each ask. `browser_exec` is the exception: every step is other code, so
+one "Allow for this session" covers its steps.
 
 **Receipts.** Hermes sends `post_tool_call` after every call, the ones a hook
 blocked included, and says in `extra.status` what became of it: `ok`,
@@ -321,7 +433,7 @@ command a test call:
 ```yaml
 hooks:
   pre_tool_call:
-    - matcher: "terminal|write_file|patch|execute_code"
+    - matcher: "terminal|write_file|patch|execute_code|browser_exec|process|process_manage|cronjob|cronjob_manage"
       command: "termaxa hook --hermes"
       timeout: 30
       fail_closed: true
@@ -337,9 +449,11 @@ a bare name in the directory Hermes runs from before it looks on PATH, and a
 `termaxa` when PATH finds the binary that ran `init`, which an upgrade that
 moves the binary does not break, and the full path when PATH finds another
 or none. A `config.yaml` with a `hooks:` block of its own is not edited:
-`init` prints the entries to add to it, and approves them when run again.
+`init` prints the entries to add to it, and approves them when run again. The
+matcher an earlier `init --hermes` wrote is brought up to date when `init`
+runs again, and `doctor` names what it leaves out.
 
-With `fail_closed: true`, a missing or crashing `termaxa` refuses those four
+With `fail_closed: true`, a missing or crashing `termaxa` refuses those
 tools, in Hermes's own words; without it, every failure lets the call run.
 Hermes runs a hook only once its event and its exact command are approved in
 the profile's `shell-hooks-allowlist.json`: a foreground `hermes chat` asks
@@ -366,13 +480,16 @@ own. A profile switch (`hermes profile use`) is asked like any command no rule
 names; the profile it switches to runs the hooks it declares, and no others.
 
 Not covered: a deferred tool reached through `tool_call` (an MCP server's),
-the Python inside `execute_code`, and a terminal backend other than `local`
-(Docker, SSH, Modal and the rest run the command elsewhere, where a preview or
-a copy made on this machine means nothing). Supervised mode does not carry
-`--hermes` to its daemon, so a Hermes call is refused there.
+the Python inside `execute_code` and `browser_exec`, and a command that runs
+on another machine: by a terminal backend other than `local` (Docker, SSH,
+Modal and the rest), or, since Hermes 1.0, by a call that says
+`device: "user"`. The rules judge it, and a preview or a copy made on this
+machine means nothing there. Supervised mode does not carry `--hermes` to its
+daemon, so a Hermes call is refused there.
 
 ## What is not captured yet
 
-- Copilot CLI's file tools, if it has hookable ones.
+- What Cursor starts beside its shell and file tools, and whether its hooks
+  are told.
 
-Each of those is one capture away. Send it.
+One capture away. Send it.

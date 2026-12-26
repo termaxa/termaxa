@@ -21,7 +21,8 @@ aside, so each command is judged once.
 
 First install the `termaxa` binary, version 0.23.0 or later (0.26.0 or
 later for its hook to judge a PowerShell call in a project wired on
-`Bash` alone, and 0.29.0 or later for it to record an MCP tool's call),
+`Bash` alone, 0.29.0 or later for it to record an MCP tool's call, and
+0.30.2 or later for it to judge what a skill runs by itself),
 with Homebrew, cargo, winget or Scoop, or from a release:
 see [Quick start](https://github.com/termaxa/termaxa#quick-start). Then,
 in Claude Code 2.1.275 or later:
@@ -48,9 +49,13 @@ On an earlier version with plugins:
   is refused (`onFailure`, from 0.1.3). From 0.1.4 it also registers it
   for `PreToolUse` on MCP tools (`mcp__.*`): `termaxa` 0.29.0 or later
   records each MCP call and judges one whose tool is named like a write by
-  the path it names, and nothing else a server does. The plugin holds no
-  program and no script: this file, `.claude-plugin/plugin.json` and
-  `hooks/hooks.json`.
+  the path it names, and nothing else a server does. From 0.1.5 it also
+  registers it for `Monitor`, which runs a command and watches it, for
+  the launch of a skill or an agent, whose file can declare commands of its
+  own, and for the commands written into a skill (`PreSkillShellCommand`,
+  which Claude Code has from 2.1.332). The plugin holds no program and no
+  script: this file, `.claude-plugin/plugin.json`, `hooks/hooks.json` and
+  `hooks/skills.json`.
 - `termaxa` reads what Claude Code sends the hook (the command, the path a
   tool writes, or an MCP tool's input), the project's policy if there is
   one, and the files a command would change. It writes its record and its
