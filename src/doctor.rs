@@ -580,8 +580,31 @@ fn looks_like_a_stand_in(p: &Path) -> Option<String> {
     (meta.len() < 1024 * 1024).then(|| format!("a {}-byte file", meta.len()))
 }
 
+/// What Scoop's launcher starts: Scoop puts a small program on PATH under the
+/// gate's name, which reads `path = ...` in the `.shim` file beside it. The
+/// program that file names, and the names of what else it sets (`args`, a
+/// variable for the program), which Scoop writes nothing of for the gate.
+/// `None` where no such file is beside it.
+fn scoop_starts(launcher: &Path) -> Option<(PathBuf, Vec<String>)> {
+    let shim = std::fs::read_to_string(launcher.with_extension("shim")).ok()?;
+    let (mut starts, mut more) = (None, Vec::new());
+    for line in shim.trim_start_matches('\u{feff}').lines() {
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        match name.trim() {
+            "path" => starts = Some(PathBuf::from(value.trim().trim_matches('"'))),
+            n if n.is_empty() || n.starts_with(['#', ';']) => {}
+            n => more.push(n.to_string()),
+        }
+    }
+    Some((starts?, more))
+}
+
 /// Says which `termaxa` a hook that names it runs, and returns the problem
-/// when that file looks like a stand-in for the gate.
+/// when that file looks like a stand-in for the gate. Scoop's launcher is
+/// none, and what it starts is what a hook runs: until 0.30.2 it was called
+/// one, and whoever had installed the gate through Scoop was told to remove it.
 fn report_on_path(on_path: &[PathBuf], exe: Option<&Path>) -> Option<String> {
     use crate::ui::{amber, dim, red};
     let Some(first) = on_path.first() else {
@@ -592,33 +615,57 @@ fn report_on_path(on_path: &[PathBuf], exe: Option<&Path>) -> Option<String> {
         );
         return None;
     };
+    let launched = scoop_starts(first);
+    let shim = first.with_extension("shim");
+    let (runs, through) = match &launched {
+        Some((starts, _)) => (starts, ", through Scoop's launcher"),
+        None => (first, ""),
+    };
+    let is_this = exe.is_some_and(|e| crate::delete::same_file(runs, e));
+    let wrong = match &launched {
+        Some((_, more)) if !more.is_empty() => Some(format!(
+            "Scoop's launcher, and {} also sets {}",
+            shim.display(),
+            more.join(", ")
+        )),
+        Some(_) if !runs.is_file() => Some(format!(
+            "Scoop's launcher, and {} names {}, which is not there",
+            shim.display(),
+            runs.display()
+        )),
+        _ if is_this => None,
+        _ => looks_like_a_stand_in(runs)
+            .map(|what| format!("{}{through}, {what}, not the gate", runs.display())),
+    };
     let mut problem = None;
-    if exe.is_some_and(|e| crate::delete::same_file(first, e)) {
-        println!(
-            "  {}",
-            dim("a hook that calls `termaxa` by name runs this binary")
-        );
-    } else if let Some(what) = looks_like_a_stand_in(first) {
+    if let Some(wrong) = wrong {
         println!(
             "{} {}",
             red("✗"),
+            dim(&format!("a hook that calls `termaxa` by name runs {wrong}"))
+        );
+        let fix = if launched.is_some() {
+            "`scoop reset termaxa` writes the launcher anew"
+        } else {
+            "Remove it, or put the real binary ahead of it"
+        };
+        problem = Some(format!(
+            "a hook that calls the gate by name runs {wrong}. {fix}"
+        ));
+    } else if is_this {
+        println!(
+            "  {}",
             dim(&format!(
-                "a hook that calls `termaxa` by name runs {}, {what}, not the gate",
-                first.display()
+                "a hook that calls `termaxa` by name runs this binary{through}"
             ))
         );
-        problem = Some(format!(
-            "`termaxa` on PATH is {} ({what}): a hook that calls the gate by name runs it instead. \
-             Remove it, or put the real binary ahead of it",
-            first.display()
-        ));
     } else {
         println!(
             "{} {}",
             amber("!"),
             dim(&format!(
-                "a hook that calls `termaxa` by name runs {}, not this binary",
-                first.display()
+                "a hook that calls `termaxa` by name runs {}{through}, not this binary",
+                runs.display()
             ))
         );
     }
@@ -1592,6 +1639,55 @@ mod tests {
         );
         assert!(report_on_path(&found[1..], Some(&real.join("termaxa"))).is_none());
         assert!(crate::delete::termaxa_on_path(None, None).is_empty());
+    }
+
+    /// Scoop puts its launcher on PATH under the gate's name, 136 kB of it,
+    /// and that is no stand-in while the `.shim` beside it names the gate and
+    /// sets nothing else.
+    #[test]
+    fn scoops_launcher_is_read_for_what_it_starts() {
+        let tmp = crate::testutil::TempTree::new("doctor-scoop");
+        let shims = tmp.dir("scoop/shims");
+        let app = tmp.dir("scoop/apps/termaxa/current");
+        let gate = app.join("termaxa.exe");
+        let stub = app.join("stub.exe");
+        std::fs::write(&gate, vec![0u8; 2 * 1024 * 1024]).unwrap();
+        std::fs::write(&stub, "x").unwrap();
+        let launcher = shims.join("termaxa.exe");
+        std::fs::write(&launcher, vec![0u8; 136_192]).unwrap();
+        let on_path = [launcher.clone()];
+        let says = |shim: &str| {
+            std::fs::write(shims.join("termaxa.shim"), shim).unwrap();
+            report_on_path(&on_path, Some(&gate))
+        };
+        let named = |p: &Path| format!("path = \"{}\"\r\n", p.display());
+        assert_eq!(says(&named(&gate)), None);
+        assert_eq!(says(&format!("\u{feff}path={}\n", gate.display())), None);
+        // Another build of the gate is said, and is no problem.
+        let other = app.join("other.exe");
+        std::fs::write(&other, vec![0u8; 2 * 1024 * 1024]).unwrap();
+        assert_eq!(says(&named(&other)), None);
+        for (shim, about) in [
+            (named(&stub), "not the gate"),
+            (named(&app.join("gone.exe")), "not there"),
+            (
+                format!("{}args = check\r\n", named(&gate)),
+                "also sets args",
+            ),
+            (
+                format!("{}TERMAXA_MODE = observe\r\n", named(&gate)),
+                "also sets TERMAXA_MODE",
+            ),
+        ] {
+            let problem = says(&shim).unwrap_or_default();
+            assert!(problem.contains(about), "{shim}: {problem}");
+            assert!(problem.contains("scoop reset"), "{shim}: {problem}");
+        }
+        // Without a `.shim` it is a file of its size, as before.
+        std::fs::remove_file(shims.join("termaxa.shim")).unwrap();
+        let problem = report_on_path(&on_path, Some(&gate)).unwrap_or_default();
+        assert!(problem.contains("136192-byte file"), "{problem}");
+        assert!(problem.contains("Remove it"), "{problem}");
     }
 
     #[test]
