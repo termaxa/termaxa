@@ -25,8 +25,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The tools whose calls the gate reads: the shell, the two file writers,
-/// and `execute_code`, which is always an ask.
-pub const PRE_MATCHER: &str = "terminal|write_file|patch|execute_code";
+/// and since 0.30.2 what else starts a program or gives one its commands.
+/// `process_manage` types into a program that runs in the background,
+/// `browser_exec` (Hermes 0.21.0, its only browser tool) runs Python on this
+/// machine as `execute_code` does, and `cronjob_manage` has a script run on
+/// a schedule. Hermes 0.21.1 (Sep 7, 2026) renamed two of them, so both
+/// names are here.
+pub const PRE_MATCHER: &str = "terminal|write_file|patch|execute_code|browser_exec|process|\
+                               process_manage|cronjob|cronjob_manage";
+/// The ones an earlier `init --hermes` did not name, as Hermes calls them now.
+pub const NEWLY_NAMED: [&str; 3] = ["process_manage", "browser_exec", "cronjob_manage"];
+/// What `init --hermes` wrote before 0.30.2.
+const EARLIER_PRE_MATCHER: &str = "terminal|write_file|patch|execute_code";
 /// The calls a receipt is kept for once they ran.
 pub const POST_MATCHER: &str = "terminal|write_file|patch";
 const TIMEOUT_SECS: u32 = 30;
@@ -73,14 +83,15 @@ fn termaxa_on_path() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// The `hooks:` block `init --hermes` adds: the four tools gated before
-/// they run, with `fail_closed`, and receipts after the three that write.
+/// The `hooks:` block `init --hermes` adds: the tools gated before they
+/// run, with `fail_closed`, and receipts after the three that write.
 pub fn hooks_block(command: &str) -> String {
     let command = yaml_quoted(command);
     format!(
-        "# Added by `termaxa init --hermes`: Hermes asks termaxa before each terminal\n\
-         # command, file write, patch and execute_code call, and refuses the call\n\
-         # when termaxa cannot answer (fail_closed). `termaxa doctor` checks it.\n\
+        "# Added by `termaxa init --hermes`: Hermes asks termaxa before it runs a\n\
+         # command or Python, writes a file, types into a running program or puts a\n\
+         # script on a schedule, and refuses the call when termaxa cannot answer\n\
+         # (fail_closed). `termaxa doctor` checks it.\n\
          hooks:\n  \
          pre_tool_call:\n    \
          - matcher: \"{PRE_MATCHER}\"\n      \
@@ -107,6 +118,9 @@ pub enum ConfigEdit {
     Edited(String),
     /// The gate's entry is there already.
     Wired,
+    /// It is there with the matcher an earlier `init --hermes` wrote; the
+    /// file with that matcher brought up to date and nothing else changed.
+    Widened(String),
     /// A `hooks:` block of the person's own is there, so the file is not
     /// edited; `termaxa` is a termaxa command in it, if one is.
     OwnHooks { termaxa: Option<String> },
@@ -126,7 +140,16 @@ pub fn config_with_hooks(original: &str, command: &str) -> Result<ConfigEdit> {
     let hooks = before.get("hooks");
     if let Some(hooks) = hooks.filter(|h| !is_empty(h)) {
         let pre = entries(hooks, "pre_tool_call");
-        if pre.iter().any(|e| e.command == command) {
+        if let Some(ours) = pre.iter().find(|e| e.command == command) {
+            if ours.matcher.as_deref() == Some(EARLIER_PRE_MATCHER) {
+                if let Some(widened) = with_matcher_widened(text, &before) {
+                    return Ok(ConfigEdit::Widened(if bom {
+                        format!("\u{feff}{widened}")
+                    } else {
+                        widened
+                    }));
+                }
+            }
             return Ok(ConfigEdit::Wired);
         }
         let termaxa = pre
@@ -174,6 +197,31 @@ pub fn config_with_hooks(original: &str, command: &str) -> Result<ConfigEdit> {
     } else {
         edited
     }))
+}
+
+/// `text` with the one matcher an earlier `init --hermes` wrote replaced by
+/// `PRE_MATCHER`, however the file quotes it: Hermes writes `config.yaml`
+/// whole when its own settings change. `None` where that text is not there
+/// once, or where anything but the matcher would say something else.
+fn with_matcher_widened(text: &str, before: &serde_yaml::Mapping) -> Option<String> {
+    let whole = |at: usize| {
+        let next = text[at + EARLIER_PRE_MATCHER.len()..].chars().next();
+        !matches!(next, Some('|')) && !text[..at].ends_with('|')
+    };
+    let at: Vec<usize> = text
+        .match_indices(EARLIER_PRE_MATCHER)
+        .map(|(i, _)| i)
+        .filter(|i| whole(*i))
+        .collect();
+    let [at] = at[..] else {
+        return None;
+    };
+    let mut out = text.to_string();
+    out.replace_range(at..at + EARLIER_PRE_MATCHER.len(), PRE_MATCHER);
+    let mut said = serde_yaml::to_string(before).ok()?;
+    let was = said.find(EARLIER_PRE_MATCHER)?;
+    said.replace_range(was..was + EARLIER_PRE_MATCHER.len(), PRE_MATCHER);
+    (serde_yaml::to_string(&parse_mapping(&out).ok()?).ok()? == said).then_some(out)
 }
 
 fn parse_mapping(text: &str) -> Result<serde_yaml::Mapping> {
@@ -699,5 +747,35 @@ mod tests {
             ["/opt/my tools/termaxa", "hook", "--hermes"]
         );
         assert_eq!(argv("termaxa \"hook", false), None);
+    }
+
+    /// A profile an earlier `init --hermes` wired is brought up to date by
+    /// running it again: the matcher names `process` too, in the quotes the
+    /// file has now, and nothing else in it moves.
+    #[test]
+    fn an_earlier_matcher_is_widened_in_place() {
+        let command = "termaxa hook --hermes";
+        let wired = hooks_block(command).replace(PRE_MATCHER, EARLIER_PRE_MATCHER);
+        for text in [
+            format!("model:\n  default: x\n\n{wired}"),
+            // As Hermes writes it back: no comment, no quotes.
+            format!(
+                "hooks:\n  pre_tool_call:\n  - command: {command}\n    fail_closed: true\n    \
+                 matcher: {EARLIER_PRE_MATCHER}\n    timeout: 30\nmodel: {{}}\n"
+            ),
+        ] {
+            let Ok(ConfigEdit::Widened(after)) = config_with_hooks(&text, command) else {
+                panic!("{text}");
+            };
+            assert_eq!(after, text.replace(EARLIER_PRE_MATCHER, PRE_MATCHER));
+            assert_eq!(
+                config_with_hooks(&after, command).unwrap(),
+                ConfigEdit::Wired,
+                "once"
+            );
+        }
+        // A matcher the person wrote is theirs.
+        let own = hooks_block(command).replace(PRE_MATCHER, "terminal");
+        assert_eq!(config_with_hooks(&own, command).unwrap(), ConfigEdit::Wired);
     }
 }

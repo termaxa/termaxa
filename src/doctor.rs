@@ -195,16 +195,14 @@ pub fn run(dir: &Path) -> Result<i32> {
             );
             println!("    {}", cyan("termaxa init --claude-code"));
         }
-        if wired.0 != HookState::Absent && leaves_out_powershell(&claude_settings) {
-            println!(
-                "    {}",
-                red("✗ the hook's matcher leaves out PowerShell — Claude Code's PowerShell tool runs unjudged")
-            );
-            println!("    {}", cyan("termaxa init --claude-code"));
-            problems.push(
-                "Claude Code hook's matcher leaves out PowerShell — `termaxa init --claude-code`"
-                    .to_string(),
-            );
+        if wired.0 != HookState::Absent {
+            for (line, remedy, problem) in
+                claude_gaps(&claude_settings, dir, crate::claude::version())
+            {
+                println!("    {}", red(&format!("✗ {line}")));
+                println!("    {}", cyan(remedy));
+                problems.push(problem);
+            }
         }
     }
 
@@ -272,8 +270,23 @@ pub fn run(dir: &Path) -> Result<i32> {
         if shown == Shown::Here {
             println!(
                 "    {}",
-                dim("live-tested Sep 2026 (v0.18); an ask is a refusal under Codex")
+                dim("live-tested Dec 2026 (0.30.2); an ask is a refusal under Codex")
             );
+            let project = codex_hooks.is_file();
+            let hooks = if project {
+                Some(&codex_hooks)
+            } else {
+                codex_hooks_global.as_ref().filter(|g| g.is_file())
+            };
+            if let Some(hooks) = hooks {
+                for (line, remedy, problem) in
+                    codex_gaps(hooks, dir, crate::child::version_of("codex"))
+                {
+                    println!("    {}", red(&format!("✗ {line}")));
+                    println!("    {}", cyan(remedy));
+                    problems.push(problem);
+                }
+            }
         }
     }
     let copilot_found = locate("copilot");
@@ -291,10 +304,19 @@ pub fn run(dir: &Path) -> Result<i32> {
                 &mut problems,
             );
             if shown == Shown::Here {
-                println!(
-                    "    {}",
-                    dim("dialect read from a live capture (Sep 2026); deny not yet seen in its UI (issue #10)")
-                );
+                println!("    {}", dim("live-tested Dec 2026 (0.30.2)"));
+                if copilot_hooks.is_file() && crate::copilot::trusts(dir) == Some(false) {
+                    println!(
+                        "    {}",
+                        red("✗ Copilot has not been told to trust this folder: `copilot -p` runs commands without the hook")
+                    );
+                    println!("    {}", cyan("copilot    # and say you trust the folder"));
+                    problems.push(
+                        "Copilot does not trust this folder, so `copilot -p` skips the hook — \
+                         `copilot    # and say you trust the folder`"
+                            .into(),
+                    );
+                }
             }
         }
     }
@@ -939,6 +961,25 @@ fn report_hermes(dir: &Path, problems: &mut Vec<String>) -> bool {
                 None => (HookState::Dead, None),
             };
             report_agent(NAME, state, FIX, UNGATED, problems);
+            let left_out = crate::hermes::NEWLY_NAMED
+                .into_iter()
+                .filter(|t| {
+                    crate::hermes::matcher_covers(entry.matcher.as_deref(), t) == Some(false)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !left_out.is_empty() {
+                println!(
+                    "    {}",
+                    red(&format!(
+                        "✗ the hook's matcher leaves out {left_out} — what Hermes types into a program, runs as Python or puts on a schedule there is unjudged"
+                    ))
+                );
+                println!("    {}", cyan(FIX));
+                problems.push(format!(
+                    "{NAME} hook's matcher leaves out {left_out} — `{FIX}`"
+                ));
+            }
             if !entry.fail_closed {
                 println!(
                     "    {}",
@@ -1173,12 +1214,127 @@ pub(crate) fn probe_allowed(cmd: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// What Claude Code runs past the hook `settings` registers: what to say,
+/// what to do, and the problem.
+fn claude_gaps(
+    settings: &Path,
+    dir: &Path,
+    version: Option<[u32; 3]>,
+) -> Vec<(String, &'static str, String)> {
+    use crate::claude::{shown, ASKS_ABOUT_SKILLS, MONITOR_IS_BASH};
+    const INIT: &str = "termaxa init --claude-code";
+    let mut gaps = Vec::new();
+    let mut gap = |line: String, remedy: &'static str, problem: &str| {
+        gaps.push((line, remedy, format!("{problem} — `{remedy}`")));
+    };
+    if leaves_out(settings, "PowerShell") {
+        gap(
+            "the hook's matcher leaves out PowerShell — Claude Code's PowerShell tool runs \
+             unjudged"
+                .into(),
+            INIT,
+            "Claude Code hook's matcher leaves out PowerShell",
+        );
+    }
+    // From 2.1.314 on a hook on `Bash` runs for this tool too.
+    if version.is_some_and(|v| v < MONITOR_IS_BASH) && leaves_out(settings, "Monitor") {
+        gap(
+            format!(
+                "the hook's matcher leaves out Monitor — before {} Claude Code runs that tool's \
+                 commands unjudged",
+                shown(MONITOR_IS_BASH)
+            ),
+            INIT,
+            "Claude Code hook's matcher leaves out Monitor",
+        );
+    }
+    // A project's hooks know nothing of what a skill runs as it loads, or
+    // of what its file declares, unless they are asked about both. An older
+    // Claude Code asks about the first of these nowhere.
+    let old = version.is_some_and(|v| v < ASKS_ABOUT_SKILLS);
+    if (!old && !crate::claude::judges_skills(dir)) || leaves_out(settings, "Skill") {
+        gap(
+            "a skill's own commands and hooks run unjudged".into(),
+            INIT,
+            "Claude Code runs a skill's own commands past the hook",
+        );
+    }
+    if old {
+        gap(
+            format!(
+                "this Claude Code runs the commands written into a skill and asks no hook ({} \
+                 does)",
+                shown(ASKS_ABOUT_SKILLS)
+            ),
+            "claude update",
+            "this Claude Code runs a skill's own commands past every hook",
+        );
+    }
+    gaps
+}
+
+/// What keeps Codex from asking the hook in `hooks` about a command, or
+/// from telling it all of it: what to say, what to do, and the problem.
+fn codex_gaps(
+    hooks: &Path,
+    dir: &Path,
+    version: Option<[u32; 3]>,
+) -> Vec<(String, &'static str, String)> {
+    use crate::codex::Trust;
+    let mut gaps = Vec::new();
+    let mut gap = |line: &str, remedy: &'static str, problem: &str| {
+        gaps.push((line.to_string(), remedy, format!("{problem} — `{remedy}`")));
+    };
+    let trust = crate::codex::home().and_then(|h| crate::codex::trust(hooks, &h, version));
+    match trust {
+        Some(Trust::No) => gap(
+            "nobody has said yes to this hook in Codex: it runs commands without it",
+            "codex    # and approve the hook it shows",
+            "Codex has not been told to run the hook",
+        ),
+        Some(Trust::ToAnEarlierOne) => gap(
+            "the hook has changed since somebody said yes to it in Codex: until they do again, \
+             Codex runs commands without it",
+            "codex    # and approve the hook it shows",
+            "Codex has not been told to run the hook as it is now",
+        ),
+        Some(Trust::SwitchedOff) => gap(
+            "the hook is switched off in Codex",
+            "codex    # /hooks, and switch it on",
+            "the hook is switched off in Codex",
+        ),
+        Some(Trust::Yes) | None => {}
+    }
+    if crate::codex::opens_terminals(dir) {
+        gap(
+            "Codex can open a terminal and type into it, and no hook is told what",
+            "termaxa init --codex",
+            "Codex can type into a terminal past the hook",
+        );
+    }
+    if !hooks_fail_closed(hooks) {
+        gap(
+            "a termaxa that cannot start, fails or times out lets the command run",
+            "termaxa init --codex",
+            "Codex's hook does not fail closed",
+        );
+    }
+    if version.is_some_and(|v| v < [0, 166, 0]) {
+        gap(
+            "this Codex does not tell a hook which directory a command was given (0.166 does)",
+            "codex update",
+            "this Codex hides a command's directory from the hook",
+        );
+    }
+    gaps
+}
+
 /// Whether a Claude Code settings file registers `termaxa hook` under
-/// `PreToolUse` and no such registration's matcher lets Claude Code's
-/// `PowerShell` tool through, as `init` wrote it before it named that tool.
-/// A matcher `hook::claude_matcher_covers` cannot read is no evidence either
-/// way, and is not reported.
-fn leaves_out_powershell(settings: &Path) -> bool {
+/// `PreToolUse` and no such registration's matcher lets `tool` through, as
+/// `init` wrote it before it named that tool. A matcher
+/// `hook::claude_matcher_covers` cannot read is no evidence either way, and
+/// is not reported.
+fn leaves_out(settings: &Path, tool: &str) -> bool {
     let Some(pre) = std::fs::read_to_string(settings)
         .ok()
         .and_then(|t| {
@@ -1194,10 +1350,7 @@ fn leaves_out_powershell(settings: &Path) -> bool {
         .flatten()
         .filter(|g| g.get("hooks").is_some_and(crate::hook::names_termaxa_hook))
         .map(|g| {
-            crate::hook::claude_matcher_covers(
-                g.get("matcher").and_then(|m| m.as_str()),
-                "PowerShell",
-            )
+            crate::hook::claude_matcher_covers(g.get("matcher").and_then(|m| m.as_str()), tool)
         })
         .collect();
     !ours.is_empty() && ours.iter().all(|covers| *covers == Some(false))
@@ -1205,7 +1358,8 @@ fn leaves_out_powershell(settings: &Path) -> bool {
 
 /// Whether a Claude Code settings file registers a Termaxa hook at
 /// PreToolUse and every one there fails closed, `"onFailure": "block"`, as
-/// `init` writes it (`init::fail_closed`). Read like `leaves_out_powershell`.
+/// `init` writes it (`init::fail_closed`), or a Codex hooks file, which has
+/// the same shape. Read like `leaves_out`.
 pub(crate) fn hooks_fail_closed(settings: &Path) -> bool {
     let Some(pre) = std::fs::read_to_string(settings)
         .ok()
@@ -1484,8 +1638,97 @@ mod tests {
             ("other", "Bash", "./scripts/lint-shell.sh", false),
         ] {
             let f = tmp.file(&format!("{at}/settings.json"), &wired(matcher, command));
-            assert_eq!(leaves_out_powershell(&f), named, "{at}");
+            assert_eq!(leaves_out(&f, "PowerShell"), named, "{at}");
         }
+    }
+
+    /// What Claude Code runs past a registration an earlier `init` wrote, by
+    /// the version that is there: `Monitor`'s commands before 2.1.314, and a
+    /// skill's own, whatever the version, unless the hook is asked about both
+    /// its launch and its lines.
+    #[test]
+    fn what_claude_code_runs_past_the_hook_is_named() {
+        let mut env = crate::testutil::TestEnv::new("doc-gaps");
+        let user = env.root().join("user");
+        env.set_var("CLAUDE_CONFIG_DIR", &user);
+        let tmp = TempTree::new("doc-gaps-files");
+        let (new, old) = (Some([2, 1, 358]), Some([2, 1, 300]));
+        let ours = r#""hooks":[{"type":"command","command":"termaxa hook"}]"#;
+        let file = |at: &str, matchers: &[&str]| {
+            let groups: Vec<String> = matchers
+                .iter()
+                .map(|m| format!(r#"{{"matcher":"{m}",{ours}}}"#))
+                .collect();
+            let text = format!(r#"{{"hooks":{{"PreToolUse":[{}]}}}}"#, groups.join(","));
+            tmp.file(&format!("{at}/.claude/settings.json"), &text)
+        };
+        let named = |settings: &Path, version| -> String {
+            let dir = settings.parent().unwrap().parent().unwrap();
+            claude_gaps(settings, dir, version)
+                .into_iter()
+                .map(|(line, remedy, _)| format!("{line} {remedy}\n"))
+                .collect()
+        };
+        let earlier = file("earlier", &["Bash|PowerShell"]);
+        for (version, monitor) in [(new, false), (old, true), (None, false)] {
+            let said = named(&earlier, version);
+            assert_eq!(said.contains("Monitor"), monitor, "{version:?}: {said}");
+            assert!(said.contains("a skill's own"), "{version:?}: {said}");
+        }
+        // Wired by this `init`: a Claude Code that knows the event is to be
+        // wired for it, and an older one is to be updated.
+        let now = file("now", &["Bash|PowerShell|Monitor", "Skill|Agent|Task"]);
+        let said = named(&now, old);
+        assert!(
+            said.contains("asks no hook (2.1.332 does) claude update"),
+            "{said}"
+        );
+        assert_eq!(said.lines().count(), 1, "{said}");
+        assert!(named(&now, new).contains("a skill's own"));
+        let dir = now.parent().unwrap().parent().unwrap();
+        crate::claude::install_skill_hook(dir, new).unwrap();
+        assert_eq!(named(&now, new), "");
+        assert_eq!(named(&now, None), "");
+    }
+
+    /// What keeps Codex from asking the hook, or from telling it all: each
+    /// is named with what to do about it, and a project `init` has just
+    /// wired waits for one thing, the person's yes in Codex.
+    #[test]
+    fn what_keeps_codex_from_asking_the_hook_is_named() {
+        let mut env = crate::testutil::TestEnv::new("doc-codex");
+        let root = env.root().to_path_buf();
+        let codex_home = root.join("codex-home");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        env.set_var("CODEX_HOME", &codex_home);
+        let proj = root.join("proj");
+        std::fs::create_dir_all(proj.join(".codex")).unwrap();
+        let hooks = proj.join(".codex").join("hooks.json");
+        std::fs::write(
+            &hooks,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash|apply_patch","hooks":[{"type":"command","command":"termaxa hook","timeout":15}]}]}}"#,
+        )
+        .unwrap();
+        let named = |version| -> Vec<String> {
+            codex_gaps(&hooks, &proj, version)
+                .into_iter()
+                .map(|(line, _, _)| line)
+                .collect()
+        };
+        let all = named(Some([0, 155, 1]));
+        for (line, what) in all.iter().zip([
+            "nobody has said yes",
+            "open a terminal and type into it",
+            "lets the command run",
+            "which directory a command was given",
+        ]) {
+            assert!(line.contains(what), "{all:?}");
+        }
+        assert_eq!(all.len(), 4, "{all:?}");
+        crate::codex::install(&proj).unwrap();
+        let left = named(Some([0, 180, 0]));
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].contains("nobody has said yes"), "{left:?}");
     }
 
     /// A Claude Code registration fails closed when each Termaxa handler at

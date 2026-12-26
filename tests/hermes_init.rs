@@ -121,7 +121,10 @@ fn init_hermes_wires_the_profile_once() {
     assert!(command.ends_with(" hook --hermes"), "{command}");
     assert_eq!(
         pre[0]["matcher"].as_str(),
-        Some("terminal|write_file|patch|execute_code")
+        Some(
+            "terminal|write_file|patch|execute_code|browser_exec|process|process_manage|cronjob|\
+             cronjob_manage"
+        )
     );
     assert_eq!(pre[0]["fail_closed"].as_bool(), Some(true));
     assert_eq!(
@@ -246,4 +249,21 @@ fn doctor_reads_the_hermes_wiring() {
         "{}",
         narrow.stdout
     );
+
+    // What `init` wrote through 0.30.1 names none of the other tools that
+    // start a program: doctor says which, and running `init` again adds them.
+    let earlier = read(&config).replace(
+        "write_file|patch|browser_exec|process|process_manage|cronjob|cronjob_manage",
+        "terminal|write_file|patch|execute_code",
+    );
+    std::fs::write(&config, &earlier).expect("config must be writable");
+    let said = termaxa(&s, &["doctor"]).stdout;
+    assert!(
+        said.contains("leaves out process_manage, browser_exec, cronjob_manage"),
+        "{said}"
+    );
+    termaxa(&s, &["init", "--hermes"]);
+    assert_ne!(read(&config), earlier);
+    let said = termaxa(&s, &["doctor"]).stdout;
+    assert!(!said.contains("leaves out"), "{said}");
 }

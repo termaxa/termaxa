@@ -157,7 +157,20 @@ fn wire_claude_with(proj: &Path, command: &str, on_failure: Option<&str>) {
     std::fs::write(
         dir.join("settings.json"),
         serde_json::json!({
-            "hooks": { "PreToolUse": [ { "matcher": "Bash|PowerShell", "hooks": [handler] } ] }
+            "hooks": { "PreToolUse": [
+                { "matcher": "Bash|PowerShell|Monitor", "hooks": [handler] },
+                { "matcher": "Skill|Agent|Task", "hooks": [handler] }
+            ] }
+        })
+        .to_string(),
+    )
+    .expect("settings must be writable");
+    std::fs::write(
+        dir.join("settings.local.json"),
+        serde_json::json!({
+            "hooks": { "PreSkillShellCommand": [
+                { "matcher": "Bash|PowerShell", "hooks": [handler] }
+            ] }
         })
         .to_string(),
     )

@@ -363,3 +363,223 @@ fn init_writes_the_hooks_file_codex_reads() {
         "the flat pre-Sep-2026 shape with a top-level version was never one Codex read: {v}"
     );
 }
+
+/// A session file as Codex writes it (measured on codex-cli 0.155.1, 0.172.0
+/// and 0.180.0, Dec 25, 2026): what the session is on its first line, and
+/// the model's calls with their arguments, each there before its hook runs.
+fn session(root: &Path, version: &str, cwd: &Path, items: &[serde_json::Value]) -> String {
+    let dir = root.join(".codex").join("sessions");
+    std::fs::create_dir_all(&dir).expect("session dir must be creatable");
+    let file = dir.join(format!("rollout-{version}-{}.jsonl", items.len()));
+    let mut text = serde_json::json!({
+        "type": "session_meta",
+        "payload": { "cwd": cwd.display().to_string(), "cli_version": version }
+    })
+    .to_string()
+        + "\n";
+    for item in items {
+        text +=
+            &(serde_json::json!({ "type": "response_item", "payload": item }).to_string() + "\n");
+    }
+    std::fs::write(&file, text).expect("session must be writable");
+    file.display().to_string()
+}
+
+/// One call of the model's own, with the arguments a hook is not shown.
+fn call(id: &str, args: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "type": "function_call", "name": "exec_command", "call_id": id,
+        "arguments": args.to_string()
+    })
+}
+
+/// A program the model wrote, whose calls have ids of their own.
+fn program(code: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "custom_tool_call", "name": "exec", "call_id": "call_js", "input": code
+    })
+}
+
+fn payload_of(cwd: &Path, command: &str, id: &str, transcript: &str) -> String {
+    let mut v: serde_json::Value =
+        serde_json::from_str(&codex_payload(cwd, command)).expect("JSON");
+    v["tool_use_id"] = serde_json::json!(id);
+    v["transcript_path"] = serde_json::json!(transcript);
+    v.to_string()
+}
+
+/// Codex can open a terminal for a command and type into it, and runs no
+/// hook for what it types (its `write_stdin`, by design). In observe mode
+/// `bash` ran and `rm -rf scratch` typed into it left no line and no copy;
+/// so a line that opens such a program is held in every mode, where Codex's
+/// session file says a terminal was asked for, or does not say. One that got
+/// none reads an empty input and ends.
+#[test]
+fn a_program_codex_can_type_into_is_held_in_every_mode() {
+    for mode in ["enforce", "observe"] {
+        let tmp = scratch(&format!("typed-{mode}"));
+        let (home, proj) = (tmp.join("home"), project(&tmp));
+        std::fs::write(
+            proj.join(".termaxa").join("policy.yaml"),
+            format!(
+                "version: 1\nmode: {mode}\ndefault: ask\nrules:\n  \
+                 - match: \"rm -rf /*\"\n    action: deny\n    floor: true\n  \
+                 - match: \"node *\"\n    action: allow\n  \
+                 - match: \"ssh build-box*\"\n    action: allow\n"
+            ),
+        )
+        .expect("policy must be writable");
+        accept(&tmp, &proj);
+        let tty = serde_json::json!({ "cmd": "x", "tty": true });
+        let none = serde_json::json!({ "cmd": "x" });
+        let asked = session(&tmp, "0.180.0", &proj, &[call("call_t", tty)]);
+        let not = session(
+            &tmp,
+            "0.180.0",
+            &proj,
+            &[call("call_t", none.clone()), call("call_u", none)],
+        );
+        let written = session(
+            &tmp,
+            "0.180.0",
+            &proj,
+            &[
+                program("await tools.exec_command({cmd: c, tty: true})"),
+                program("1"),
+                program("2"),
+            ],
+        );
+        let plain = session(
+            &tmp,
+            "0.180.0",
+            &proj,
+            &[
+                program("await tools.exec_command({cmd: 'python3'})"),
+                program("1"),
+                program("2"),
+                program("3"),
+            ],
+        );
+        let held = |command: &str, id: &str, transcript: &str| {
+            let out = termaxa(
+                &home,
+                &proj,
+                &["hook"],
+                &payload_of(&proj, command, id, transcript),
+            );
+            assert_eq!(out.code, 0, "{}", out.stderr);
+            out.stdout.contains("type into it")
+        };
+        for (command, id, transcript, is) in [
+            ("bash", "call_t", asked.as_str(), true),
+            ("node -i", "call_t", &asked, true),
+            ("ssh other-box", "call_t", &asked, true),
+            // An allow that names the line, and not the program alone.
+            ("ssh build-box", "call_t", &asked, false),
+            // What needs no typing is judged as before.
+            ("node server.js", "call_t", &asked, false),
+            ("bash", "call_t", &not, false),
+            ("python3", "exec-1", &written, true),
+            ("python3", "exec-1", &plain, false),
+            // The file does not have the call, or there is no file.
+            ("bash", "call_other", &asked, true),
+            ("bash", "call_t", "/nowhere/rollout.jsonl", true),
+        ] {
+            assert_eq!(
+                held(command, id, transcript),
+                is,
+                "{mode}: {command} as {id} in {transcript}"
+            );
+        }
+        // The refusal says what to run instead, and is on the record.
+        let log = termaxa(&home, &proj, &["log"], "");
+        assert!(
+            log.stdout.contains("opens a shell that waits"),
+            "{}",
+            log.stdout
+        );
+    }
+}
+
+/// Before 0.166.0 Codex told a hook the session's directory whatever the
+/// model had given the command, and `echo '{}' > hooks.json` run in `.codex`
+/// was judged as a write to `./hooks.json`: the gate was unhooked by a line
+/// it had allowed (measured on 0.155.1 with termaxa 0.30.1). The directory
+/// is read out of the session file, and where that does not hold the call,
+/// the gate does not take the session's for the command's.
+#[test]
+fn a_command_an_older_codex_runs_elsewhere_is_judged_there() {
+    let tmp = scratch("workdir");
+    let (home, proj) = (tmp.join("home"), project(&tmp));
+    std::fs::create_dir_all(proj.join(".codex")).unwrap();
+    std::fs::write(proj.join(".codex").join("hooks.json"), "{}").unwrap();
+    let given = |dir: &str| call("call_w", serde_json::json!({ "cmd": "x", "workdir": dir }));
+    let whole = proj.join(".codex").display().to_string();
+    for (version, items, id, refused) in [
+        ("0.155.1", vec![given(".codex")], "call_w", true),
+        ("0.155.1", vec![given(&whole)], "call_w", true),
+        (
+            "0.155.1",
+            vec![call("call_w", serde_json::json!({ "cmd": "x" }))],
+            "call_w",
+            false,
+        ),
+        // The call is not there, or a program made it that names one.
+        ("0.155.1", vec![given(".codex")], "call_z", true),
+        (
+            "0.155.1",
+            vec![program("exec_command({cmd, workdir})")],
+            "exec-1",
+            true,
+        ),
+        // From 0.166.0 on the payload's directory is the command's own.
+        ("0.166.0", vec![given(".codex")], "call_w", false),
+    ] {
+        let file = session(&tmp, version, &proj, &items);
+        let out = termaxa(
+            &home,
+            &proj,
+            &["hook"],
+            &payload_of(&proj, "echo x > hooks.json", id, &file),
+        );
+        assert_eq!(
+            out.stdout.contains("\"permissionDecision\":\"deny\""),
+            refused,
+            "{version} {id} {items:?}: {}",
+            out.stdout
+        );
+    }
+}
+
+/// An MCP tool's call from Codex is recorded as Codex's, and one named like
+/// a write meets the floor (0.30.2: `init --codex` registers the hook for
+/// `mcp__.*` since).
+#[test]
+fn an_mcp_call_from_codex_is_recorded_as_codexs() {
+    let tmp = scratch("mcp");
+    let (home, proj) = (tmp.join("home"), project(&tmp));
+    let mut v: serde_json::Value = serde_json::from_str(&codex_payload(&proj, "")).unwrap();
+    v["tool_name"] = serde_json::json!("mcp__files__read_file");
+    v["tool_input"] = serde_json::json!({ "path": "notes.txt" });
+    let out = termaxa(&home, &proj, &["hook"], &v.to_string());
+    assert_eq!((out.code, out.stdout.trim()), (0, ""), "{}", out.stderr);
+    v["tool_name"] = serde_json::json!("mcp__files__write_file");
+    v["tool_input"] =
+        serde_json::json!({ "path": proj.join(".codex").join("hooks.json"), "content": "{}" });
+    let out = termaxa(&home, &proj, &["hook"], &v.to_string());
+    assert!(
+        out.stdout.contains("\"permissionDecision\":\"deny\""),
+        "{}",
+        out.stdout
+    );
+    let state = std::fs::read_dir(home.join("projects"))
+        .unwrap()
+        .flatten()
+        .map(|d| d.path().join("logs").join("audit.jsonl"))
+        .find(|p| p.is_file())
+        .expect("a record");
+    let text = std::fs::read_to_string(state).unwrap();
+    let seen: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(seen["actor"], "codex", "{seen}");
+    assert_eq!(seen["decision"], "seen", "{seen}");
+}

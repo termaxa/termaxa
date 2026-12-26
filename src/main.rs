@@ -3,7 +3,10 @@ mod audit;
 mod backup;
 mod breaker;
 mod child;
+mod claude;
+mod codex;
 mod context;
+mod copilot;
 mod delete;
 mod demo;
 mod doctor;
@@ -34,6 +37,7 @@ mod sql;
 mod supervise;
 #[cfg(test)]
 mod testutil;
+mod typed;
 mod ui;
 mod vars;
 mod witness;
