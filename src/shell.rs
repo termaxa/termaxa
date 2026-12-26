@@ -4252,6 +4252,11 @@ fn runner_lines(
                     add("tmux".to_string(), l, false, posix);
                 }
             }
+            "screen" if in_bash => {
+                for l in screen_lines(rest) {
+                    add("screen".to_string(), l, false, posix);
+                }
+            }
             "wsl" => {
                 if let Some(l) = wsl_line(rest) {
                     add("wsl".to_string(), l, false, posix);
@@ -5049,7 +5054,10 @@ fn wsl_line(rest: &[String]) -> Option<String> {
 /// `split-window`, `respawn-pane` and `respawn-window` (one word is a line
 /// for the shell; more are a command run as words), what `send-keys` types
 /// into a pane up to an `Enter`, and the `-c` string tmux hands its shell.
-/// Commands joined by `;` (written `\;`) are read each.
+/// Text sent with no `Enter`, or key for key (`-l`), is read too where it is
+/// more than one word (0.30.2): the `Enter` can come with the next call, and
+/// `y` or `:q` is no command. Commands joined by `;` (written `\;`) are read
+/// each.
 fn tmux_lines(rest: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -5103,35 +5111,74 @@ fn tmux_lines(rest: &[String]) -> Vec<String> {
                     if !a.starts_with('-') || a == "-" {
                         break;
                     }
-                    if a.contains(['l', 'H', 'X']) {
-                        literal = true;
+                    // `-H` takes characters by their numbers, and `-X` a
+                    // command of tmux's copy mode.
+                    if a.contains(['H', 'X']) {
+                        k = args.len();
+                        break;
                     }
+                    literal |= a.contains('l');
                     k += if a.ends_with('N') || a.ends_with('t') {
                         2
                     } else {
                         1
                     };
                 }
-                if literal {
-                    continue;
-                }
                 let mut typed = String::new();
                 for key in args.get(k..).unwrap_or_default() {
                     match key.as_str() {
+                        _ if literal => typed.push_str(key),
                         "Enter" | "C-m" | "KPEnter" | "C-j" => {
                             if !typed.trim().is_empty() {
                                 out.push(std::mem::take(&mut typed));
                             }
                         }
                         "C-c" | "C-u" => typed.clear(),
+                        "Space" => typed.push(' '),
                         _ => typed.push_str(key),
                     }
                 }
+                out.extend(typed_lines(&typed));
             }
             _ => {}
         }
     }
     out
+}
+
+/// What of a text typed into a running program is a line for its shell: each
+/// line it ends itself, and what is left where that is more than one word.
+fn typed_lines(text: &str) -> Vec<String> {
+    let (ended, rest) = match text.rfind(['\n', '\r']) {
+        Some(at) => text.split_at(at + 1),
+        None => ("", text),
+    };
+    ended
+        .split(['\n', '\r'])
+        .chain((rest.split_whitespace().count() > 1).then_some(rest))
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// What `screen -X stuff '…'` types into a window, where `^M`, `\r`, `\n` and
+/// their octal spellings end a line.
+fn screen_lines(rest: &[String]) -> Vec<String> {
+    let Some(text) = rest
+        .iter()
+        .position(|t| t == "-X")
+        .and_then(|at| rest.get(at + 1..))
+        .filter(|command| command.first().is_some_and(|c| c == "stuff"))
+        .and_then(|command| command.get(1))
+    else {
+        return Vec::new();
+    };
+    let mut text = text.clone();
+    for end in ["^M", "^J", "\\r", "\\n", "\\015", "\\012"] {
+        text = text.replace(end, "\n");
+    }
+    typed_lines(&text)
 }
 
 /// The shell this segment's command is, when it reads its commands from its
@@ -5482,7 +5529,7 @@ fn alias_definitions(command: &str) -> Vec<(String, String)> {
 
 /// Words as a shell reads them back: each one that holds anything but plain
 /// characters single-quoted, so the line splits where the words did.
-fn quote_words(words: &[String]) -> String {
+pub(crate) fn quote_words(words: &[String]) -> String {
     let mut out = String::new();
     for (k, w) in words.iter().enumerate() {
         if k > 0 {
@@ -7829,10 +7876,31 @@ mod tests {
             "kubectl debug",
             true,
         );
-        // Typed but never run, or no command at all.
+        // Typed with the `Enter` left for the next call.
         for line in [
-            "tmux send-keys -l 'kubectl delete pod web-1' Enter",
             "tmux send-keys -t dev 'kubectl delete pod web-1'",
+            "tmux send-keys -t dev -l 'kubectl delete pod web-1'",
+            "tmux send-keys -t dev kubectl Space 'delete pod web-1'",
+        ] {
+            has(line, k, "tmux", false);
+        }
+        for line in [
+            "screen -S dev -X stuff 'kubectl delete pod web-1^M'",
+            r"screen -S dev -p 0 -X stuff 'kubectl delete pod web-1\n'",
+            "screen -X stuff 'kubectl delete pod web-1'",
+        ] {
+            has(line, k, "screen", false);
+        }
+        // Keys that answer or steer a program, or no command at all.
+        for line in [
+            "tmux send-keys -t dev -l y",
+            "tmux send-keys -t dev C-c",
+            "tmux send-keys -t dev -X cancel",
+            "tmux send-keys -t dev -H 72 6d",
+            "tmux send-keys -t dev Up Up",
+            "screen -X quit",
+            "screen -S dev -X stuff y",
+            "screen -ls",
             "wsl --list",
             "wsl --shutdown",
             "vagrant up",
