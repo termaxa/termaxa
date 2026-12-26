@@ -763,6 +763,25 @@ impl Decision {
     pub fn held_in_every_mode(&self) -> bool {
         self.action == Action::Deny && self.source == DecisionSource::Unread
     }
+
+    /// An ask by a rule on the file a command changes (`match_path`), and
+    /// not by one on the command's words.
+    fn asked_by_a_path(&self) -> bool {
+        self.action == Action::Ask
+            && self.source == DecisionSource::ExplicitRule
+            && self
+                .matched_rule
+                .as_deref()
+                .is_some_and(|m| m.starts_with("path:"))
+    }
+
+    /// A verdict that counts wherever in the line, and in whichever reading
+    /// of it, it is found: a rule's deny, and an ask by a path rule, which
+    /// is about the file and not about how the line spells it (0.30.2).
+    fn counts_in_any_reading(&self) -> bool {
+        (self.action == Action::Deny && self.source == DecisionSource::ExplicitRule)
+            || self.asked_by_a_path()
+    }
 }
 
 /// `text`, cut to `max` characters with an ellipsis, for a reason a person
@@ -1237,13 +1256,24 @@ impl Policy {
         &self,
         targets: &[crate::resolve::ResolvedTarget],
     ) -> Option<Decision> {
-        let (_, rule, target, role) = self.path_rule_for(targets)?;
-        Some(Decision {
+        let hit = self.path_rule_for(targets)?;
+        Some(Self::by_path(&hit, ""))
+    }
+
+    /// The verdict of a path rule that matched, in the one sentence both
+    /// doors use. The role is in it, not just in the type. A move that
+    /// reported "overwriting .env" was correct in its verdict and wrong in
+    /// its explanation: `mv` does not overwrite the source, it REMOVES it.
+    /// The rule's reason is written for one case; the role says which case
+    /// this actually is, and a human approving a prompt should not have to
+    /// know that the two can differ.
+    fn by_path((_, rule, target, role): &PathHit<'_>, note: &str) -> Decision {
+        Decision {
             action: rule.action,
             source: DecisionSource::ExplicitRule,
             matched_rule: Some(rule.label()),
             reason: format!(
-                "target `{}` ({}) — {}",
+                "target `{}` ({}) — {}{note}",
                 target,
                 role.effect(),
                 rule.reason.clone().unwrap_or_else(|| format!(
@@ -1251,7 +1281,7 @@ impl Policy {
                     rule.match_path.clone().unwrap_or_default()
                 ))
             ),
-        })
+        }
     }
 
     /// Is this substitution's inner text something the policy explicitly
@@ -2028,9 +2058,12 @@ impl Policy {
             // trouble, not something the line was caught doing. A value the
             // line assigns that the reading's shell computes in a way the
             // gate does not is the line's (`Segment::uncomputed`).
-            let uncomputed = d.source == DecisionSource::Unread && d.reason.contains(UNCOMPUTED);
-            if d.action != Action::Deny || (d.source != DecisionSource::ExplicitRule && !uncomputed)
-            {
+            // And an ask by a path rule is about a file the line changes
+            // when that shell runs it (`counts_in_any_reading`, 0.30.2).
+            let uncomputed = d.action == Action::Deny
+                && d.source == DecisionSource::Unread
+                && d.reason.contains(UNCOMPUTED);
+            if !uncomputed && !d.counts_in_any_reading() {
                 continue;
             }
             refused.push(Spelling {
@@ -2147,15 +2180,16 @@ impl Policy {
         // branch --show-current)` in it is still judged as that one command,
         // unless what the substitution runs is denied.
         let spoken = segments.iter().filter(|s| !s.inside).count();
-        let denied_inside = spoken <= 1
+        let decides = |d: &Decision| d.action == Action::Deny || d.asked_by_a_path();
+        let decided_inside = spoken <= 1
             && segments.iter().filter(|s| s.inside).any(|s| {
                 if s.elsewhere {
                     self.deny_rule_for(s).is_some()
                 } else {
-                    self.evaluate_segment(s, &ctx.for_segment(s), aside).action == Action::Deny
+                    decides(&self.evaluate_segment(s, &ctx.for_segment(s), aside))
                 }
             });
-        if spoken <= 1 && !denied_inside {
+        if spoken <= 1 && !decided_inside {
             // A file written through a literal heredoc (`cat > page.tsx
             // <<'EOF' … EOF`) is judged as the write, by its path, the way
             // the Write tool is: the segment leaves the body out, the line
@@ -2209,16 +2243,15 @@ impl Policy {
             }
             // A command the shell runs out of another's words (`$( … )`,
             // backticks, `<( … )`): judged where it runs, by string rules
-            // and path rules alike, and only a deny is taken from it. What
-            // the line asked or allowed without it, it asks or allows with
-            // it: a substitution the policy does not explicitly allow still
-            // escalates the segment it sits in, as before (`context`).
+            // and path rules alike, and only a deny is taken from it, or an
+            // ask by a path rule, which is about a file it changes (0.30.2).
+            // What the line asked or allowed without it, it asks or allows
+            // with it: a substitution the policy does not explicitly allow
+            // still escalates the segment it sits in, as before (`context`).
             if seg.inside {
                 let d = self.evaluate_segment(seg, &seg_ctx, aside);
                 let d = self.made_bare_refusal(&made, i, seg, ctx, d);
-                if d.action == Action::Deny
-                    && worst.as_ref().is_none_or(|(_, w)| self.outranks(&d, w))
-                {
+                if decides(&d) && worst.as_ref().is_none_or(|(_, w)| self.outranks(&d, w)) {
                     worst = Some((i, d));
                 }
                 continue;
@@ -2441,10 +2474,7 @@ impl Policy {
         DEPTH.with(|c| c.set(depth + 1));
         let a = self.evaluate_command(&run.line, &at);
         DEPTH.with(|c| c.set(depth));
-        if a.action != Action::Deny
-            || a.source != DecisionSource::ExplicitRule
-            || !self.outranks(&a, &d)
-        {
+        if !a.counts_in_any_reading() || !self.outranks(&a, &d) {
             return d;
         }
         Decision {
@@ -2520,7 +2550,7 @@ impl Policy {
             ..Aside::default()
         };
         let d = self.evaluate_with(&open, ctx, &mut standing);
-        if d.action != Action::Deny || d.source != DecisionSource::ExplicitRule {
+        if !d.counts_in_any_reading() {
             aside.spelled.push((open, ctx.cwd.clone()));
             return written;
         }
@@ -2985,57 +3015,37 @@ impl Policy {
             .then_some((t, name.clone()))
         });
 
-        match (path_hit, shape_deny) {
-            (Some((_, rule, target, role)), _) if rule.action == Action::Deny => {
+        if let Some(hit) = path_hit
+            .as_ref()
+            .filter(|(_, r, _, _)| r.action == Action::Deny)
+        {
+            return Self::by_path(hit, in_a_comment);
+        }
+        if let Some(t) = shape_deny {
+            let why = t
+                .shapes
+                .iter()
+                .map(|s| s.label())
+                .collect::<Vec<_>>()
+                .join(", ");
+            // Only fails closed when it is WORSE than what the string
+            // rules concluded - an explicit allow is still an allow.
+            // A default is no rule about this target: until 0.28.0 a
+            // `default: allow` counted as an explicit allow here, and
+            // `rm -r $HOME/.claude` ran, against what SECURITY.md says.
+            let base_sev = best.map_or(severity(Action::Ask), |(_, r)| severity(r.action));
+            if base_sev < severity(Action::Deny) && base_sev > severity(Action::Allow) {
                 return Decision {
-                    action: rule.action,
-                    source: DecisionSource::ExplicitRule,
-                    matched_rule: Some(rule.label()),
-                    // The role is in the sentence, not just in the type. A
-                    // move that reported "overwriting .env" was correct in
-                    // its verdict and wrong in its explanation: `mv` does not
-                    // overwrite the source, it REMOVES it. The rule's reason
-                    // is written for one case; the role says which case this
-                    // actually is, and a human approving a prompt should not
-                    // have to know that the two can differ.
+                    action: Action::Deny,
+                    source: DecisionSource::Context,
+                    matched_rule: None,
                     reason: format!(
-                        "target `{}` ({}) — {}{in_a_comment}",
-                        target,
-                        role.effect(),
-                        rule.reason.clone().unwrap_or_else(|| format!(
-                            "matched path rule `{}`",
-                            rule.match_path.clone().unwrap_or_default()
-                        ))
+                        "target `{}` cannot be resolved and {} — refusing rather than \
+                         guessing what it points at",
+                        t.as_written, why
                     ),
                 };
             }
-            (_, Some(t)) => {
-                let why = t
-                    .shapes
-                    .iter()
-                    .map(|s| s.label())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                // Only fails closed when it is WORSE than what the string
-                // rules concluded - an explicit allow is still an allow.
-                // A default is no rule about this target: until 0.28.0 a
-                // `default: allow` counted as an explicit allow here, and
-                // `rm -r $HOME/.claude` ran, against what SECURITY.md says.
-                let base_sev = best.map_or(severity(Action::Ask), |(_, r)| severity(r.action));
-                if base_sev < severity(Action::Deny) && base_sev > severity(Action::Allow) {
-                    return Decision {
-                        action: Action::Deny,
-                        source: DecisionSource::Context,
-                        matched_rule: None,
-                        reason: format!(
-                            "target `{}` cannot be resolved and {} — refusing rather than \
-                             guessing what it points at",
-                            t.as_written, why
-                        ),
-                    };
-                }
-            }
-            _ => {}
         }
         if let Some((t, name)) = guarded_name {
             if best.is_some_and(|(_, r)| r.action == Action::Allow) {
@@ -3050,6 +3060,38 @@ impl Policy {
                     ),
                 };
             }
+        }
+
+        // A path rule that asks is asked of a command as it is of a native
+        // write (0.30.2). Through 0.30.1 only one that refuses was, so under
+        // a rule that asks about `*/migrations/*` the Write tool asked and
+        // `echo x > migrations/1.sql` was allowed by `echo *`. It outranks
+        // an allow and the default; a deny stands, the default's among them.
+        if let Some(hit) = path_hit
+            .as_ref()
+            .filter(|(_, r, _, _)| r.action == Action::Ask)
+        {
+            let stands = match best {
+                Some((at, r)) => {
+                    r.action == Action::Deny || (r.action == Action::Ask && at < hit.0)
+                }
+                None => self.default == Action::Deny,
+            };
+            if !stands {
+                return Self::by_path(hit, "");
+            }
+        }
+        // And a rule that asks about a command's words is read through
+        // `sudo` and past a program's directory, as one that refuses is,
+        // where no rule names the line as written: under `default: allow`
+        // and a rule that asks about `git push*`, `sudo git push` and
+        // `/usr/bin/git push` ran unasked (0.30.2). An allow a rule gives
+        // the line stands, and so does a default that denies.
+        if best.is_none() && self.default != Action::Deny {
+            best =
+                self.rules.iter().enumerate().find(|(_, r)| {
+                    r.action == Action::Ask && deny_only.iter().any(|v| r.matches(v))
+                });
         }
 
         match best {
@@ -6396,6 +6438,143 @@ mod combined_gate_tests {
         let ordinary = p.evaluate_command("cat /dev/null > ./notes.md", &here());
         assert_eq!(ordinary.action, Action::Allow);
         assert_eq!(ordinary.matched_rule.as_deref(), Some("cat *"));
+    }
+
+    /// A path rule that asks is asked of a command as it is of a native
+    /// write (0.30.2). Through 0.30.1 the two doors read it differently: the
+    /// Write tool asked and `echo x > migrations/1.sql` was allowed by
+    /// `echo *`, because the walk took only a refusal from a path rule.
+    #[test]
+    fn a_path_rule_that_asks_is_asked_of_a_command_too() {
+        let tmp = crate::testutil::TempTree::new("policy-path-ask");
+        let dir = tmp.path().to_path_buf();
+        std::fs::create_dir_all(dir.join("migrations")).unwrap();
+        for f in ["migrations/1.sql", "a.sql", "notes.txt"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        let ctx = crate::resolve::EvalContext::at(&dir);
+        let parse = |default: &str, more: &str| -> Policy {
+            serde_yaml::from_str(&format!(
+                "version: 1\ndefault: {default}\nrules:\n{more}\
+                 \x20 - match: \"echo *\"\n    action: allow\n\
+                 \x20 - match: \"cp *\"\n    action: allow\n\
+                 \x20 - match: \"rm *\"\n    action: allow\n\
+                 \x20 - match: \"cd *\"\n    action: allow\n\
+                 \x20 - match: \"cat *\"\n    action: allow\n\
+                 \x20 - match: \"tee *\"\n    action: allow\n\
+                 \x20 - match: \"find *\"\n    action: allow\n\
+                 \x20 - match_path: \"*/migrations/*\"\n    action: ask\n    \
+                 reason: \"An applied migration is history.\"\n"
+            ))
+            .unwrap()
+        };
+        let p = parse("ask", "");
+        for line in [
+            "echo x > migrations/1.sql",
+            "echo x >> ./migrations/new.sql",
+            "cp a.sql migrations/1.sql",
+            "cp a.sql migrations/",
+            "rm migrations/1.sql",
+            "rm -r migrations",
+            "mv migrations/1.sql /tmp/x",
+            "sed -i s/a/b/ migrations/1.sql",
+            "cd migrations && echo x > 2.sql",
+            "echo ok; echo x | tee migrations/1.sql",
+            "bash -c 'echo x > migrations/1.sql'",
+            // Where the shell opens the word, and inside a substitution, a
+            // name `find` hands over.
+            "echo x > migrations/{1,2}.sql",
+            "echo $(echo x > migrations/1.sql)",
+            "find migrations -name '*.sql' -exec rm {} +",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Ask, "{line}: {}", d.reason);
+            assert_eq!(
+                d.matched_rule.as_deref(),
+                Some("path:*/migrations/*"),
+                "{line}: {}",
+                d.reason
+            );
+            assert!(
+                d.reason.contains("An applied migration is history."),
+                "{line}: {}",
+                d.reason
+            );
+        }
+        // The other shells' readings of a line: what cmd writes there.
+        #[cfg(not(windows))]
+        assert_eq!(
+            p.judge_command_read_by(
+                "echo x > migrat^ions/1.sql",
+                &ctx,
+                &[crate::shell::Reading::Cmd]
+            )
+            .decision
+            .action,
+            Action::Ask
+        );
+        // Control leg: what reads the file, and what writes another one,
+        // keeps the verdict its words earn.
+        for line in [
+            "cat migrations/1.sql",
+            "cp migrations/1.sql /tmp/x",
+            "echo migrations/1.sql > notes.txt",
+            "rm notes.txt",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Allow, "{line}: {}", d.reason);
+        }
+        // An ask loosens nothing: a rule that refuses the line stands, and
+        // so does a default that does.
+        let strict = parse("deny", "\x20 - match: \"*rm -rf*\"\n    action: deny\n");
+        for line in ["rm -rf migrations", "touch migrations/3.sql"] {
+            let d = strict.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+        // And under a default that allows, the rule is what asks.
+        let loose = parse("allow", "");
+        let d = loose.evaluate_command("truncate -s0 migrations/1.sql", &ctx);
+        assert_eq!(d.action, Action::Ask, "{}", d.reason);
+    }
+
+    /// A rule that asks about a command's words is read through `sudo` and
+    /// past a program's directory where no rule names the line as written
+    /// (0.30.2): until then only a rule that refuses was, and under
+    /// `default: allow` the line ran unasked.
+    #[test]
+    fn a_rule_that_asks_is_read_as_far_as_one_that_refuses() {
+        let parse = |default: &str| -> Policy {
+            serde_yaml::from_str(&format!(
+                "version: 1\ndefault: {default}\nrules:\n\
+                 \x20 - match: \"sudo /ours/*\"\n    action: allow\n\
+                 \x20 - match: \"git push*\"\n    action: ask\n"
+            ))
+            .unwrap()
+        };
+        let p = parse("allow");
+        for line in [
+            "git push",
+            "git -C . push origin main",
+            "/usr/bin/git push",
+            "sudo git push",
+            "ls && time git push",
+        ] {
+            let d = p.evaluate_command(line, &here());
+            assert_eq!(d.action, Action::Ask, "{line}: {}", d.reason);
+            assert_eq!(d.matched_rule.as_deref(), Some("git push*"), "{line}");
+        }
+        // Control leg: what a rule allows as written stays allowed, and a
+        // command no rule asks about has the default.
+        for line in ["sudo /ours/git push", "sudo git status", "/usr/bin/git log"] {
+            let d = p.evaluate_command(line, &here());
+            assert_eq!(d.action, Action::Allow, "{line}: {}", d.reason);
+        }
+        // A default that denies is not loosened to a question.
+        let strict = parse("deny");
+        assert_eq!(
+            strict.evaluate_command("sudo git push", &here()).action,
+            Action::Deny
+        );
     }
 
     /// The one exception to the precedence above (0.29.0): a target the
