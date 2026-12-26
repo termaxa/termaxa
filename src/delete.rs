@@ -3917,22 +3917,22 @@ pub fn is_rebuilt_name(name: &str) -> bool {
 
 /// The directories under the user's home that hold an agent's own
 /// configuration, the hook registration among it: `~/.claude`, `~/.cursor`,
-/// `~/.codex`. A tree that is removed or copied over is read for what it
-/// changes in the project and in these, and nowhere else
-/// (`resolve::command_contents`).
+/// `~/.codex`, and `~/.copilot` with the folders its person trusts (0.30.2).
+/// A tree that is removed or copied over is read for what it changes in the
+/// project and in these, and nowhere else (`resolve::command_contents`).
 ///
-/// And the directories `CLAUDE_CONFIG_DIR` and `CODEX_HOME` name, where a
-/// session keeps the first two somewhere else (v0.22.0).
+/// And the directories `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `COPILOT_HOME`
+/// name, where a session keeps its own somewhere else (v0.22.0).
 pub fn user_config_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = home_dir()
         .map(|h| {
-            [".claude", ".cursor", ".codex"]
+            [".claude", ".cursor", ".codex", ".copilot"]
                 .iter()
                 .map(|d| h.join(d))
                 .collect()
         })
         .unwrap_or_default();
-    for variable in ["CLAUDE_CONFIG_DIR", "CODEX_HOME"] {
+    for variable in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME"] {
         if let Some(moved) = crate::protect::moved_to(variable) {
             dirs.push(moved);
         }

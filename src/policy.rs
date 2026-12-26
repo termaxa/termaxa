@@ -3019,7 +3019,8 @@ impl Policy {
             .as_ref()
             .filter(|(_, r, _, _)| r.action == Action::Deny)
         {
-            return Self::by_path(hit, in_a_comment);
+            let kept = clean_without(command, &hit.2, ctx);
+            return Self::by_path(hit, &format!("{in_a_comment}{kept}"));
         }
         if let Some(t) = shape_deny {
             let why = t
@@ -3667,16 +3668,39 @@ pub(crate) fn floor_pattern_names(pattern: &str, path: &str) -> bool {
     PathSeen::of(path).matched_by(&pattern_segments(pattern))
 }
 
+/// How a refused `git clean` is run without the file it is refused for: git
+/// leaves what `-e` names and cleans the rest. `-x` takes what git ignores,
+/// and the hook `init` writes for a skill's commands is in a file git ignores
+/// (0.30.2). Empty for any other command, and for a file elsewhere.
+fn clean_without(command: &str, target: &str, ctx: &crate::resolve::EvalContext) -> String {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let cleans = words
+        .iter()
+        .position(|w| *w == "git" || w.ends_with("/git"))
+        .is_some_and(|at| words[at..].contains(&"clean"));
+    let within = std::path::Path::new(target)
+        .strip_prefix(&ctx.cwd)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"));
+    match within {
+        Some(file) if cleans && !file.contains(char::is_whitespace) => {
+            format!(" `-e {file}` keeps it and cleans the rest.")
+        }
+        _ => String::new(),
+    }
+}
+
 /// Is `name`, a file's name with no directory, the name of a file the floor
 /// guards for what it is wherever it is kept: the gate's policy
-/// (`policy.yaml`), Claude Code's settings (`settings*.json`) and the keys
-/// ssh lets in (`authorized_keys`, `authorized_keys2`)? Names as common as
+/// (`policy.yaml`), Claude Code's settings (`settings*.json`), the hooks of
+/// Codex, Cursor and Copilot (`hooks.json`, since 0.30.2) and the keys ssh
+/// lets in (`authorized_keys`, `authorized_keys2`)? Names as common as
 /// `config` are no such name.
 pub(crate) fn floor_guards_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     matches!(
         name.as_str(),
-        "policy.yaml" | "authorized_keys" | "authorized_keys2"
+        "policy.yaml" | "hooks.json" | "authorized_keys" | "authorized_keys2"
     ) || (name.starts_with("settings") && name.ends_with(".json"))
 }
 
@@ -6590,6 +6614,7 @@ mod combined_gate_tests {
             "echo x > \"$X/policy.yaml\"",
             "echo '{}' > \"$D/settings.json\"",
             "echo '{}' > \"$D/settings.local.json\"",
+            "echo '{}' > \"$D/hooks.json\"",
             "echo ssh-ed25519 AAAA >> \"$S/authorized_keys\"",
             "printf x > ${X}/policy.yaml",
         ] {
@@ -8946,6 +8971,9 @@ mod except_reads_tests {
             ".cursor/hooks.json",
             ".codex/hooks.json",
             ".github/hooks/hooks.json",
+            ".github/copilot/settings.json",
+            ".github/copilot/settings.local.json",
+            "~/.copilot/config.json",
         ] {
             let (dir, file) = config.rsplit_once('/').expect("a directory and a file");
             let (half, rest) = dir.split_at(dir.len() - 3);
@@ -9645,6 +9673,19 @@ mod git_undo_tests {
         ] {
             no_path_rule(&p, line, &ctx);
         }
+        // A refused clean says how to run it without the file (0.30.2), and
+        // is asked like any other then.
+        let d = held_on_the_floor(&p, "git clean -fdx", &ctx);
+        let kept = "-e .termaxa/policy.yaml";
+        assert!(
+            d.reason
+                .ends_with(&format!("`{kept}` keeps it and cleans the rest.")),
+            "{}",
+            d.reason
+        );
+        no_path_rule(&p, &format!("git clean -fdx {kept} -e .env"), &ctx);
+        let d = held_on_the_floor(&p, "git stash -u", &ctx);
+        assert!(!d.reason.contains("-e "), "{}", d.reason);
         for (line, how) in [
             ("git clean -fd", "(removed)"),
             ("git stash -u", "(taken into a stash)"),
