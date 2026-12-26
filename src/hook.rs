@@ -2060,6 +2060,10 @@ fn floor_notice(policy: &Policy) -> Option<String> {
 pub fn run(plugin: bool, hermes: bool) -> Result<()> {
     crate::paths::set_plugin_hook(plugin);
     crate::paths::set_hermes_hook(hermes);
+    // What the gate asks git takes no lock and writes no index: `git status`
+    // does both as it goes, and the agent's own `git add` at that moment
+    // failed on the lock.
+    std::env::set_var("GIT_OPTIONAL_LOCKS", "0");
     let mut buf = String::new();
     std::io::stdin().read_to_string(&mut buf)?;
     let outcome = match plugin_answer(&buf) {
@@ -2160,6 +2164,7 @@ fn decide_in_time(raw: &str) -> Result<Outcome> {
     let ours = longer.clone();
     let judged = move || {
         crate::backup::finish_by(copied_by);
+        crate::backup::ask_git_once();
         PLAN.with(|p| *p.borrow_mut() = Some((PLAN_IN_TIME, ours)));
         decide(&payload)
     };

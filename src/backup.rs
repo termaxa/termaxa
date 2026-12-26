@@ -1318,9 +1318,39 @@ pub fn git_discard_losses(cwd: &Path, scope: &Discard) -> Option<Vec<String>> {
         args.push("--".into());
         args.extend(paths.iter().cloned());
     }
+    let asked = (cwd.to_path_buf(), args);
+    let said = SAID.with(|said| said.borrow().as_ref()?.get(&asked).cloned());
+    if let Some(said) = said {
+        return said;
+    }
+    let said = uncommitted(cwd, &asked.1);
+    SAID.with(|all| {
+        if let Some(all) = all.borrow_mut().as_mut() {
+            all.insert(asked, said.clone());
+        }
+    });
+    said
+}
+
+/// What `git status` was asked, and what it said.
+type Said = HashMap<(PathBuf, Vec<String>), Option<Vec<String>>>;
+
+thread_local! {
+    /// Kept on a thread that answers one question about one line and ends:
+    /// the rules, the preview, the copy and the record each ask what a `git
+    /// checkout` would discard, five times in all, and it is one answer.
+    static SAID: std::cell::RefCell<Option<Said>> = const { std::cell::RefCell::new(None) };
+}
+
+/// From now on this thread asks git once for what it asks more than once.
+pub fn ask_git_once() {
+    SAID.with(|said| *said.borrow_mut() = Some(Said::new()));
+}
+
+fn uncommitted(cwd: &Path, args: &[String]) -> Option<Vec<String>> {
     let out = Command::new("git")
         .current_dir(cwd)
-        .args(&args)
+        .args(args)
         .output()
         .ok()?;
     if !out.status.success() {
@@ -1343,6 +1373,19 @@ pub fn git_discard_losses(cwd: &Path, scope: &Discard) -> Option<Vec<String>> {
     )
 }
 
+/// The repository's index in a file of the backup's own. `git stash create`
+/// takes the lock of the index it is given, and with the repository's own
+/// that made whatever else used git at that moment fail: on 0.30.1, 1,041 of
+/// 5,763 calls of `git add` made while the hook was asked about a `git
+/// checkout` over and over (measured Dec 25, 2026). `None` where there is no
+/// index, or it cannot be copied: then the repository's own is used.
+fn own_index(termaxa_dir: &Path, id: &str, cwd: &Path) -> Option<PathBuf> {
+    let named = git_out(cwd, &["rev-parse", "--git-path", "index"])?;
+    let own = termaxa_dir.join("backups").join(id).join("index");
+    fs::copy(cwd.join(named.trim()), &own).ok()?;
+    Some(own)
+}
+
 fn backup_git_stash(
     termaxa_dir: &Path,
     id: &str,
@@ -1359,7 +1402,12 @@ fn backup_git_stash(
     // the stash list; a ref under refs/termaxa/ keeps it from being
     // collected. The commit needs an author, and a hook cannot assume the
     // user's git has one configured: a backup's author is Termaxa.
-    let out = Command::new("git")
+    let own = own_index(termaxa_dir, id, cwd);
+    let mut stash = Command::new("git");
+    if let Some(own) = &own {
+        stash.env("GIT_INDEX_FILE", own);
+    }
+    let out = stash
         .current_dir(cwd)
         .env("GIT_AUTHOR_NAME", "termaxa")
         .env("GIT_AUTHOR_EMAIL", "termaxa@localhost")
@@ -1371,6 +1419,9 @@ fn backup_git_stash(
             &format!("termaxa {} before: {}", id, command),
         ])
         .output()?;
+    if let Some(own) = &own {
+        let _ = fs::remove_file(own);
+    }
     let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !out.status.success() || sha.is_empty() {
         bail!(

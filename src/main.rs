@@ -352,6 +352,8 @@ fn dispatch(cli: Cli) -> Result<i32> {
             doctor::run(&dir)
         }
         Cmd::Check { command } => {
+            // As the hook asks git: with no lock taken (`hook::run`).
+            std::env::set_var("GIT_OPTIONAL_LOCKS", "0");
             let cmd = command.join(" ");
             if cmd.trim().is_empty() {
                 bail!("usage: termaxa check \"<command>\"");
