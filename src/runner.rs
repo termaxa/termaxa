@@ -176,6 +176,14 @@ pub fn run(paths: &crate::paths::Paths, argv: &[String]) -> Result<i32> {
         );
     }
 
+    // The whole project first, where the policy asks for it.
+    let mut project_copy = None;
+    let mut start = |argv: &[String]| {
+        if policy.project_copy {
+            project_copy = crate::project_copy::before(paths, &command, &run_cwd, true);
+        }
+        execute(argv)
+    };
     let (approved, exit_code) = match decision.action {
         _ if observed => {
             if insure(&mut backup_id, &decision) {
@@ -184,7 +192,7 @@ pub fn run(paths: &crate::paths::Paths, argv: &[String]) -> Result<i32> {
                     recheck_refusal = Some(why);
                     (Some(false), None)
                 } else {
-                    let code = execute(argv)?;
+                    let code = start(argv)?;
                     (None, Some(code))
                 }
             } else {
@@ -247,7 +255,7 @@ pub fn run(paths: &crate::paths::Paths, argv: &[String]) -> Result<i32> {
                             recheck_refusal = Some(why);
                             (Some(false), None)
                         } else {
-                            let code = execute(argv)?;
+                            let code = start(argv)?;
                             (Some(true), Some(code))
                         }
                     } else {
@@ -266,7 +274,7 @@ pub fn run(paths: &crate::paths::Paths, argv: &[String]) -> Result<i32> {
                     recheck_refusal = Some(why);
                     (Some(false), None)
                 } else {
-                    let code = execute(argv)?;
+                    let code = start(argv)?;
                     (None, Some(code))
                 }
             } else {
@@ -314,6 +322,7 @@ pub fn run(paths: &crate::paths::Paths, argv: &[String]) -> Result<i32> {
         } else {
             None
         },
+        project_copy,
         ts_ms,
         ts,
         source: "run".into(),

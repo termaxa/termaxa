@@ -511,6 +511,13 @@ pub fn run(dir: &Path) -> Result<i32> {
             } else {
                 println!("  {}", dim("no audit log yet — nothing has been evaluated"));
             }
+            let copied =
+                crate::policy::Policy::load(&p.policy_file()).is_ok_and(|p| p.project_copy);
+            if copied {
+                let (fine, words) = crate::project_copy::state(p);
+                let mark = if fine { green("✓") } else { amber("!") };
+                println!("  {mark} the whole project, copied first: {}", dim(&words));
+            }
         }
         None => println!("{}", dim("· (no project — state lives per-project)")),
     }

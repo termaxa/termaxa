@@ -89,6 +89,15 @@ const REPRODUCIBLE: &[(&str, &str)] = &[
     ("coverage", "the test run"),
 ];
 
+/// Is this the name of a directory a build or an install rebuilds?
+#[cfg(any(unix, windows))]
+pub fn a_build_fills(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    REPRODUCIBLE
+        .iter()
+        .any(|(n, _)| name.eq_ignore_ascii_case(n))
+}
+
 /// The reproducible directory a target is, or sits inside, and what rebuilds
 /// it: `(name, rebuilt_by)`. Only inside the project root, and only for the
 /// components below it, so a project that lives under `~/build/` is not

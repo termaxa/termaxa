@@ -115,6 +115,7 @@ fn event(
         enforced: None,
         floor: None,
         coverage: None,
+        project_copy: None,
         ts_ms,
         ts,
         source: "breaker".into(),

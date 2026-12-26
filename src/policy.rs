@@ -603,6 +603,13 @@ pub struct Policy {
     /// all of them at once. Defaults: keep 50, days 30.
     #[serde(default, skip_serializing_if = "Retention::is_default")]
     pub retention: Retention,
+    /// Copy the whole project in front of every command that is let through
+    /// and does more than read (`project_copy`). It changes no verdict: the
+    /// copy is there for `termaxa rollback`, and the record of the command
+    /// says whether it was whole. Off unless the file turns it on.
+    /// `retention` holds for these copies too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub project_copy: bool,
     /// The keys of git's configuration an agent may set (decision #203):
     /// with `git config`, which writes a key every later git command reads,
     /// and for one command with `git -c`, `--config-env` or the
@@ -3211,6 +3218,24 @@ fn only_reads(command: &str) -> bool {
             .is_some_and(|sub| GIT_READ_ONLY.contains(&sub.to_ascii_lowercase().as_str()));
     }
     READ_ONLY.contains(&head.as_str())
+}
+
+/// Does every command of the line only read or print, with nothing sent to a
+/// file? Then the project is after it what it was before. `git add` and `git
+/// commit`, which `only_reads` lets be named beside a guarded file, change
+/// the repository.
+pub fn line_only_reads(command: &str) -> bool {
+    let segments = crate::shell::split_segments_deep(command);
+    !segments.is_empty()
+        && segments.iter().all(|s| {
+            let stages = || {
+                let tokens = crate::delete::tokenize_public(s);
+                tokens
+                    .get(1)
+                    .is_some_and(|sub| sub == "add" || sub == "commit")
+            };
+            s.redirects.is_empty() && only_reads(s) && !(s.starts_with("git") && stages())
+        })
 }
 
 /// The readings of a command from its first redirection on: everything

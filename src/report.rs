@@ -108,6 +108,11 @@ struct Report {
     rollbacks: usize,
     breaker_trips: usize,
     observed: ObservedTally,
+    /// The copies of the whole project (`project_copy: true`).
+    copies: crate::project_copy::Tally,
+    /// Calls to MCP tools by their server, most first. They are recorded,
+    /// and judged only where the tool is named like a write.
+    tools: Vec<(String, usize)>,
     /// (intent-label, count) for every destructive intent CLASSIFIED in scope,
     /// most frequent first. This counts commands the classifier recognised —
     /// not breaker trips. A legitimate `rm -rf ./build` is counted here.
@@ -265,6 +270,15 @@ fn compute(entries: &[&AuditEntry], paths: &Paths) -> Result<Report> {
     let mut trips_by_intent: Vec<(String, usize)> = trip_map.into_iter().collect();
     trips_by_intent.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
+    // `mcp__<server>__<tool>`, as Claude Code names a server's tools.
+    let mut tool_map: HashMap<String, usize> = HashMap::new();
+    for e in entries.iter().filter(|e| e.decision == "seen") {
+        let server = e.command.split("__").nth(1).unwrap_or("another tool");
+        *tool_map.entry(server.to_string()).or_insert(0) += 1;
+    }
+    let mut tools: Vec<(String, usize)> = tool_map.into_iter().collect();
+    tools.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
     // Recent events: last 6 entries in scope, with corrected marks.
     let recent: Vec<(String, String)> = entries
         .iter()
@@ -349,6 +363,8 @@ fn compute(entries: &[&AuditEntry], paths: &Paths) -> Result<Report> {
         rollbacks,
         breaker_trips,
         observed: ObservedTally::from(entries),
+        copies: crate::project_copy::Tally::of(entries),
+        tools,
         intents,
         trips_by_intent,
         recent,
@@ -484,6 +500,19 @@ fn observed_md(r: &Report) {
     println!("\n**Ran with no copy: {}**\n", o.ran_without_copy);
 }
 
+fn copies_md(r: &Report) {
+    if !r.copies.any() {
+        return;
+    }
+    println!("\n## The whole project, copied first\n");
+    println!("| | |");
+    println!("|---|---|");
+    for (name, said) in r.copies.lines() {
+        println!("| {} | {} |", name.trim(), said);
+    }
+    println!();
+}
+
 fn print_terminal(r: &Report, roll: &Rollup, session: Option<&str>) {
     let line = "──────────────────────────────────────────";
 
@@ -517,6 +546,14 @@ fn print_terminal(r: &Report, roll: &Rollup, session: Option<&str>) {
             "Watched             {}   {}",
             r.watched,
             dim("no policy here: the built-in starter judged, only its floor was refused")
+        );
+    }
+    if !r.tools.is_empty() {
+        let by: Vec<String> = r.tools.iter().map(|(s, n)| format!("{s} {n}")).collect();
+        println!(
+            "Tool calls          {}   {}",
+            r.tools.iter().map(|(_, n)| n).sum::<usize>(),
+            dim(&by.join(" · "))
         );
     }
     println!("Escalated           {}", r.escalated);
@@ -573,6 +610,14 @@ fn print_terminal(r: &Report, roll: &Rollup, session: Option<&str>) {
             "{}",
             amber(&format!("ran with no copy: {}", o.ran_without_copy))
         );
+    }
+
+    if r.copies.any() {
+        println!("\n{}", bold("The whole project, copied first"));
+        println!("{}", dim(line));
+        for (name, said) in r.copies.lines() {
+            println!("{name:<20}{said}");
+        }
     }
 
     // Insight: fires when the asks are a habit rather than a decision.
@@ -748,6 +793,7 @@ fn print_markdown(r: &Report, roll: &Rollup, session: Option<&str>) {
         println!("- **breaker trips** — {}", r.breaker_trips);
     }
     observed_md(r);
+    copies_md(r);
     if let Some((label, count)) = r.trips_by_intent.first() {
         if *count >= INSIGHT_THRESHOLD {
             if let Some(causes) = insight_for(label) {
@@ -809,6 +855,7 @@ mod tests {
             enforced: None,
             floor: None,
             coverage: None,
+            project_copy: None,
             ts_ms: 0,
             ts: "2026-01-01T00:00:00Z".into(),
             source: "hook".into(),
