@@ -1232,6 +1232,85 @@ fn observe_mode_holds_a_deny_the_preview_marks_uninsurable() {
     assert_eq!(ran["coverage"], "insured");
 }
 
+/// A check that runs out of its eight seconds is refused in the form each
+/// harness takes for a refusal, and the refusal is on the record, once. Until
+/// 0.30.2 `termaxa log` said nothing of it, and Codex took its exit code for a
+/// failed hook and ran the command. A git that does not answer is what makes
+/// it run out here; a slow machine did it to the test above.
+#[cfg(unix)]
+#[test]
+fn a_check_that_runs_out_of_time_is_refused_and_is_on_the_record() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = scratch("out-of-time");
+    let stub = tmp.join("bin").join("git");
+    std::fs::create_dir_all(tmp.join("bin")).unwrap();
+    std::fs::write(&stub, "#!/bin/sh\nexec sleep 20\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let usual = std::env::var("PATH").unwrap_or_default();
+    let path = format!("{}:{usual}", tmp.join("bin").display());
+    let line = "git reset --hard";
+    let calls = ["claude-code", "codex", "copilot"].map(|who| {
+        let (root, path) = (tmp.join(who), path.clone());
+        std::thread::spawn(move || {
+            std::fs::create_dir_all(root.join("home")).unwrap();
+            let proj = project(&root, "version: 1\ndefault: allow\nrules: []\n");
+            let made = Command::new("git")
+                .arg("init")
+                .arg("-q")
+                .arg(&proj)
+                .status();
+            assert!(made.is_ok_and(|s| s.success()), "git init");
+            let cwd = proj.to_string_lossy().into_owned();
+            let payload = if who == "copilot" {
+                serde_json::json!({"sessionId":"U","timestamp":1,"cwd":cwd,
+                    "toolName":"bash","toolArgs":{"command":line}})
+            } else {
+                let mut v = serde_json::json!({"session_id":"U","transcript_path":null,"cwd":cwd,
+                    "hook_event_name":"PreToolUse","tool_name":"Bash",
+                    "tool_input":{"command":line},"tool_use_id":"call-1"});
+                if who == "codex" {
+                    v["turn_id"] = "t".into();
+                }
+                v
+            };
+            let home = root.join("home");
+            let out = hook(&home, &proj, &payload, &[("PATH", path.as_str())]);
+            assert_eq!(
+                out.code,
+                if who == "claude-code" { 2 } else { 0 },
+                "{who}: {}",
+                out.stdout
+            );
+            assert!(
+                out.stdout.contains("\"permissionDecision\":\"deny\"")
+                    && out.stdout.contains("did not finish in 8 seconds"),
+                "{who}: {}",
+                out.stdout
+            );
+            let log = project_logs(&home);
+            let lines: Vec<serde_json::Value> = log
+                .lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .filter(|e: &serde_json::Value| e["command"] == line)
+                .collect();
+            assert_eq!(lines.len(), 1, "{who}: {log}");
+            let e = &lines[0];
+            assert_eq!(e["decision"], "deny", "{who}: {e}");
+            assert_eq!(e["enforced"], true, "{who}: {e}");
+            assert_eq!(e["actor"], who, "{who}: {e}");
+            assert!(
+                e["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("did not finish")),
+                "{who}: {e}"
+            );
+        })
+    });
+    for call in calls {
+        call.join().expect("each harness's call");
+    }
+}
+
 /// A delete through a pattern is previewed as the copy aside takes it, in
 /// `check` and in the hook's reason. What `rm scratch/*` opens into has
 /// been copied first since v0.25.2 (#182), while the preview still read the
@@ -3428,7 +3507,15 @@ fn observe_mode_holds_the_gates_own_file_by_its_directory_by_its_name_and_by_its
     ] {
         let out = hook(&home, &proj, &mk(&cmd), &env);
         assert_eq!(out.code, 2, "{cmd} is the floor: {}", out.stdout);
-        assert!(out.stdout.contains("*/termaxa"), "{cmd}: {}", out.stdout);
+        // The folder this build runs from holds thousands of files, and a
+        // debug build on a slow machine may not count them in its eight
+        // seconds: that refusal gives the time as its reason.
+        let late = cmd.ends_with(&running) && out.stdout.contains("did not finish in 8 seconds");
+        assert!(
+            late || out.stdout.contains("*/termaxa"),
+            "{cmd}: {}",
+            out.stdout
+        );
     }
     // A line a floor rule of its own refuses keeps that rule's reason,
     // though `/` holds the gate's file too, and so does a command nested in

@@ -1004,12 +1004,6 @@ fn gate_file_write(w: &FileWrite) -> Outcome {
             _ => Some("known-uninsured".to_string()),
         },
     };
-    let exit_for_deny = if matches!(w.dialect, Dialect::Copilot | Dialect::CopilotRepoSettings) {
-        0
-    } else {
-        2
-    };
-
     let refused = |decision: &crate::policy::Decision, floor: bool| {
         append_write_entry(
             w,
@@ -1025,16 +1019,10 @@ fn gate_file_write(w: &FileWrite) -> Outcome {
             fields(Action::Deny, true, floor, false),
         );
         crate::notify::maybe_send(&policy, "deny", &subject, &decision.reason, "hook");
-        Outcome {
-            rendered: Some(render_refusal(
-                w.dialect,
-                &shown(decision),
-                &subject,
-                policy.desktop_notify,
-            )),
-            exit_code: exit_for_deny,
-            audit_seq: None,
-        }
+        Outcome::refused(
+            w.dialect,
+            render_refusal(w.dialect, &shown(decision), &subject, policy.desktop_notify),
+        )
     };
 
     if !observed && decision.action == Action::Deny {
@@ -1080,6 +1068,19 @@ fn gate_file_write(w: &FileWrite) -> Outcome {
         let mut reason = shown(&decision);
         if let Some(id) = &backup {
             reason.push_str(&format!(" | backup {id}"));
+        }
+        // Codex has no answer that asks and takes one for a failed hook: the
+        // write went ahead with nobody asked through 0.30.1. A refusal that
+        // says so, as for a shell command.
+        if w.dialect == Dialect::Codex {
+            let asked = format!("[termaxa] {}", decision.reason);
+            let rest = reason.strip_prefix(&asked).unwrap_or_default();
+            let reason = format!(
+                "[termaxa] asks: {} — Codex cannot prompt from a hook, so this is refused; add an \
+                 allow rule to .termaxa/policy.yaml for this file, or change it yourself{rest}",
+                decision.reason
+            );
+            return Outcome::refused(w.dialect, render_response(w.dialect, "deny", &reason));
         }
         return Outcome {
             rendered: Some(if w.dialect == Dialect::Hermes {
@@ -1369,11 +1370,10 @@ fn protected_write(w: &FileWrite, path: &str, protected: crate::protect::Protect
         }
     }
 
-    Outcome {
-        rendered: Some(render_refusal(w.dialect, &reason, &subject, notify)),
-        exit_code: 2,
-        audit_seq: None,
-    }
+    Outcome::refused(
+        w.dialect,
+        render_refusal(w.dialect, &reason, &subject, notify),
+    )
 }
 
 /// Should this decision be withheld rather than emitted?
@@ -1820,6 +1820,42 @@ pub struct Outcome {
     /// is a different fact from "dead".
     #[cfg_attr(not(unix), allow(dead_code))]
     pub audit_seq: Option<u64>,
+}
+
+/// The exit code a refusal goes out with. 2 is the belt under the JSON for
+/// Claude Code, Cursor and Hermes Agent, which each block on it.
+///
+/// Not for Codex: measured Sep 5, 2026, a Termaxa deny reached codex-cli
+/// 0.153.4 on Windows as "hook exited with code 1" - the wrapper that runs the
+/// hook flattens a non-zero exit to 1 - and Codex takes any such exit, 2 with
+/// nothing on stderr among them, for a failed hook, which fails open. And not
+/// for Copilot: measured Sep 9, 2026, a non-zero exit reached Copilot CLI as
+/// `Denied by preToolUse hook ... (hook errored)` - the block landed only
+/// because `failClosed: true` turns an error into a denial, and the reason
+/// never reached the screen. For both, the JSON on stdout is the documented
+/// channel and the exit code stays 0 so the JSON is read.
+///
+/// Through 0.30.1 only a shell command's refusal knew this. A patch's went out
+/// with 2, so on Codex 0.155.1 and 0.180.0 one the gate refused changed a
+/// guarded `.env` and deleted the gate's own hook file (Dec 26, 2026), and so
+/// did the refusal of a check that ran out of time, of a payload nobody could
+/// read, and of a supervisor that did not answer.
+fn exit_for_deny(dialect: Dialect) -> i32 {
+    match dialect {
+        Dialect::Codex | Dialect::Copilot | Dialect::CopilotRepoSettings => 0,
+        Dialect::ClaudeCode | Dialect::Cursor | Dialect::Hermes => 2,
+    }
+}
+
+impl Outcome {
+    /// A refusal, in the form its harness takes for one (`exit_for_deny`).
+    fn refused(dialect: Dialect, rendered: String) -> Self {
+        Outcome {
+            rendered: Some(rendered),
+            exit_code: exit_for_deny(dialect),
+            audit_seq: None,
+        }
+    }
 }
 
 /// What a watched session is told, once, when it starts (#147: one line).
@@ -2524,6 +2560,11 @@ const LONGEST_HOOK: std::time::Duration = std::time::Duration::from_secs(8);
 /// and the answer.
 const LONGEST_COPY: std::time::Duration = std::time::Duration::from_secs(6);
 
+/// How long the refusal of a check that ran out of time waits for the call to
+/// be read again and for its line in the record: the disk that does not
+/// answer can be the one either is on.
+const LONGEST_LATE: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// How long the plan of a `terraform apply` is waited for on Claude Code,
 /// which waits a minute for a hook. What the apply destroys is the one thing
 /// worth knowing of it, and a plan asks a cloud: many take longer than
@@ -2582,6 +2623,10 @@ pub fn plan_as_long_as_it_takes() {
 /// does not answer, a named pipe nothing writes to) held the hook past the
 /// harness's own timeout, and Codex and Cursor run a command whose hook did
 /// not answer. A receipt after the command ran is left unanswered.
+///
+/// The refusal has its line in the record since 0.30.2; until then
+/// `termaxa log` said nothing of it. What the judgement would still write is
+/// not what the call was answered, so the record is closed to it.
 fn decide_in_time(raw: &str) -> Result<Outcome> {
     let payload = raw.to_string();
     let copied_by = std::time::Instant::now() + LONGEST_COPY;
@@ -2593,10 +2638,21 @@ fn decide_in_time(raw: &str) -> Result<Outcome> {
         PLAN.with(|p| *p.borrow_mut() = Some((PLAN_IN_TIME, ours)));
         decide(&payload)
     };
-    match in_time(judged, LONGEST_HOOK, &longer) {
-        Some(decided) => decided,
-        None => Ok(late(raw)),
+    if let Some(decided) = in_time(judged, LONGEST_HOOK, &longer) {
+        return decided;
     }
+    crate::audit::close();
+    let payload = raw.to_string();
+    let answer = in_time(move || late(&payload), LONGEST_LATE, &Longer::default());
+    let payload = raw.to_string();
+    let _ = in_time(
+        move || record_late(&payload),
+        LONGEST_LATE,
+        &Longer::default(),
+    );
+    // Codex's is the one call read from the disk as well (`codex_call`), so
+    // one that cannot be read again in that time is Codex's.
+    Ok(answer.unwrap_or_else(|| Outcome::refused(Dialect::Codex, late_reason(Dialect::Codex))))
 }
 
 /// What `work` returns, when it returns within `within` and what it adds to
@@ -2633,30 +2689,119 @@ fn in_time<T: Send + 'static>(
 
 /// The answer to a call the gate could not judge in `LONGEST_HOOK`.
 fn late(raw: &str) -> Outcome {
-    let parsed = parse_input(raw);
-    if parsed.as_ref().is_some_and(|p| p.is_post) {
-        return Outcome {
+    match called(raw) {
+        Some(call) if call.post => Outcome {
             rendered: None,
             exit_code: 0,
             audit_seq: None,
-        };
+        },
+        call => {
+            let dialect = call.map_or(Dialect::ClaudeCode, |c| c.dialect);
+            Outcome::refused(dialect, late_reason(dialect))
+        }
     }
-    let dialect = parsed.map_or(Dialect::ClaudeCode, |p| p.dialect);
-    Outcome {
-        rendered: Some(render_response(
-            dialect,
-            "deny",
-            &format!(
-                "[termaxa] the check did not finish in {} seconds: a call to the file \
-                 system on this line has not returned (a network share that does not \
-                 answer, a named pipe nothing writes to). Refused rather than left to the \
-                 harness's own timeout.",
-                LONGEST_HOOK.as_secs()
-            ),
-        )),
-        exit_code: 2,
-        audit_seq: None,
+}
+
+const LATE: &str = "a call to the file system or to git on this line has not returned (a network \
+                    share that does not answer, a named pipe nothing writes to, a very large \
+                    repository), or this machine is slow to read what the line names";
+
+fn late_reason(dialect: Dialect) -> String {
+    render_response(
+        dialect,
+        "deny",
+        &format!(
+            "[termaxa] the check did not finish in {} seconds: {LATE}. Refused rather than left \
+             to the harness's own timeout.",
+            LONGEST_HOOK.as_secs()
+        ),
+    )
+}
+
+/// What a payload says of its call, a command's or a file write's, with
+/// nothing judged: whose it is, what it is called on the record, and where.
+struct Called {
+    dialect: Dialect,
+    command: String,
+    cwd: String,
+    session: Option<String>,
+    call_id: Option<String>,
+    post: bool,
+}
+
+fn called(raw: &str) -> Option<Called> {
+    if let Some(p) = parse_input(raw) {
+        return Some(Called {
+            dialect: p.dialect,
+            command: p.command,
+            cwd: p.cwd,
+            session: p.session,
+            call_id: p.call_id,
+            post: p.is_post,
+        });
     }
+    let w = parse_file_write(raw)?;
+    Some(Called {
+        dialect: w.dialect,
+        command: format!("{} {}", w.tool, w.path),
+        cwd: w.cwd,
+        session: w.session,
+        call_id: None,
+        post: w.post,
+    })
+}
+
+/// The line in the record of a call `late` refused. None for a supervised
+/// hook, whose record is the supervisor's, nor for `doctor`'s probe.
+fn record_late(raw: &str) {
+    let Some(call) = called(raw).filter(|c| !c.post) else {
+        return;
+    };
+    if call.session.as_deref() == Some(PROBE_SESSION)
+        || crate::supervise::detect() == crate::supervise::Mode::Supervised
+    {
+        return;
+    }
+    let Ok(paths) = locate_call(call.dialect, &start_dir_of(&call.cwd)) else {
+        return;
+    };
+    let Ok(log) = AuditLog::new(&paths.state_dir) else {
+        return;
+    };
+    let mode = policy_for(&paths)
+        .ok()
+        .map(|p| p.mode_label(p.effective_mode().0).to_string());
+    let (ts_ms, ts) = now();
+    let _ = log.append_last(&AuditEntry {
+        call_id: call.call_id,
+        mode,
+        enforced: Some(true),
+        floor: Some(true),
+        coverage: Some("floor".into()),
+        ts_ms,
+        ts,
+        source: "hook".into(),
+        actor: Some(call.dialect.actor().to_string()),
+        decided_by: Some(crate::policy::DecisionSource::Unread.as_str().to_string()),
+        intent: crate::intent::classify_command(&call.command).map(|i| i.label().to_string()),
+        command: call.command,
+        decision: "deny".into(),
+        matched_rule: None,
+        reason: format!(
+            "the check did not finish in {} seconds: {LATE}",
+            LONGEST_HOOK.as_secs()
+        ),
+        signals: vec![],
+        escalated: false,
+        session: call.session,
+        backup: None,
+        preview: None,
+        approved: None,
+        exit_code: None,
+        cwd: call.cwd,
+        prev: None,
+        hash: None,
+    });
 }
 
 /// A payload the reader could not parse, that nevertheless looks like a
@@ -2735,23 +2880,20 @@ fn refuse_unrecognised(raw: &str) -> Option<Outcome> {
     // `failClosed` still turns into a block but with the reason lost. That
     // is exactly what the first live Copilot session showed, Sep 9, 2026:
     // this refusal, in Claude Code's shape with exit 2, reached the user as
-    // "(hook errored)". Everyone else keeps the belt-and-suspenders exit 2.
-    let copilot_shaped = json.get("toolName").is_some();
-    Some(Outcome {
-        rendered: Some(render_response(
-            if hermes {
-                Dialect::Hermes
-            } else if copilot_shaped {
-                Dialect::Copilot
-            } else {
-                Dialect::ClaudeCode
-            },
-            "deny",
-            &reason,
-        )),
-        exit_code: if copilot_shaped { 0 } else { 2 },
-        audit_seq: None,
-    })
+    // "(hook errored)".
+    let dialect = if hermes {
+        Dialect::Hermes
+    } else if json.get("toolName").is_some() {
+        Dialect::Copilot
+    } else if sent_by_codex(&json) {
+        Dialect::Codex
+    } else {
+        Dialect::ClaudeCode
+    };
+    Some(Outcome::refused(
+        dialect,
+        render_response(dialect, "deny", &reason),
+    ))
 }
 
 /// A tool named like a shell, or a `command` string, anywhere in the first
@@ -3052,15 +3194,14 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
                         exit_code: resp.exit_code,
                         audit_seq: resp.audit_seq,
                     },
-                    Err(e) => Outcome {
-                        rendered: Some(render_response(
+                    Err(e) => Outcome::refused(
+                        input.dialect,
+                        render_response(
                             input.dialect,
                             "deny",
                             &format!("[termaxa] {}", e.reason()),
-                        )),
-                        exit_code: 2,
-                        audit_seq: None,
-                    },
+                        ),
+                    ),
                 },
             );
         }
@@ -3593,24 +3734,8 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
 
     Ok(Outcome {
         rendered,
-        // Exit 2 is the belt under the JSON for Claude Code and Cursor. Not
-        // for Codex: measured Sep 5, 2026, a Termaxa deny reached codex-cli
-        // 0.153.4 on Windows as "hook exited with code 1" - the wrapper that
-        // runs the hook flattens a non-zero exit to 1, and Codex treats any
-        // exit other than 0 or 2 as a failed hook, which fails open. And not
-        // for Copilot: measured Sep 9, 2026, a non-zero exit reached Copilot
-        // CLI as `Denied by preToolUse hook ... (hook errored)` - the block
-        // landed only because `failClosed: true` turns an error into a
-        // denial, and the reason never reached the screen. For both, the
-        // JSON on stdout is the documented channel and the exit code stays 0
-        // so the JSON is read.
-        exit_code: if decision.action == Action::Deny
-            && observed.is_none()
-            && !matches!(
-                input.dialect,
-                Dialect::Codex | Dialect::Copilot | Dialect::CopilotRepoSettings
-            ) {
-            2
+        exit_code: if decision.action == Action::Deny && observed.is_none() {
+            exit_for_deny(input.dialect)
         } else {
             0
         },
@@ -4188,7 +4313,7 @@ mod tests {
         assert_eq!(w.dialect, Dialect::Codex);
         assert_eq!(w.targets[0].kind, WriteKind::Delete);
         let out = gate_file_write(&w);
-        assert_eq!(out.exit_code, 2);
+        assert_eq!(out.exit_code, 0, "a refusal, as Codex takes one");
         let rendered = out.rendered.unwrap();
         assert!(rendered.contains("(removed)"), "{rendered}");
         assert!(
@@ -4248,7 +4373,7 @@ mod tests {
             ]
         );
         let out = decide(&raw).unwrap();
-        assert_eq!(out.exit_code, 2, "the .env update is denied");
+        assert_eq!(out.exit_code, 0, "a refusal, as Codex takes one");
         let rendered = out.rendered.expect("a deny is rendered");
         assert!(
             rendered.contains("Writing to or removing .env"),

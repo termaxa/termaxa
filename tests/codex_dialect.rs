@@ -248,6 +248,102 @@ fn a_deny_exits_zero_for_codex_and_two_for_claude_code() {
     );
 }
 
+/// Every way the gate has of refusing a call reaches Codex as a refusal.
+/// Codex takes any exit but 0 for a failed hook, and an `ask` too, and runs
+/// the call. Until 0.30.2 only a shell command's refusal knew that: a patch
+/// the gate refused, or a rule asked about, was applied, and one of them
+/// deleted the gate's own hook file (measured Dec 26, 2026, on Codex 0.155.1,
+/// 0.172.0 and 0.180.0). Claude Code's and Copilot's forms are beside it.
+#[test]
+fn every_refusal_reaches_codex_as_one() {
+    let tmp = scratch("refusals");
+    let (home, proj) = (tmp.join("home"), tmp.join("proj"));
+    std::fs::create_dir_all(proj.join(".termaxa")).unwrap();
+    std::fs::create_dir_all(proj.join(".codex")).unwrap();
+    std::fs::write(
+        proj.join(".termaxa").join("policy.yaml"),
+        concat!(
+            "version: 1\ndefault: ask\nunrecognised: deny\nrules:\n",
+            "  - match_path: \"*/kept.txt\"\n    action: deny\n",
+            "  - match_path: \"*/asked.txt\"\n    action: ask\n",
+        ),
+    )
+    .unwrap();
+    accept(&tmp, &proj);
+    std::fs::write(proj.join(".codex").join("hooks.json"), "{}").unwrap();
+    for file in ["kept.txt", "asked.txt", "free.txt"] {
+        std::fs::write(proj.join(file), "x\n").unwrap();
+    }
+    let codex = |tool: &str, input: serde_json::Value| {
+        let mut v: serde_json::Value = serde_json::from_str(&codex_payload(&proj, "")).unwrap();
+        v["tool_name"] = tool.into();
+        v["tool_input"] = input;
+        termaxa(&home, &proj, &["hook"], &v.to_string())
+    };
+    let patch = |file: &str| {
+        let text = format!("*** Begin Patch\n*** Update File: {file}\n@@\n-x\n+y\n*** End Patch");
+        codex("apply_patch", serde_json::json!({ "command": text }))
+    };
+    let deny = "\"permissionDecision\":\"deny\"";
+    for file in [
+        ".codex/hooks.json",
+        ".termaxa/policy.yaml",
+        "kept.txt",
+        "asked.txt",
+    ] {
+        let out = patch(file);
+        assert_eq!(out.code, 0, "{file}: {}{}", out.stdout, out.stderr);
+        assert!(out.stdout.contains(deny), "{file}: {}", out.stdout);
+        assert_eq!(
+            out.stdout.contains("Codex cannot prompt from a hook"),
+            file == "asked.txt",
+            "{file}: {}",
+            out.stdout
+        );
+    }
+    let unread = codex("shell_v9", serde_json::json!({ "cmd": "ls" }));
+    assert_eq!(unread.code, 0, "{}", unread.stdout);
+    assert!(unread.stdout.contains(deny), "{}", unread.stdout);
+    let free = patch("free.txt");
+    assert_eq!((free.code, free.stdout.as_str()), (0, ""));
+
+    // Claude Code blocks on exit 2 and can ask; Copilot reads its own shape.
+    let claude = |file: &str| {
+        let mut v: serde_json::Value = serde_json::from_str(&claude_payload(&proj, "")).unwrap();
+        v["tool_name"] = "Write".into();
+        v["tool_input"] = serde_json::json!({
+            "file_path": proj.join(file).display().to_string(), "content": "y"
+        });
+        termaxa(&home, &proj, &["hook"], &v.to_string())
+    };
+    for file in [".termaxa/policy.yaml", "kept.txt"] {
+        let out = claude(file);
+        assert_eq!(out.code, 2, "{file}: {}", out.stdout);
+        assert!(out.stdout.contains(deny), "{file}: {}", out.stdout);
+    }
+    let asked = claude("asked.txt");
+    assert_eq!(asked.code, 0, "{}", asked.stdout);
+    assert!(
+        asked.stdout.contains("\"permissionDecision\":\"ask\""),
+        "{}",
+        asked.stdout
+    );
+    for file in [".termaxa/policy.yaml", "kept.txt"] {
+        let mut v: serde_json::Value = serde_json::from_str(&copilot_payload(&proj, "")).unwrap();
+        v["toolName"] = "create".into();
+        v["toolArgs"] = serde_json::json!({
+            "path": proj.join(file).display().to_string(), "file_text": "y"
+        });
+        let out = termaxa(&home, &proj, &["hook"], &v.to_string());
+        assert_eq!(out.code, 0, "{file}: {}", out.stdout);
+        assert!(
+            out.stdout.starts_with("{\"permissionDecision\":\"deny\""),
+            "{file}: {}",
+            out.stdout
+        );
+    }
+}
+
 /// Copilot CLI read a non-zero exit as `(hook errored)` and blocked only
 /// because `failClosed: true` turns an error into a denial - the reason
 /// never reached the screen. A Copilot deny now exits 0 with the verdict in
