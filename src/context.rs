@@ -261,6 +261,13 @@ pub fn option_effects(command: &str) -> Vec<String> {
                 if long_output || short_output {
                     out.push(format!("git {sub} writes a file: --output"));
                 }
+                // The short of `--no-verify`, which is a flag signal: the
+                // commit runs without the project's own checks. Only for
+                // `commit` and `am`: `git push -n` is a dry run and `git
+                // cherry-pick -n` leaves the commit out (0.30.2).
+                if matches!(sub, "commit" | "am") && skips_its_hooks(args) {
+                    out.push(format!("git {sub} skips its hooks: -n"));
+                }
                 // `-M`/`-C` rename or copy over an existing branch; `-f`
                 // resets one. The long `--force` is already a flag signal.
                 if sub == "branch"
@@ -279,6 +286,48 @@ pub fn option_effects(command: &str) -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+/// `-n` among the short options of `git commit` or `git am`, alone or with
+/// others (`-an`, `-nm fix`), and `--no-verify` as far as git needs it. A
+/// letter that takes a value ends its word (`-mnew`), and the value it takes
+/// may be the next one (`-m -n`).
+fn skips_its_hooks(args: &[String]) -> bool {
+    const VALUED: [char; 5] = ['m', 'F', 'C', 'c', 't'];
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        if a == "--" {
+            return false;
+        }
+        if a.starts_with("--no-veri") {
+            return true;
+        }
+        if matches!(
+            a.as_str(),
+            "--message" | "--file" | "--reuse-message" | "--reedit-message" | "--template"
+        ) {
+            args.next();
+            continue;
+        }
+        let Some(letters) = a.strip_prefix('-').filter(|l| !l.starts_with('-')) else {
+            continue;
+        };
+        for (i, c) in letters.char_indices() {
+            match c {
+                'n' => return true,
+                // `-S<key>` and `-u<mode>` take theirs in the same word.
+                'S' | 'u' => break,
+                c if VALUED.contains(&c) => {
+                    if i + c.len_utf8() == letters.len() {
+                        args.next();
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Escalation ladder: allow -> ask. `ask` and `deny` are never escalated further
@@ -516,6 +565,50 @@ mod tests {
             "{\ncat <<'EOF'\nrm -rf ~\nEOF\n} | sh",
         ] {
             assert_eq!(verdict(cmd), Action::Deny, "{cmd}");
+        }
+    }
+
+    /// `-n` is `--no-verify` to `git commit` and `git am`, in a cluster too,
+    /// and something else to every other command (0.30.2).
+    #[test]
+    fn a_commit_that_skips_its_hooks_is_asked_about_in_either_spelling() {
+        for line in [
+            "git commit -n",
+            "git commit -nm fix",
+            "git commit -anm 'fix it'",
+            "git commit -m fix -n",
+            "git -C app commit -qn -F msg.txt",
+            "git commit --no-verif -m fix",
+            "git am -n fix.patch",
+            "ls && git commit -n",
+        ] {
+            assert!(
+                option_effects(line)
+                    .iter()
+                    .any(|e| e.contains("skips its hooks")),
+                "{line}: {:?}",
+                option_effects(line)
+            );
+        }
+        for line in [
+            "git commit -m fix",
+            "git commit -mnew",
+            "git commit -am 'no -n here'",
+            "git commit -m -n",
+            "git commit --message -n",
+            "git commit -Sname -m x",
+            "git commit -uno -m x",
+            "git commit -m x -- -n",
+            "git push -n",
+            "git cherry-pick -n abc",
+            "git merge -n main",
+            "echo -n x",
+        ] {
+            assert!(
+                option_effects(line).is_empty(),
+                "{line}: {:?}",
+                option_effects(line)
+            );
         }
     }
 
