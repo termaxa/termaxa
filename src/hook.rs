@@ -2213,6 +2213,28 @@ fn payload_dir(json: &serde_json::Value) -> std::path::PathBuf {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
 }
 
+/// A Claude Code tool call that is no shell command, as far as its witness
+/// says.
+pub(crate) struct OtherCall {
+    pub session: Option<String>,
+    pub call_id: String,
+    pub dialect: Dialect,
+    pub cwd: String,
+}
+
+/// `raw` as one: a write, an MCP call, a skill, an agent.
+pub(crate) fn other_call(raw: &str) -> Option<OtherCall> {
+    let json: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    let said = |k: &str| json.get(k).and_then(|v| v.as_str()).map(str::to_string);
+    (said("hook_event_name")? == "PreToolUse").then_some(())?;
+    Some(OtherCall {
+        session: said("session_id"),
+        call_id: said("tool_use_id")?,
+        dialect: Dialect::ClaudeCode,
+        cwd: payload_dir(&json).to_string_lossy().into_owned(),
+    })
+}
+
 /// Does a hook of the project's or the user's own already gate this
 /// session with `termaxa hook`? Claude Code runs a plugin's handler and a
 /// settings file's identical one as two (its hooks reference: only copies
@@ -2403,9 +2425,10 @@ pub(crate) fn names_termaxa_hook(v: &serde_json::Value) -> bool {
 /// What a plugin's hook answers before anything is judged or recorded, if
 /// it answers there at all (`--plugin`):
 ///
-///   * nothing, where the project or the user registers a hook of their own:
-///     that hook answers, records and copies, and this one leaves no trace,
-///     not even the witness;
+///   * nothing, where the project or the user registers a hook of their own
+///     and that one has the call (`witness::own_hook_has`): it answers,
+///     records and copies, and this one leaves no trace, not even the
+///     witness;
 ///   * the start of a session: nothing in a project that has a policy, and
 ///     in one that has none the one line that says it is being watched, as
 ///     a `systemMessage`. Claude Code's hooks reference describes that
@@ -2434,7 +2457,11 @@ pub(crate) fn plugin_answer(raw_payload: &str) -> Option<Outcome> {
         .and_then(|e| e.as_str())
         .unwrap_or_default();
     if registers_own_hook(&dir, event, tool) {
-        return Some(nothing);
+        let said = |k: &str| json.get(k).and_then(|v| v.as_str());
+        let (call, session) = (said("tool_use_id"), said("session_id"));
+        if crate::witness::own_hook_has(call, session, &dir) {
+            return Some(nothing);
+        }
     }
     if !event.eq_ignore_ascii_case("SessionStart") {
         return None;
@@ -5038,6 +5065,90 @@ mod tests {
         assert!(said.contains("watching this project"), "{said}");
         assert_eq!(std::fs::read_to_string(&hooks).unwrap(), "{}\n");
         assert_eq!(std::fs::read_to_string(&registry).unwrap(), "{}\n");
+    }
+
+    /// A settings file says that a hook is registered, and not that the
+    /// session runs it: `claude --setting-sources user` loads the user's
+    /// plugins and none of the project's hooks. Until 0.30.3 the plugin's
+    /// hook stood down there all the same, and nobody judged.
+    #[test]
+    fn a_plugins_hook_judges_where_the_registered_one_does_not_run() {
+        let mut env = crate::testutil::TestEnv::new("hook-plugin-alone");
+        let _user = env.plugin_hook();
+        let proj = env.project("wired");
+        std::fs::create_dir_all(proj.join(".claude")).unwrap();
+        let settings = proj.join(".claude").join("settings.json");
+        std::fs::write(
+            &settings,
+            json!({ "hooks": { "PreToolUse": [ {
+                "matcher": "Bash|Write",
+                "hooks": [ { "type": "command", "command": "termaxa hook" } ]
+            } ] } })
+            .to_string(),
+        )
+        .unwrap();
+        settle(&settings);
+        let call = |session: &str, id: &str, tool: &str| {
+            json!({
+                "session_id": session,
+                "cwd": proj.display().to_string(),
+                "hook_event_name": "PreToolUse",
+                "tool_name": tool,
+                "tool_use_id": id,
+                "tool_input": { "command": "kubectl delete ns prod", "file_path": "x", "content": "y" }
+            })
+            .to_string()
+        };
+        // What the project's own hook does first with a call it has.
+        let own = |payload: &str| {
+            crate::paths::set_plugin_hook(false);
+            crate::witness::leave(payload);
+            crate::paths::set_plugin_hook(true);
+        };
+        let aside = |payload: &str| plugin_answer(payload).is_some();
+
+        // It has the call: this one stands aside, for a command and a write.
+        for (id, tool) in [("t1", "Bash"), ("t2", "Write")] {
+            let payload = call("s", id, tool);
+            own(&payload);
+            assert!(aside(&payload), "{tool}");
+        }
+        // It has not: this one judges, and says so.
+        let alone = call("t", "t3", "Bash");
+        assert!(!aside(&alone));
+        crate::witness::leave(&alone);
+        // The next calls of that session do not wait to find out.
+        let since = std::time::Instant::now();
+        for (id, tool) in [("t4", "Write"), ("t5", "Bash")] {
+            let payload = call("t", id, tool);
+            assert!(!aside(&payload), "{tool}");
+            crate::witness::leave(&payload);
+        }
+        assert!(since.elapsed() < std::time::Duration::from_millis(700));
+        // One that comes late is waited for, in a session where it came late
+        // before as well.
+        own(&call("t", "t5", "Bash"));
+        for (session, id) in [("t", "t6"), ("u", "t7")] {
+            let payload = call(session, id, "Bash");
+            let file = crate::paths::resolve_readonly(&proj).unwrap().state_dir;
+            let line = json!({ "session": session, "call_id": id, "command": "x" });
+            let late = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                use std::io::Write as _;
+                let seen = file.join("logs").join("seen.jsonl");
+                let mut f = std::fs::File::options().append(true).open(seen).unwrap();
+                writeln!(f, "{line}").unwrap();
+            });
+            assert!(aside(&payload), "{session}");
+            late.join().unwrap();
+        }
+        // An event that names no call is left to the hook the settings
+        // name, but for a session whose last call that one did not have.
+        assert!(aside(&bash_payload(&proj, "v", "ls")));
+        let payload = call("w", "t8", "Bash");
+        assert!(!aside(&payload));
+        crate::witness::leave(&payload);
+        assert!(!aside(&bash_payload(&proj, "w", "ls")));
     }
 
     /// A registration stands the plugin's hook down only for the tools its

@@ -3150,22 +3150,15 @@ pub fn run(
     // --- wire up Claude Code PreToolUse hook ---
     if write_claude_hook {
         // A session already open in the project read its settings when it
-        // started. Where a plugin's hook was watching, it steps aside once
-        // this registration has been unchanged for ten seconds (#147), and a
-        // session that has not read the registration then has neither hook.
+        // started. Where a plugin's hook was watching, that one judges until
+        // the session runs this one (`witness::own_hook_has`).
         if install_claude_hook(dir, crate::claude::version())? {
+            println!(
+                "  Restart any Claude Code session open in this project, so it runs this hook{}",
+                if was_watched { ";" } else { "." }
+            );
             if was_watched {
-                println!(
-                    "  Restart any Claude Code session open in this project now: the plugin's"
-                );
-                println!(
-                    "  hook stops answering here ten seconds after this file last changed, and"
-                );
-                println!("  a session that has not read the file may then run with neither hook.");
-            } else {
-                println!(
-                    "  Restart any Claude Code session open in this project, so it runs this hook."
-                );
+                println!("  until it does, the plugin's hook judges its calls.");
             }
         }
     } else {
