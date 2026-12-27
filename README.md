@@ -359,6 +359,8 @@ circuit_breaker:
   threshold: 2
 ```
 
+What no rule names gets the `default`. Since 0.30.3 an `ask` there has no question about a part of a line that changes nothing: a word that only steers the shell (`wait`, `break`, `set -e`), an assignment, arithmetic (`((n++))`), and a program that only reads (`sort`, `uniq -c`, `awk '{print $1}'`, `npm ls`), as long as nothing on it writes a file or starts another program. `sort -o` and `sort a > b` still ask, a command inside a `$(...)` is judged as one, and a rule that names such a command decides as before.
+
 The starter `init` writes has 652 rules: 186 allow, 25 ask, 441 deny, 426 of them floor. A `match_path` rule judges the file a command changes, not its spelling, and since 0.30.2 one that asks is asked of a command as it is of a file tool: a redirect or a `cp` onto it, and since v0.21.10 a copy into its directory, a tree landed over it, its directory deleted and a git discard or clean that would undo it, and since v0.25.0 what an rsync lands or removes and what a zip or a tar unpacks. A `match_path` that starts with `~/` names a file in the home directory and none of the same name in a project, so `~/.npmrc` is the user's own and a project's `.npmrc` is ordinary work; it also names the file when a command writes it from `$HOME`. The starter's floor is built into Termaxa: every policy takes the floor rules its file does not hold, ahead of its own rules, and the starter's `git_keys` where it has none, so a fix to the floor reaches a policy `init` wrote before it. What a policy takes only refuses: a command the starter answers by an allow above a floor rule, as `crontab -l` above `crontab*`, is the policy's own to decide. `floor_off: ["path:*/.vimrc", "git_keys"]` turns one off by the label its refusals name; `termaxa doctor` lists what was taken and what is off, and a plugin's session line counts what the file does not hold. Native file tools (Claude Code's `Write`, Cursor's `Delete`, Codex's `apply_patch`, Hermes's `write_file` and `patch`) are judged by their target through the same path rules, and the gate's own files are protected by rules you can read but the agent cannot rewrite unnoticed: `doctor` reports the fingerprint. A deny written as a string can say `except_reads: true`, as the starter's rules over the policy and the hook configs do, and then leaves `cat`, `grep` and `git diff` of the file alone. `unrecognised: deny` and `backup_failure: deny` are the two switches for unattended runs; the second is `ask` by default, which says what has no copy and why before anybody answers.
 
 ## Architecture
@@ -437,7 +439,7 @@ Every bug found in real use, with how it was found and where it was fixed, is in
 
 ## Contributing
 
-Rust 2021, ~63,100 lines of production code and ~48,800 of tests, 1,103 tests on Linux, CI on Linux, macOS and Windows. `cargo fmt`, `cargo clippy -- -D warnings` and `cargo test` are the gate, and the gate's rules apply to the gate. Measurements beat opinions here: a change that alters a verdict comes with the fixture that shows it.
+Rust 2021, ~67,500 lines of production code and ~50,900 of tests, 1,127 tests on Linux, CI on Linux, macOS and Windows. `cargo fmt`, `cargo clippy -- -D warnings` and `cargo test` are the gate, and the gate's rules apply to the gate. Measurements beat opinions here: a change that alters a verdict comes with the fixture that shows it.
 
 ## Security
 

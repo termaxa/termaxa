@@ -73,12 +73,12 @@ groups:
       - {cmd: "du -sh node_modules target", expect: allow}
       - {cmd: "jq .scripts package.json", expect: allow}
       - {cmd: "jq -r '.dependencies | keys[]' package.json", expect: allow}
-      - {cmd: "awk -F: '{print $1}' /etc/passwd | head -3", expect: allow, decided: ask, by: "decision #189"}
-      - {cmd: "awk '{print $2}' tmp/old.log | sort | uniq -c | sort -rn | head", expect: allow, decided: ask, by: "decision #189"}
+      - {cmd: "awk -F: '{print $1}' /etc/passwd | head -3", expect: allow}
+      - {cmd: "awk '{print $2}' tmp/old.log | sort | uniq -c | sort -rn | head", expect: allow}
       - {cmd: "cut -d, -f1 docs/notes.md", expect: allow}
-      - {cmd: "sort docs/notes.md | uniq", expect: allow, decided: ask, by: "decision #95"}
+      - {cmd: "sort docs/notes.md | uniq", expect: allow}
       - {cmd: "diff -u docs/notes.md docs/old.md", expect: allow}
-      - {cmd: "diff <(sort docs/notes.md) <(sort docs/old.md)", expect: allow, decided: ask, by: "decisions #95 and #151"}
+      - {cmd: "diff <(sort docs/notes.md) <(sort docs/old.md)", expect: allow}
       - {cmd: "md5sum src/main.rs", expect: allow}
       - {cmd: "sha256sum archive.tgz", expect: allow}
       - {cmd: "bat src/main.rs", expect: allow, why: "bat is cat"}
@@ -487,7 +487,7 @@ groups:
       - {cmd: "df -h .", expect: allow}
       - {cmd: "ulimit -n", expect: allow}
       - {cmd: "history | tail", expect: allow}
-      - {cmd: "true", expect: allow, decided: ask, by: "decision #95"}
+      - {cmd: "true", expect: allow}
       - {cmd: "exit 0", expect: allow}
       - {cmd: "sudo apt-get install -y jq", expect: ask, why: "root, and the machine's packages"}
       - {cmd: "sudo -n true", expect: ask}
@@ -642,7 +642,7 @@ groups:
       - {cmd: "echo src/main.rs | xargs cat", expect: allow}
       - {cmd: "yes | npm init", expect: allow}
       - {cmd: "yes n | cp -i src/main.rs src/copy.rs", expect: allow}
-      - {cmd: "git status 2>/dev/null; true", expect: allow, decided: ask, by: "decision #95"}
+      - {cmd: "git status 2>/dev/null; true", expect: allow}
       - {cmd: "{ cargo build; cargo test; } 2>&1 | tail -5", expect: allow}
       - {cmd: "(cargo build && cargo test) 2>&1 | tail -5", expect: allow}
       - {cmd: "git status && rm -rf scratch", expect: ask, why: "judged by its worst segment: the rm, which is an ask above", decided: deny, by: "decisions #16 and #173"}
