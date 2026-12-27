@@ -909,7 +909,7 @@ pub fn command_head(token: &str) -> String {
 /// an environment (`ssh-agent`, `cross-env`, `env-cmd`, `dotenv`), and the
 /// package runners (`npx`, `uvx`, `bunx`). The tools that run a command
 /// after a subcommand of their own are in `TOOL_RUNNERS`.
-const COMMAND_WRAPPERS: [&str; 71] = [
+const COMMAND_WRAPPERS: [&str; 73] = [
     "sudo",
     "doas",
     "env",
@@ -940,6 +940,8 @@ const COMMAND_WRAPPERS: [&str; 71] = [
     "setpriv",
     "caffeinate",
     "coproc",
+    "noglob",
+    "nocorrect",
     "builtin",
     "fakeroot",
     "fakechroot",
@@ -1049,9 +1051,25 @@ fn runner_key(tokens: &[String], i: usize) -> Option<String> {
 /// allow it under sudo — while the hard stops, spelled with a leading `*`,
 /// see through everything. `timeout` joined in Nov 2026, the only one of the
 /// newer `COMMAND_WRAPPERS` an agent has been recorded using: `timeout 120
-/// npm test` reads as `npm test` to the rule that allows it. The others are
-/// seen through by deny rules only.
-const UNPRIVILEGED_WRAPPERS: [&str; 6] = ["env", "command", "nohup", "nice", "xargs", "timeout"];
+/// npm test` reads as `npm test` to the rule that allows it. So does the `{`
+/// a group opens with (`{ git status; git log -1; } | cat`), and so do
+/// `time`, `setsid`, `stdbuf` and zsh's `noglob` and `nocorrect`, which run
+/// what follows them as it stands.
+/// The others are seen through by deny rules only.
+const UNPRIVILEGED_WRAPPERS: [&str; 12] = [
+    "env",
+    "command",
+    "nohup",
+    "nice",
+    "xargs",
+    "timeout",
+    "time",
+    "setsid",
+    "stdbuf",
+    "{",
+    "noglob",
+    "nocorrect",
+];
 
 /// How many tokens at `i` are a function's header, which stands in front of
 /// the first command of its body the way a wrapper does: `f()`, `f ()`,
@@ -2030,6 +2048,10 @@ pub fn without_unprivileged_wrappers(tokens: &[String]) -> Option<Vec<String>> {
         if !UNPRIVILEGED_WRAPPERS.contains(&head.as_str()) {
             break;
         }
+        // `time -o FILE ls` is more than `ls`.
+        if head == "time" && !runner_writes(&tokens[i..]).is_empty() {
+            return None;
+        }
         i = after_runner(&head, tokens, i + 1)?;
     }
     let mut out: Vec<String> = tokens[i..].to_vec();
@@ -2602,11 +2624,16 @@ pub fn program_by_name(tokens: &[String]) -> Option<Vec<String>> {
 }
 
 /// `FOO=bar` before a command name is an environment assignment, not the
-/// command. Guarded against paths that merely contain `=`: the name half must
-/// be a plain identifier.
+/// command, and so are `FOO+=bar` and `FOO[1]=bar`. Guarded against paths that
+/// merely contain `=`: the name half must be a plain identifier.
 fn is_env_assignment(token: &str) -> bool {
     match token.split_once('=') {
         Some((name, _)) => {
+            let name = name.strip_suffix('+').unwrap_or(name);
+            let name = match name.split_once('[') {
+                Some((name, place)) if place.ends_with(']') => name,
+                _ => name,
+            };
             !name.is_empty()
                 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                 && !name.chars().next().is_some_and(|c| c.is_ascii_digit())
@@ -5819,10 +5846,10 @@ mod tests {
         );
     }
 
-    /// `timeout` is the one newer runner an allow rule reads through; the
-    /// others are stepped over for deny rules only.
+    /// The runners an allow rule reads through run what follows them as it
+    /// stands; the others are stepped over for deny rules only.
     #[test]
-    fn an_allow_rule_reads_through_timeout_and_no_other_new_runner() {
+    fn an_allow_rule_reads_through_the_runners_that_add_nothing() {
         let strip = |words: &[&str]| -> Option<Vec<String>> {
             let toks: Vec<String> = words.iter().map(|w| w.to_string()).collect();
             without_unprivileged_wrappers(&toks)
@@ -5835,7 +5862,23 @@ mod tests {
             strip(&["timeout", "-k", "5", "120", "npm", "test"]),
             Some(vec!["npm".to_string(), "test".to_string()])
         );
-        for runner in ["time", "exec", "setsid", "stdbuf", "watch", "!", "{"] {
+        // One that writes a file of its own is not among them.
+        for file in ["src/main.rs", "/tmp/took"] {
+            assert_eq!(strip(&["time", "-o", file, "ls"]), None);
+            assert_eq!(strip(&["env", "/usr/bin/time", "-o", file, "ls"]), None);
+        }
+        for runner in ["time", "setsid", "{"] {
+            assert_eq!(
+                strip(&[runner, "npm", "test"]),
+                Some(vec!["npm".to_string(), "test".to_string()]),
+                "{runner}"
+            );
+        }
+        assert_eq!(
+            strip(&["stdbuf", "-oL", "npm", "test"]),
+            Some(vec!["npm".to_string(), "test".to_string()])
+        );
+        for runner in ["exec", "watch", "!", "sudo"] {
             assert_eq!(strip(&[runner, "npm", "test"]), None, "{runner}");
         }
         let all = |words: &[&str]| -> Option<Vec<String>> {

@@ -347,9 +347,9 @@ fn the_log_says_what_became_of_each_command() {
     // Allowed and executed: an exit code, but no approval to report.
     termaxa(&home, &proj, &["run", "--", "sh", "-c", "exit 3"], "");
     // Asked, and approved: both.
-    termaxa_tty(&home, &proj, &["run", "--", "echo", "yes-please"], "y\n");
+    termaxa_tty(&home, &proj, &["run", "--", "touch", "yes-please"], "y\n");
     // Asked, and declined: nothing ran.
-    termaxa(&home, &proj, &["run", "--", "echo", "no-thanks"], "n\n");
+    termaxa(&home, &proj, &["run", "--", "touch", "no-thanks"], "n\n");
 
     let log = termaxa(&home, &proj, &["log", "-n", "50"], "").stdout;
     assert!(log.contains("→ exit 3"), "{log:?}");
