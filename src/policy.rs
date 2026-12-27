@@ -147,6 +147,11 @@ pub struct Rule {
     /// read from a file.
     #[serde(skip)]
     pub(crate) inherited: Option<Inherited>,
+    /// `match` as it is held against a reading, its blanks collapsed and
+    /// lowercased unless the rule is case-sensitive: written once, for a
+    /// line can hold hundreds of commands and a policy hundreds of rules.
+    #[serde(skip)]
+    pub(crate) pattern: std::sync::OnceLock<String>,
 }
 
 /// A rule of the floor built into Termaxa, as a policy that did not hold it
@@ -437,11 +442,11 @@ impl Rule {
         let Some(pattern) = &self.r#match else {
             return false;
         };
-        if self.case_sensitive {
-            wildcard_match(&collapse(pattern), reading)
-        } else {
-            wildcard_match(&normalize(pattern), reading)
-        }
+        let pattern = self.pattern.get_or_init(|| match self.case_sensitive {
+            true => collapse(pattern),
+            false => normalize(pattern),
+        });
+        wildcard_match(pattern, reading)
     }
 
     /// Whether the floor built into Termaxa leaves `reading` to the policy's
@@ -820,6 +825,10 @@ pub enum DecisionSource {
     /// read the delete and found no loss in it, so the recursive and force
     /// flags it carries are not a reason to ask (`context::apply`).
     Rebuilt,
+    /// Every part of the line only reads, or only steers the shell
+    /// (`harmless`), and no rule names any of them: the policy's default
+    /// has nothing to ask a person about.
+    Harmless,
     /// The line holds a command the reading stopped short of
     /// (`Segment::unread`): nested deeper than it goes, or one of more
     /// substitutions than it takes from a line. Nothing judged that
@@ -839,7 +848,10 @@ impl DecisionSource {
             DecisionSource::ExplicitRule => "rule",
             // On the record a reading of the command is `context`, as the
             // startup snapshot's allow is; the reason says which.
-            DecisionSource::Context | DecisionSource::Rebuilt | DecisionSource::Unread => "context",
+            DecisionSource::Context
+            | DecisionSource::Rebuilt
+            | DecisionSource::Harmless
+            | DecisionSource::Unread => "context",
         }
     }
 }
@@ -889,6 +901,18 @@ fn rebuilt_only(
         }
     }
     first
+}
+
+/// Whether `command` is a delete with no name behind its options.
+fn deletes_nothing(command: &str) -> bool {
+    let command = crate::shell::own_words(command).unwrap_or_else(|| command.to_string());
+    let words = crate::delete::tokenize_public(&command);
+    crate::delete::resolve_head(&words).is_some_and(|(head, at)| {
+        crate::delete::is_delete_command(&head)
+            && words[at + 1..]
+                .iter()
+                .all(|w| w.starts_with('-') || w.is_empty())
+    })
 }
 
 /// A line's verdict, and the spellings of the line it is about.
@@ -1039,6 +1063,11 @@ impl Judged {
 /// path. With it, a reading refuses a line only by a rule the line as typed
 /// never met, or by a path rule, which has no exceptions.
 ///
+/// A reading that gives the same words other values
+/// (`shell::Reading::other_values`) carries none of them: `S=dist; if [ -d
+/// src ]; then S=src; fi; rm -rf $S` deletes `dist` or `src`, and only one
+/// of the two is what a build rebuilds.
+///
 /// `except_reads` is not carried: a reading has its own redirections, and
 /// whether its command only reads is asked of it afresh.
 #[derive(Default)]
@@ -1068,7 +1097,16 @@ struct Aside {
     /// writes `out/a.txt` and `out/b.txt` under zsh, and the one name a
     /// pattern opens into under bash, and no file is called `out/*.txt`.
     spelled: Vec<(String, PathBuf)>,
+    /// The deny rule each line of a heredoc's body met, by its text, across
+    /// every reading of the line: most of them leave the body as it is.
+    bodies: std::collections::HashMap<(String, bool), Option<Decision>>,
+    /// The commands of the line that nothing refuses, each with what it was
+    /// judged with (`with_git_env`, `with_downloaded`): one is the same on
+    /// every way through the line (`Reading::is_a_way`), and is judged once.
+    passed: std::collections::HashSet<Passed>,
 }
+
+type Passed = (crate::shell::Segment, Vec<(String, String)>, bool);
 
 impl Aside {
     /// Whether anybody wants to know which rules stand aside.
@@ -1313,7 +1351,11 @@ impl Policy {
             ..Aside::default()
         };
         let d = self.judge(inner, ctx, false, &mut aside);
-        d.action == Action::Allow && d.source == DecisionSource::ExplicitRule
+        d.action == Action::Allow
+            && matches!(
+                d.source,
+                DecisionSource::ExplicitRule | DecisionSource::Harmless
+            )
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -1998,6 +2040,44 @@ impl Policy {
         shells: &[crate::shell::Reading],
         until: Instant,
     ) -> Judged {
+        let refused = || Decision {
+            action: Action::Deny,
+            source: DecisionSource::Unread,
+            matched_rule: None,
+            reason: format!(
+                "`{}` nests its substitutions or blocks deeper than Termaxa reads (past \
+                 {}). Nothing judged what is at the bottom, so the line is refused. Run \
+                 the inner commands on lines of their own.",
+                clip(command, 80),
+                crate::scan::DEEPEST
+            ),
+        };
+        crate::scan::gave_up();
+        if crate::scan::too_deep(command) {
+            return Judged {
+                decision: refused(),
+                typed: false,
+                before: Vec::new(),
+                after: Vec::new(),
+                read_by: Vec::new(),
+            };
+        }
+        let mut judged = self.judged_as_read(command, ctx, shells, until);
+        // In a string the line hands to a shell.
+        let held = |d: &Decision| self.held_by_floor(d) || d.held_in_every_mode();
+        if crate::scan::gave_up() && !held(&judged.decision) {
+            judged.decision = refused();
+        }
+        judged
+    }
+
+    fn judged_as_read(
+        &self,
+        command: &str,
+        ctx: &crate::resolve::EvalContext,
+        shells: &[crate::shell::Reading],
+        until: Instant,
+    ) -> Judged {
         let readings = crate::shell::other_readings(command, shells);
         let mut aside = Aside {
             collect: !readings.is_empty(),
@@ -2036,10 +2116,8 @@ impl Policy {
                 .iter()
                 .filter(|(r, _)| {
                     use crate::shell::Reading;
-                    matches!(
-                        r,
-                        Reading::Posix | Reading::Cmd | Reading::PowerShell | Reading::Zsh
-                    )
+                    matches!(r, Reading::Posix | Reading::Cmd | Reading::PowerShell)
+                        || r.other_values()
                 })
                 .cloned()
                 .collect(),
@@ -2049,7 +2127,13 @@ impl Policy {
             return judged;
         }
         aside.collect = false;
+        let stood_aside = std::mem::take(&mut aside.rules);
         for (reading, line) in readings {
+            aside.rules = if reading.other_values() {
+                Vec::new()
+            } else {
+                stood_aside.clone()
+            };
             let d = crate::shell::reading_as(reading, || self.judge(&line, ctx, true, &mut aside));
             aside.spelled.clear();
             let mut refused = segments(&mut aside, reading);
@@ -2132,6 +2216,7 @@ impl Policy {
         if let Some((i, seg, what)) = segments
             .iter()
             .enumerate()
+            .filter(|(_, s)| !s.prose)
             .find_map(|(i, s)| s.uncomputed.as_ref().map(|w| (i, s, w)))
         {
             return Decision {
@@ -2189,7 +2274,20 @@ impl Policy {
                     decides(&self.evaluate_segment(s, &ctx.for_segment(s), aside))
                 }
             });
-        if spoken <= 1 && !decided_inside {
+        // The policy's default asks about a command nobody described. One
+        // that changes nothing has no question in it (`harmless`).
+        let nothing_to_ask = |d: &Decision, seg: &crate::shell::Segment| {
+            d.action == Action::Ask
+                && d.source == DecisionSource::Default
+                && crate::harmless::changes_nothing(seg)
+        };
+        // A reading of one way leaves out what does not run on it, and the
+        // line as typed is no part of it.
+        let partial = matches!(
+            crate::shell::current_reading(),
+            crate::shell::Reading::Way(_) | crate::shell::Reading::NotTaken
+        );
+        if spoken <= 1 && !decided_inside && !partial {
             // A file written through a literal heredoc (`cat > page.tsx
             // <<'EOF' … EOF`) is judged as the write, by its path, the way
             // the Write tool is: the segment leaves the body out, the line
@@ -2197,7 +2295,12 @@ impl Policy {
             if let Some(seg) = segments.first().filter(|s| s.literal_body) {
                 return self.evaluate_segment(seg, &ctx.for_segment(seg), aside);
             }
-            return self.evaluate_segment(command, ctx, aside);
+            let d = self.evaluate_segment(command, ctx, aside);
+            let alone = segments.iter().find(|s| !s.inside);
+            if alone.is_some_and(|seg| nothing_to_ask(&d, seg)) {
+                return harmless();
+            }
+            return d;
         }
         let total = segments.len();
         let mut worst: Option<(usize, Decision)> = None;
@@ -2205,9 +2308,27 @@ impl Policy {
         // What the segments before each point git at (`export GIT_DIR=…`):
         // a git command after them writes where they say.
         let mut git_env: Vec<(String, String)> = Vec::new();
+        // The same outside the heredoc's body being read, where what the
+        // body exports is not (`Segment::apart`).
+        let mut outside: Option<(usize, Vec<(String, String)>)> = None;
         // Whether a network fetch earlier in the pipeline feeds a segment.
         let mut downloaded = false;
+        // Whether a part of the line was passed over because it changes
+        // nothing, which is the line's verdict where nothing else has one.
+        let mut only_harmless = false;
+        let way = crate::shell::current_reading().is_a_way();
+        let once = made.is_empty()
+            && (way || crate::shell::current_reading() == crate::shell::Reading::Typed);
         for (i, seg) in segments.iter().enumerate() {
+            if outside.as_ref().map_or(0, |(body, _)| *body) != seg.apart {
+                if let Some((_, before)) = outside.take() {
+                    git_env = before;
+                }
+                if seg.apart != 0 {
+                    outside = Some((seg.apart, git_env.clone()));
+                }
+            }
+            let known = once.then(|| (seg.clone(), git_env.clone(), downloaded));
             let seg_ctx = ctx
                 .for_segment(seg)
                 .with_git_env(git_env.clone())
@@ -2230,7 +2351,13 @@ impl Policy {
             // is read the same way: a hard stop is one wherever it runs, and
             // none of its paths is this machine's.
             if seg.body_line || seg.elsewhere {
-                let Some(d) = self.deny_rule_for_body(seg) else {
+                let met = (seg.to_string(), seg.prose);
+                let Some(d) = aside
+                    .bodies
+                    .entry(met)
+                    .or_insert_with(|| self.deny_rule_for_body(seg))
+                    .clone()
+                else {
                     continue;
                 };
                 if worst.as_ref().is_none_or(|(_, w)| {
@@ -2239,6 +2366,10 @@ impl Policy {
                 }) {
                     worst = Some((i, d));
                 }
+                continue;
+            }
+            if way && known.as_ref().is_some_and(|k| aside.passed.contains(k)) {
+                only_harmless = true;
                 continue;
             }
             // A command the shell runs out of another's words (`$( … )`,
@@ -2251,6 +2382,7 @@ impl Policy {
             if seg.inside {
                 let d = self.evaluate_segment(seg, &seg_ctx, aside);
                 let d = self.made_bare_refusal(&made, i, seg, ctx, d);
+                aside.passed.extend(known.filter(|_| !decides(&d)));
                 if decides(&d) && worst.as_ref().is_none_or(|(_, w)| self.outranks(&d, w)) {
                     worst = Some((i, d));
                 }
@@ -2261,6 +2393,7 @@ impl Policy {
             // own files has to see that path, not `./policy.yaml`.
             let d = self.evaluate_segment(seg, &seg_ctx, aside);
             let d = self.made_bare_refusal(&made, i, seg, ctx, d);
+            aside.passed.extend(known.filter(|_| !decides(&d)));
             // A shell wrapper whose string was read is transparent unless a
             // rule names it. Under a policy with no rule for `sh`, the
             // wrapper segment fell to the default and outranked the allow
@@ -2277,6 +2410,12 @@ impl Policy {
             // Control flow (`for c in …`, `done`, `fi`) runs nothing either:
             // the commands it governs are their own segments.
             if (seg.wraps || seg.scaffold || seg.binds || seg.keyword) && d.matched_rule.is_none() {
+                // `S=a; T=b` and nothing else is no question.
+                only_harmless |= seg.binds && crate::harmless::changes_nothing(seg);
+                continue;
+            }
+            if nothing_to_ask(&d, seg) {
+                only_harmless = true;
                 continue;
             }
             let replace = match &worst {
@@ -2313,6 +2452,10 @@ impl Policy {
             }
         }
         let Some((i, d)) = worst else {
+            // Nor is there one where nothing runs on the way that is read.
+            if only_harmless || partial {
+                return harmless();
+            }
             // Every segment was an unnamed wrapper or scaffolding with no
             // command inside - a `-c` string that is all preamble, or the
             // depth limit cutting the reading off. Judge the whole line as
@@ -2814,8 +2957,12 @@ impl Policy {
         let targets = resolved_targets(command, ctx);
         // A delete of nothing but directories a build rebuilds: a deny that
         // says `except_rebuilt` does not apply to it (`Rule::except_rebuilt`).
+        // So with one that names nothing where the line is read another way:
+        // `[ -d out ] && D=out; rm -rf "$D"` is `rm -rf ""` without `out`.
         let rebuilt = rebuilt_only(&targets, ctx);
-        let spared = |r: &Rule| rebuilt.is_some() && r.except_rebuilt && r.action == Action::Deny;
+        let loses_nothing = rebuilt.is_some()
+            || crate::shell::current_reading().other_values() && deletes_nothing(command);
+        let spared = |r: &Rule| loses_nothing && r.except_rebuilt && r.action == Action::Deny;
         // A command that only reads or prints: a deny that says
         // `except_reads` does not apply to it (`Rule::except_reads`). To
         // the command and what it reads, that is: where its output goes is
@@ -3131,6 +3278,16 @@ impl Policy {
                 reason: format!("no rule matched; policy default is `{}`", self.default),
             },
         }
+    }
+}
+
+/// The verdict on a line whose every part changes nothing.
+fn harmless() -> Decision {
+    Decision {
+        action: Action::Allow,
+        source: DecisionSource::Harmless,
+        matched_rule: None,
+        reason: "it only reads, or only steers the shell: nothing to ask about".into(),
     }
 }
 
@@ -3982,31 +4139,22 @@ fn starts_components(pat: &[String], seg: &[String], named: bool) -> bool {
 /// the rule's last `*` up on its own one, left the rest of the line to
 /// nothing, and was not matched.
 pub fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star, mut mark) = (usize::MAX, 0usize);
-
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == '*' {
-            star = pi;
-            mark = ti;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == t[ti] {
-            pi += 1;
-            ti += 1;
-        } else if star != usize::MAX {
-            pi = star + 1;
-            mark += 1;
-            ti = mark;
-        } else {
+    let mut parts = pattern.split('*');
+    let Some(mut rest) = parts.next().and_then(|first| text.strip_prefix(first)) else {
+        return false;
+    };
+    // What follows the last `*` stands at the end; a pattern without one is
+    // the whole text.
+    let Some(last) = parts.next_back() else {
+        return rest.is_empty();
+    };
+    for part in parts {
+        let Some(at) = rest.find(part) else {
             return false;
-        }
+        };
+        rest = &rest[at + part.len()..];
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    rest.ends_with(last)
 }
 
 #[cfg(test)]
@@ -4150,6 +4298,7 @@ mod schema_and_severity_tests {
             case_sensitive: false,
             match_path: None,
             inherited: None,
+            pattern: Default::default(),
         };
         let json = serde_json::to_string(&plain).expect("a rule must serialize");
         assert!(
@@ -4168,6 +4317,7 @@ mod schema_and_severity_tests {
             case_sensitive: true,
             match_path: None,
             inherited: None,
+            pattern: Default::default(),
         };
         let json = serde_json::to_string(&strict).expect("a rule must serialize");
         assert!(
@@ -4341,6 +4491,7 @@ mod tests {
             case_sensitive: true,
             match_path: None,
             inherited: None,
+            pattern: Default::default(),
         };
         let views_upper = readings("git branch -D main");
         let views_lower = readings("git branch -d main");
@@ -4676,7 +4827,7 @@ rules:
             policy.evaluate_command("sh clean.sh", &here()).action,
             Action::Allow
         );
-        let d = policy.evaluate_command(r#"sh -c "ls -la""#, &here());
+        let d = policy.evaluate_command(r#"sh -c "touch x""#, &here());
         assert_eq!(d.action, Action::Ask, "{}", d.reason);
         assert!(d.reason.contains("(inside sh -c)"), "{}", d.reason);
     }
@@ -4879,7 +5030,7 @@ rules:
         assert_eq!(v("env apt-get install x"), Action::Allow);
         assert_eq!(v("sudo apt-get install x"), Action::Ask);
         assert_eq!(v("sudo ls"), Action::Ask);
-        assert_eq!(v("gh repo view org/x"), Action::Ask);
+        assert_eq!(v("gh repo edit org/x"), Action::Ask);
         // The hard stops see through everything, as before.
         let starter = Policy::builtin().unwrap();
         for c in [
@@ -5528,7 +5679,7 @@ rules:
         // benign compound with an unmatched segment falls to default (ask)
         assert_eq!(
             policy
-                .evaluate_command("git status && echo hi", &here())
+                .evaluate_command("git status && touch hi", &here())
                 .action,
             Action::Ask
         );
@@ -5624,9 +5775,9 @@ rules:
         whole.validate().unwrap();
         let plain: Policy = serde_yaml::from_str(&yaml(false)).unwrap();
         for cmd in [
-            "echo alpha | cat beta",
-            "echo alpha; cat beta",
-            "echo alpha\ncat beta",
+            "touch alpha | touch beta",
+            "touch alpha; touch beta",
+            "touch alpha\ntouch beta",
         ] {
             let d = whole.evaluate_command(cmd, &here());
             assert_eq!(d.action, Action::Deny, "{cmd}: {}", d.reason);
@@ -5644,7 +5795,7 @@ rules:
         }
         assert_eq!(
             whole
-                .evaluate_command("echo beta; cat alpha", &here())
+                .evaluate_command("touch beta; touch alpha", &here())
                 .action,
             Action::Ask
         );
@@ -6419,12 +6570,11 @@ rules:
 
         // Different programs that merely start with the same letters. `ls*`
         // and `grep*` used to allow all of these.
+        // Two of them only read, which the gate knows of them by name
+        // (`harmless`), and no rule does.
         for cmd in ["lsof -i :5432", "lsblk", "lsattr -R /", "grepdiff --help"] {
-            assert_ne!(
-                p.evaluate_command(cmd, &here()).action,
-                Action::Allow,
-                "a prefix is not a command: {cmd}"
-            );
+            let d = p.evaluate_command(cmd, &here());
+            assert!(d.matched_rule.is_none(), "a prefix is not a command: {cmd}");
         }
     }
 }
@@ -6928,6 +7078,7 @@ mod combined_gate_tests {
             case_sensitive: false,
             match_path: Some("*/.env".into()),
             inherited: None,
+            pattern: Default::default(),
         };
         for hit in [
             "/tmp/proj/.env",
@@ -6965,6 +7116,7 @@ mod combined_gate_tests {
             case_sensitive: false,
             match_path: Some("*/.ssh/id_*".into()),
             inherited: None,
+            pattern: Default::default(),
         };
         assert!(deep.matches_path("/home/u/.ssh/id_rsa"));
         assert!(deep.matches_path("/home/u/.ssh/id_ed25519"));
@@ -7215,11 +7367,11 @@ mod segment_directory_tests {
         // Decision #134's example, `policy.yaml` as `./policy.yaml` or
         // `.termaxa/policy.yaml`: since 0.29.0 each is judged, and where
         // `ls` fails the `cd ..` is not made and the write lands on the
-        // policy (`shell::Reading::NotTaken`).
+        // policy (`shell::Reading::Way`).
         let d = p.evaluate_command("cd .termaxa; ls && cd ..; echo x > policy.yaml", &ctx);
         assert_eq!(d.action, Action::Deny, "{}", d.reason);
         assert!(
-            d.reason.contains("where no condition on it holds"),
+            d.reason.contains("one of the ways the line can run"),
             "{}",
             d.reason
         );
@@ -8509,8 +8661,8 @@ mod segment_directory_tests {
             "cat <(npm publish)",
             "cat <(terraform apply -auto-approve)",
             "cat <(some-tool --wipe)",
-            "diff <(sort a.txt) <(sort b.txt)",
-            "diff <(git status) <(sort b.txt)",
+            "diff <(some-tool a.txt) <(some-tool b.txt)",
+            "diff <(git status) <(some-tool b.txt)",
             "tee >(some-tool --wipe) < notes.md",
             "cat <(cat <(git push origin main))",
             "echo $(cat <(git push origin main))",
@@ -8670,9 +8822,11 @@ mod segment_directory_tests {
 
     /// `timeout N` in front of a command its own rule allows: allowed, by
     /// that rule (five asks on the SynCircles record, Oct 26 to Nov 5,
-    /// 2026). The other runners are read through by deny rules only.
+    /// 2026), and so behind `time`, `setsid`, `stdbuf` and a group's `{`
+    /// (17 asks on the same project's, Dec 14 to 26). The other runners are
+    /// read through by deny rules only.
     #[test]
-    fn an_allow_reads_through_timeout_and_only_timeout() {
+    fn an_allow_reads_through_the_runners_that_add_nothing() {
         let p = Policy::builtin().expect("built-in starter policy must parse");
         let (_tmp, ctx) = project();
         let d = p.evaluate_command("timeout 60 npm test", &ctx);
@@ -8680,7 +8834,17 @@ mod segment_directory_tests {
         assert_eq!(d.matched_rule.as_deref(), Some("npm test*"));
         let d = p.evaluate_command("timeout -k 5 120 git status", &ctx);
         assert_eq!(d.action, Action::Allow, "{}", d.reason);
-        for line in ["time npm test", "exec npm test", "watch -n 5 git status"] {
+        for line in [
+            "time npm test",
+            "setsid npm test",
+            "stdbuf -oL npm test",
+            "time timeout 60 npm test",
+            "{ npm test; }",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Allow, "{line}: {}", d.reason);
+        }
+        for line in ["exec npm test", "watch -n 5 git status"] {
             let d = p.evaluate_command(line, &ctx);
             assert_ne!(d.action, Action::Allow, "{line}: {}", d.reason);
             assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
@@ -8750,6 +8914,202 @@ mod segment_directory_tests {
         // And what follows it is still judged: no rule for `npm install`.
         let d = p.evaluate_command("rm -rf node_modules dist && npm install", &ctx);
         assert_eq!(d.action, Action::Ask, "{}", d.reason);
+    }
+
+    /// A name may hold one of two values where the delete behind it runs,
+    /// and the one a build rebuilds is not an answer for the other. Through
+    /// 0.30.2 the line as typed read the first of these as a delete of
+    /// `dist`, and what made the rule stand aside for that made it stand
+    /// aside for the reading that has `wt`.
+    #[test]
+    fn a_delete_is_judged_by_every_value_its_name_may_have() {
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        let (_tmp, ctx) = project();
+        for line in [
+            "S=dist; if [ -d wt ]; then S=wt; fi; rm -rf $S",
+            "S=dist; if [ -d wt ]; then true; S=wt; fi; rm -rf $S",
+            "S=dist; [ -d wt ] && S=wt; rm -rf $S",
+            "S=dist; [ -d wt ] || S=wt; rm -rf $S",
+            "S=dist; for S in wt; do rm -rf $S; done",
+            "S=dist; for S in wt; do true; done; rm -rf $S",
+            "S=dist; case $1 in a|b) S=wt;; esac; rm -rf $S",
+            "S=dist; S=$(pwd)/wt; rm -rf \"$S\"",
+            "S=dist; read S < list; rm -rf $S",
+            "S=dist; eval 'S=wt'; rm -rf $S",
+            "S=(dist wt); rm -rf $S",
+            "S=wt; python3 - <<'EOF'\nS = 'x'\nS='dist'\nEOF\nrm -rf $S",
+            "S=wt; cat > a.sh <<EOF\nS=dist\nEOF\nrm -rf $S",
+            "S=wt\n# S=dist; S=dist\nrm -rf $S",
+            "(cd dist; true) &\ncd wt; rm -rf ../wt",
+            "[ -d a ] && S=wt && ls || { [ -d b ] && S=dist; rm -rf $S; }",
+            "set -- dist wt; shift; rm -rf $1",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+        // Where each value is one a build rebuilds, or the other value is
+        // no value of this shell's, the delete goes as before.
+        for line in [
+            "S=dist; if [ -d build ]; then S=build; fi; rm -rf $S",
+            "S=dist; [ -d build ] && S=build; rm -rf $S",
+            "S=dist; (S=wt; true); rm -rf $S",
+            "S=dist; echo S=wt; rm -rf $S",
+            "S=dist\n# S=wt; S=wt\nrm -rf $S",
+            "S=dist; cat > a.sh <<'EOF'\nS=wt\nEOF\nrm -rf $S",
+            "[ -d dist ] && S=dist; rm -rf \"$S\"",
+            "case $1 in a) rm -rf dist; cd wt;; esac",
+            "for f in a b; do rm -rf dist; cd wt; done",
+            "case $1 in a) S=dist;; b) S=build;; *) S=.next;; esac; rm -rf $S # out",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Allow, "{line}: {}", d.reason);
+        }
+        // What a function declares for itself is over with it.
+        let line = "clean() { local S=wt; ls $S; }; S=dist; clean; rm -rf $S";
+        let d = p.evaluate_command(line, &ctx);
+        assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
+        // With more ways through a line than are read, a name one of the
+        // others gives a value has none.
+        let others: String = (0..12)
+            .map(|n| format!("[ -n \"$K\" ] && A{n}=1 || A{n}=2; echo $A{n}; "))
+            .collect();
+        let line = format!("S=dist; if [ -d x ]; then ls; else S=wt; fi; {others}rm -rf $S");
+        let d = p.evaluate_command(&line, &ctx);
+        assert_eq!(d.action, Action::Deny, "{}", d.reason);
+    }
+
+    /// The default asks about a command nobody described, and a part of a
+    /// line that only reads or steers the shell holds no question
+    /// (`harmless`). Everything that names it decides as before.
+    #[test]
+    fn a_part_that_changes_nothing_raises_no_question() {
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        let (_tmp, ctx) = project();
+        for line in [
+            "wait",
+            "sort -u a.txt | uniq -c",
+            "pid=$(ss -ltnp 2>/dev/null | grep ':3000 ' | cut -d= -f2); wait $pid; exit $?",
+            "set -euo pipefail\ngit status --short\nsort a.txt | tail -3",
+            "for f in a b; do case $f in a|b) tail -1 $f;; esac; done",
+            "git fetch && \\\n  git status",
+            "( git status; sort a.txt\n)",
+            "for ((i = 0; i < 3; i++)); do sleep 1; ((n++)); done; echo $n",
+            "for ((i = 0; i < 3; i++)) { ls; }",
+            "while (( n < 10 )); do sleep 1; (( n++ )); done",
+            "took=$(( $(date +%s) - start )); echo \"$took s\"",
+            "echo $((1 << 2)) $((a > b)) $((a && b))",
+            "files=(\n  a.txt # it's one\n  'b c.txt'\n)\nls \"${files[@]}\"",
+            "let n++; ls",
+            "S=/tmp/x; T=/tmp/y",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Allow, "{line}: {}", d.reason);
+        }
+        // One part that changes something is asked about, and named.
+        for (line, part) in [
+            ("wait; ./deploy.sh; sort a.txt", "./deploy.sh"),
+            ("wait; sort -o a.txt a.txt", "sort -o a.txt a.txt"),
+            ("T=1; mkfifo p", "mkfifo p"),
+            ("wait; set -k; git status", "set -k"),
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Ask, "{line}: {}", d.reason);
+            assert!(d.reason.contains(part), "{line}: {}", d.reason);
+        }
+        // Where it writes is judged by its path.
+        let d = p.evaluate_command("sort a.txt > .termaxa/policy.yaml", &ctx);
+        assert_eq!(d.action, Action::Deny, "{}", d.reason);
+        // A rule that names it decides, and so does a policy whose default
+        // is not to ask.
+        let p: Policy =
+            serde_yaml::from_str("default: ask\nrules:\n  - match: \"sort*\"\n    action: ask\n")
+                .expect("it parses");
+        let d = p.evaluate_command("wait; sort a.txt", &ctx);
+        assert_eq!(d.matched_rule.as_deref(), Some("sort*"), "{}", d.reason);
+        let p: Policy = serde_yaml::from_str("default: deny\nrules: []\n").expect("it parses");
+        let d = p.evaluate_command("sort a.txt", &ctx);
+        assert_eq!(d.action, Action::Deny, "{}", d.reason);
+    }
+
+    /// A line that nests past what is read is refused in every mode, whatever
+    /// it holds, and before the walk runs out of stack or memory: a hook that
+    /// dies lets the command run.
+    #[test]
+    fn a_line_that_goes_too_deep_is_refused_and_soon() {
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        let (_tmp, ctx) = project();
+        let nested = |open: &str, held: &str, close: &str, n: usize| {
+            format!("{}{held}{}", open.repeat(n), close.repeat(n))
+        };
+        for (open, held, close) in [
+            ("$(", "ls", ")"),
+            ("\"$(", "ls", ")\""),
+            ("<(cat ", "x", ")"),
+            ("=(cat ", "x", ")"),
+            ("${x:-", "y", "}"),
+            ("$((", "1", "))"),
+            ("(", "ls", ")"),
+            ("{ ", "ls", "; }"),
+            ("if true; then ", "ls", "; fi"),
+            ("for x in a; do ", "ls", "; done"),
+            ("f() { ", "ls", "; }"),
+            ("bash -c '$(", "ls", ")'"),
+        ] {
+            let since = std::time::Instant::now();
+            let line = match open.strip_prefix("bash -c '") {
+                Some(inner) => format!("bash -c '{}'", nested(inner, held, ")", 4000)),
+                None => format!("echo a; {}", nested(open, held, close, 4000)),
+            };
+            let d = p.evaluate_command(&line, &ctx);
+            assert!(d.held_in_every_mode(), "{open}: {}", d.reason);
+            assert!(
+                since.elapsed().as_secs() < 20,
+                "{open}: {:?}",
+                since.elapsed()
+            );
+        }
+        // Ten of anything are read.
+        for (open, close) in [("(", ")"), ("{ ", "; }"), ("if true; then ", "; fi")] {
+            let d = p.evaluate_command(&nested(open, "ls", close, 10), &ctx);
+            assert_eq!(d.action, Action::Allow, "{open}: {}", d.reason);
+        }
+    }
+
+    /// The matcher held to the rule its doc gives, on every pattern of up to
+    /// five characters and every text of up to six.
+    #[test]
+    fn a_pattern_matches_what_its_letters_and_stars_say() {
+        fn plainly(p: &[u8], t: &[u8]) -> bool {
+            match p.split_first() {
+                None => t.is_empty(),
+                Some((b'*', rest)) => (0..=t.len()).any(|n| plainly(rest, &t[n..])),
+                Some((c, rest)) => t.first() == Some(c) && plainly(rest, &t[1..]),
+            }
+        }
+        fn words(letters: &[u8], longest: usize) -> Vec<String> {
+            let mut all = vec![String::new()];
+            let mut last = all.clone();
+            for _ in 0..longest {
+                last = last
+                    .iter()
+                    .flat_map(|w| letters.iter().map(move |c| format!("{w}{}", *c as char)))
+                    .collect();
+                all.extend(last.iter().cloned());
+            }
+            all
+        }
+        let texts = words(b"ab*", 6);
+        for pattern in words(b"ab*", 5) {
+            for text in &texts {
+                assert_eq!(
+                    wildcard_match(&pattern, text),
+                    plainly(pattern.as_bytes(), text.as_bytes()),
+                    "`{pattern}` against `{text}`"
+                );
+            }
+        }
+        assert!(wildcard_match("*é*", "caf\u{e9}s"));
+        assert!(!wildcard_match("é*", "e\u{301}s"));
     }
 
     /// What the policy file says is what the gate does. A policy written
@@ -10187,6 +10547,7 @@ mod moved_directory_tests {
             case_sensitive: false,
             match_path: Some(pattern.into()),
             inherited: None,
+            pattern: Default::default(),
         }
     }
 

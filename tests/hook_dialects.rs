@@ -1791,12 +1791,12 @@ fn observe_mode_holds_a_floor_command_however_the_line_spells_it() {
     assert_eq!(line["coverage"], "insured", "{line}");
     assert_eq!((before, copies()), (0, 1), "one copy, taken first");
 
-    // `sort` has no rule: inside a process substitution it is asked about
-    // as it is inside a `$( … )`, and an observed ask is silence.
+    // `some-tool` has no rule: inside a process substitution it is asked
+    // about as it is inside a `$( … )`, and an observed ask is silence.
     for cmd in [
-        "echo $(basename src/app.ts)",
-        "diff <(sort a.txt) <(sort b.txt)",
-        "time npm test",
+        "echo $(some-tool src/app.ts)",
+        "diff <(some-tool a.txt) <(cat b.txt)",
+        "time some-tool",
     ] {
         let out = ask(cmd);
         assert_eq!(
@@ -1811,7 +1811,10 @@ fn observe_mode_holds_a_floor_command_however_the_line_spells_it() {
     for cmd in [
         "echo $(git branch --show-current)",
         "diff <(cat a.txt) <(cat b.txt)",
+        "echo $(basename src/app.ts)",
+        "diff <(sort a.txt) <(sort b.txt)",
         "timeout 60 git status",
+        "time npm test",
     ] {
         // An allow, and since v0.21.10 the mode answers nothing for one:
         // the record carries the verdict.
@@ -1946,11 +1949,12 @@ fn enforce_mode_asks_about_what_a_process_substitution_runs() {
         ("cat <(git push origin main)".into(), "ask", 0),
         ("cat <(npm publish)".into(), "ask", 0),
         ("cat <(some-tool --wipe)".into(), "ask", 0),
-        ("diff <(sort a.txt) <(sort b.txt)".into(), "ask", 0),
+        ("diff <(some-tool a.txt) <(cat b.txt)".into(), "ask", 0),
         ("tee >(some-tool --wipe) < notes.md".into(), "ask", 0),
         ("cat <(cat <(git push origin main))".into(), "ask", 0),
         ("sh -c \"ls\" $(git push origin main)".into(), "ask", 0),
         ("diff <(cat a.txt) <(cat b.txt)".into(), "allow", 0),
+        ("diff <(sort a.txt) <(sort b.txt)".into(), "allow", 0),
         ("sh -c \"ls\" $(git status)".into(), "allow", 0),
         (nest("ls", 8), "allow", 0),
         ("cat <(kubectl delete pod web-1)".into(), "deny", 2),

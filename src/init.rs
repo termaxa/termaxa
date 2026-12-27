@@ -4851,7 +4851,7 @@ mod tests {
             assert_eq!(d.action, Action::Allow, "{cmd}: {}", d.reason);
         }
         for cmd in [
-            "gh api repos/o/r/pulls",
+            "gh api repos/o/r/pulls -f title=x",
             "gh issue create --title x",
             "gh run rerun 123",
             "gh pr close 12",

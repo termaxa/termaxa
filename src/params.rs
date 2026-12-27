@@ -137,7 +137,8 @@ pub(crate) fn expand(text: &str, bindings: &[(String, String)]) -> Expanded {
 /// Does `line` hold something zsh reads differently from bash: an
 /// expansion of a value a line can assign with a modifier (`$T:r`,
 /// `${T:h}`), a subscript, a flag, an array, or a replacement with `&` in
-/// it, or a pipeline whose last command could move the shell or assign?
+/// it, a `local`, or a pipeline whose last command could move the shell or
+/// assign?
 /// Only such a line has a zsh reading of its own.
 pub(crate) fn zsh_differs(line: &str) -> bool {
     // zsh runs a pipeline's last command in this shell: a `cd`, a `read`
@@ -153,6 +154,10 @@ pub(crate) fn zsh_differs(line: &str) -> bool {
         return false;
     }
     if line.contains("=(") || line.contains("${(") || line.contains("declare -a") {
+        return true;
+    }
+    // Outside a function `local` assigns in zsh and is an error in bash.
+    if line.contains("local ") {
         return true;
     }
     let chars: Vec<char> = line.chars().collect();
@@ -297,7 +302,7 @@ impl Cx<'_> {
         let starts_word = word_starts(before);
         match chars.get(at + 1) {
             Some('{') => {
-                let Some(end) = brace_end(chars, at + 1) else {
+                let Some(end) = crate::scan::brace_end(chars, at + 1, double) else {
                     return ("$".to_string(), at + 1);
                 };
                 let raw: String = chars[at..end].iter().collect();
@@ -505,6 +510,11 @@ impl Cx<'_> {
         }
         if b.names {
             // `${!prefix*}`: names of variables, never a path the line wrote.
+            return Out::Keep;
+        }
+        if b.op == Op::Malformed {
+            // `${rows.length}`: a bad substitution to every shell, which
+            // runs no command that holds one. JavaScript in a heredoc does.
             return Out::Keep;
         }
         let mut val = self.lookup(&b.name);
@@ -1256,38 +1266,6 @@ fn word_starts(before: &str) -> bool {
         return word_starts(before);
     }
     last.is_whitespace() || matches!(last, '=' | ':' | ';' | '|' | '&' | '(' | '<' | '>')
-}
-
-/// Where the `${` at `chars[open - 1]` ends: past its matching `}`, a quote,
-/// a nested expansion and a backslash read as the shell reads them.
-pub(crate) fn brace_end(chars: &[char], open: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut quote: Option<char> = None;
-    let mut i = open;
-    while i < chars.len() {
-        let c = chars[i];
-        match quote {
-            Some('\'') if c == '\'' => quote = None,
-            Some('\'') => {}
-            Some(_) if c == '"' => quote = None,
-            Some(_) if c == '\\' => i += 1,
-            _ => match c {
-                '\\' => i += 1,
-                '\'' if quote.is_none() => quote = Some('\''),
-                '"' => quote = Some('"'),
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(i + 1);
-                    }
-                }
-                _ => {}
-            },
-        }
-        i += 1;
-    }
-    None
 }
 
 /// `text` split at its first `sep` outside a nested expansion, quotes and
@@ -2104,6 +2082,11 @@ mod tests {
         }
         // Nothing the gate does not know is named.
         assert!(expand("${X%@(a|b)}", &b(&[])).uncomputed.is_none());
+        // Nor what no shell expands: JavaScript spells its own that way.
+        for text in ["${T.length}", "${T ? a : b}", "${T(1)}", "${T[0].x}"] {
+            let e = expand(text, &t);
+            assert!(e.uncomputed.is_none() && e.text == text, "{text}: {e:?}");
+        }
     }
 
     #[test]
@@ -2125,7 +2108,8 @@ mod tests {
 /// A value is held where the walk can read it back in place of the name:
 /// no substitution, no blank space, no glob and no shell operator after its
 /// quotes are read, and no `$` but a variable's name. A command that assigns
-/// one that is not is not read as assigning, as before (`T=$(…)`).
+/// one that is not is not read as assigning (`T=$(…)`), and the walk forgets
+/// what the name held before it (`may_set`).
 pub(crate) fn assignments(
     command: &str,
     bindings: &[(String, String)],
@@ -2363,7 +2347,10 @@ fn assigned_value(
                 array_value(&items)
             }
             Some(b) => format!("{b}{v}"),
-            None => v,
+            // What it held before this line, or before a value the walk does
+            // not hold.
+            None if crate::shell::current_reading() == crate::shell::Reading::Unset => v,
+            None => format!("${{{name}}}{v}"),
         },
         AssignOp::Element(index) => {
             let k: usize = index.trim().parse().ok()?;
@@ -2471,6 +2458,252 @@ fn mapfile_words(words: &[String]) -> Option<(Vec<String>, Option<String>, bool)
         k += 1;
     }
     Some((names, here, ok))
+}
+
+/// The names a command may give a value the walk does not hold: every one it
+/// assigns, reads into, loops over or hands `eval`, whatever the value is.
+/// Asked where `assignments` has no answer, and what the names held before
+/// is forgotten.
+///
+/// Through 0.30.2 a name kept its last value past an assignment the gate did
+/// not compute: `S=dist; S=$(pwd)/src; rm -rf "$S"` was asked about as a
+/// delete of `dist`, with a copy of `dist` taken, and `S=dist; for S in src;
+/// do rm -rf $S; done` ran without a question, `dist` being what a build
+/// rebuilds.
+///
+/// What a file or another program's output assigns (`source .env`, `eval
+/// "$(tool env)"`) is not on the line, and is not followed.
+pub(crate) fn may_set(command: &str) -> Vec<String> {
+    let words = crate::scan::words(command);
+    let named = |w: &String| -> Option<String> {
+        // `export "S=x"` names `S` as `export S="x"` does.
+        let bare: String = w
+            .chars()
+            .filter(|c| !matches!(c, '"' | '\'' | '\\'))
+            .collect();
+        match assignment_word(&bare) {
+            Some((name, _, _)) => Some(name),
+            None => is_name(&bare).then_some(bare),
+        }
+    };
+    // What stands in front of the command: a keyword that runs it in this
+    // shell, its assignments, a redirection.
+    let mut assigned = Vec::new();
+    let mut k = 0;
+    while let Some(w) = words.get(k) {
+        if let Some((name, _, _)) = assignment_word(w) {
+            assigned.push(name);
+        } else if let Some(target) = redirection(w) {
+            k += usize::from(target.is_empty());
+        } else if !matches!(
+            w.as_str(),
+            "time" | "-p" | "!" | "{" | "command" | "builtin" | "noglob" | "do" | "then" | "else"
+        ) {
+            break;
+        }
+        k += 1;
+    }
+    let expanded = set_in_expansions(command);
+    let Some(command) = words.get(k) else {
+        // Nothing but assignments: they stay.
+        assigned.extend(expanded);
+        return assigned;
+    };
+    let rest = &words[k + 1..];
+    let after = |option: &str| -> Vec<String> {
+        let at = rest.iter().position(|w| w == option);
+        let joined = rest.iter().find_map(|w| w.strip_prefix(option));
+        let next = at.and_then(|i| rest.get(i + 1)).cloned();
+        next.or(joined.map(String::from))
+            .iter()
+            .filter_map(named)
+            .collect()
+    };
+    let mut out: Vec<String> = match command.as_str() {
+        "export" | "declare" | "typeset" | "local" | "readonly" | "integer" | "float" | "unset"
+        | "read" | "mapfile" | "readarray" | "getopts" | "vared" | "getln" | "coproc" => {
+            rest.iter().filter_map(named).collect()
+        }
+        "for" if rest.first().is_some_and(|w| w.starts_with("((")) => {
+            crate::scan::arithmetic_sets(&rest[0])
+        }
+        "for" | "select" | "foreach" => rest.iter().take(1).filter_map(named).collect(),
+        "printf" | "print" => after("-v"),
+        "wait" => after("-p"),
+        // The shell's arguments, which `$1` and `$@` read.
+        "set" if rest.iter().any(|w| !w.starts_with(['-', '+']) || w == "--") => {
+            let arguments = std::iter::once("@".to_string());
+            arguments.chain(after("-A")).collect()
+        }
+        "shift" => vec!["@".to_string()],
+        "eval" => names_in(&rest.join(" ")),
+        "let" => crate::scan::arithmetic_sets(&rest.join(" ")),
+        c if c.starts_with("((") => crate::scan::arithmetic_sets(&words[k..].join(" ")),
+        _ => Vec::new(),
+    };
+    out.extend(expanded);
+    // To sh, an assignment in front of one of its special builtins stays.
+    if matches!(
+        command.as_str(),
+        ":" | "."
+            | "break"
+            | "continue"
+            | "eval"
+            | "exec"
+            | "exit"
+            | "export"
+            | "readonly"
+            | "return"
+            | "set"
+            | "shift"
+            | "times"
+            | "trap"
+            | "unset"
+    ) {
+        out.extend(assigned);
+    }
+    out
+}
+
+/// The names the arithmetic in a command's words gives a value, `n` of `echo
+/// $((n++))`: this shell works it out. What a `$( … )` in them does stays in
+/// there.
+fn set_in_expansions(command: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if !command.contains("$((") {
+        return out;
+    }
+    let c: Vec<char> = command.chars().collect();
+    let mut double = false;
+    let mut i = 0;
+    while i < c.len() {
+        match c[i] {
+            '"' => {
+                double = !double;
+                i += 1;
+            }
+            '\'' if double => i += 1,
+            '$' => match crate::scan::arithmetic_end(&c, i + 1, false) {
+                Some(end) => {
+                    let held: String = c[i + 3..end - 2].iter().collect();
+                    out.extend(crate::scan::arithmetic_sets(&held));
+                    i = end;
+                }
+                None => i = crate::scan::past(&c, i),
+            },
+            _ => i = crate::scan::past(&c, i),
+        }
+    }
+    out
+}
+
+/// Whether a command only gives names values it spells: `S=dist T=1`. One
+/// that takes a value from another command fails as that one does.
+pub(crate) fn cannot_fail(command: &str) -> bool {
+    let words = crate::scan::words(command);
+    !words.is_empty()
+        && !command.contains(['`', '('])
+        && words.iter().all(|w| assignment_word(w).is_some())
+}
+
+/// What a command assigns word for word, where the value is more than one
+/// word and so no value the walk holds (`assignments`): `CMD='rm -rf x'`.
+/// Read where the name is run (`$CMD`, `eval "$CMD"`) and nowhere else.
+pub(crate) fn texts(command: &str) -> Vec<(String, String)> {
+    let words = crate::scan::words(command);
+    let declares = words.first().is_some_and(|w| {
+        matches!(
+            w.as_str(),
+            "export" | "declare" | "typeset" | "local" | "readonly"
+        )
+    });
+    let mut out = Vec::new();
+    for w in &words[usize::from(declares)..] {
+        match assignment_word(w) {
+            Some((name, AssignOp::Set, value)) => {
+                out.extend(literal_text(value).map(|text| (name, text)));
+            }
+            Some(_) => {}
+            None if declares && (w.starts_with('-') || is_name(w)) => {}
+            // A command, with assignments in front of it.
+            None => return Vec::new(),
+        }
+    }
+    out
+}
+
+/// The text of a word the shell expands nothing in and that holds a blank or
+/// an operator, its quotes read.
+fn literal_text(word: &str) -> Option<String> {
+    let mut quote: Option<char> = None;
+    let mut out = String::new();
+    for c in word.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some('\'') => out.push(c),
+            _ if matches!(c, '$' | '`' | '\\') => return None,
+            Some(_) => out.push(c),
+            None if matches!(c, '\'' | '"') => quote = Some(c),
+            None if c == '(' => return None,
+            None => out.push(c),
+        }
+    }
+    let more = |c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(');
+    (quote.is_none() && out.contains(more)).then_some(out)
+}
+
+/// A redirection's target, empty where it is the next word, or `None` for a
+/// word that is no redirection.
+fn redirection(w: &str) -> Option<&str> {
+    let op = w.trim_start_matches(|c: char| c.is_ascii_digit());
+    let op = op
+        .strip_prefix('&')
+        .filter(|r| r.starts_with('>'))
+        .unwrap_or(op);
+    op.starts_with(['<', '>'])
+        .then(|| op.trim_start_matches(['<', '>', '|', '&']))
+}
+
+/// Whether `text` holds an expansion of `name`: `$S`, `${S:-x}`, `${#S}`; for
+/// `@`, what `set --` gives, one of any of the shell's arguments. A `~` is
+/// one of `HOME`.
+pub(crate) fn reads(text: &str, name: &str) -> bool {
+    if name == "HOME" && text.contains('~') {
+        return true;
+    }
+    text.match_indices('$').any(|(at, _)| {
+        let rest = text[at + 1..].trim_start_matches(['{', '#', '!']);
+        if name == "@" {
+            return rest.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '@' | '*'));
+        }
+        rest.strip_prefix(name)
+            .is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+    })
+}
+
+/// The names `text` spells that it does not read: `S` in `S=$T`, `read S`
+/// and `S++`.
+fn names_in(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    // What stood before the word: a `$` or `${` reads it.
+    let mut before = ' ';
+    let mut last = ' ';
+    for c in text.chars().chain([' ']) {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            if word.is_empty() {
+                before = last;
+            }
+            word.push(c);
+        } else if !word.is_empty() {
+            let word = std::mem::take(&mut word);
+            if is_name(&word) && !matches!(before, '$' | '{') {
+                out.push(word);
+            }
+        }
+        last = c;
+    }
+    out
 }
 
 /// A word of the line as the shell splits it, quotes kept: at blank space
