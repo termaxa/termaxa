@@ -2,6 +2,56 @@
 
 All notable changes to Termaxa. Format loosely follows [Keep a Changelog](https://keepachangelog.com/); this project is pre-1.0, so minor versions may include breaking changes to the policy schema or CLI.
 
+## v0.30.3 — a command is judged by what its names hold and wherever the shell runs it, the plugin judges where a project's own hook does not run, and the gate asks less and answers sooner
+
+**In plain words:** the gate reads a line before the shell runs it, and some lines it read otherwise than the shell does. `OUT=dist; for OUT in src; do rm -rf $OUT; done` deletes `src`. The gate judged, previewed and copied a delete of `dist`, which a build makes again, and asked nothing. The same went for a name that a Python program in the line uses too, for one of two branches, and for the folder a line has moved to. In some places it did not look for a command at all, the arm of some `case` blocks, `clean(){ ...; }` or `bash <(...)` among them: there the policy's default asked, and observe mode ran it, a command on the floor too. And a file written with another redirection close behind it, `echo x >README.md</dev/null`, was written over with no copy. All of it is closed, and tests now hold the gate's reading against bash and zsh themselves, in every place a command can stand and on every choice a line can make that we could list.
+
+If you installed the gate as a Claude Code plugin and also ran `termaxa init` in a project: a session started with `--setting-sources user` loads the plugin and not the project's hook. The plugin left the calls to a hook that was not running, and nobody judged. It judges there now.
+
+And the gate asks less and answers sooner. Waiting for a process, counting in a loop, sorting what a test printed or keeping an id in a variable raises no question any more, and a long line is judged in about a quarter of the time.
+
+There is nothing to do after the upgrade.
+
+Security release for three advisories, found in-house on Dec 27, 2026, by holding what the gate made of one project's record, 453 lines, against what bash does with them: High, a name or a folder judged with a value the shell did not have; High, a command, or the file a redirection writes, in a place the gate did not read; Moderate, the plugin's hook standing down for one that does not run. Affected from v0.21.4, v0.6.1 and v0.22.0 on; v0.30.3 is the first fixed version.
+
+### Security
+
+- **A name holds what the line last gave it.** The text of a heredoc and of a comment is read apart from the line's own commands. A name whose new value the gate does not compute (`D=$(pwd)/src`, `read D`, `for D in src`, `eval 'D=src'`, `((D++))`) has none from there on, and a delete of it is refused as one of a variable nobody assigned is. What a function, a subshell or a command in the background keeps to itself ends with it, and so do its moves (#275).
+- **A line with a choice on it is judged on every way through it.** `[ -n "$KEEP" ] && D=src || D=dist; rm -rf $D` is refused for `src`, an `if`, a `case` and a loop the same way, up to sixteen ways. A choice that decides neither what a name holds nor where the shell is adds none, and a delete that names nothing on one of the ways is no loss there (#275).
+- **A command is read wherever the shell runs one:** in what a `case` looks at and in each of its arms, in a function however it is written, behind `!`, `time` or `{` in front of a parenthesis, behind an array, behind an expansion or a heredoc in a string that holds a quote, in `bash <(...)` and `source <(...)`, and held in a name (`x='...'; $x`, `eval "$x"`, `bash -c "$x"`). And in the forms zsh has of its own, the shell Claude Code runs a command in on a Mac: `if [[ -d x ]] { ... }`, `for f (a b) ...`, `repeat 2 ...`, `() { ... }`, `=(...)`, `noglob` (#275).
+- **A redirection ends where the shell ends it.** Its file was read up to the next blank, so `cat key >>~/.bashrc</dev/null` wrote a startup file the floor guards, allowed by `cat *` as a write to a file called `~/.bashrc</dev/null`, and `echo x >README.md</dev/null` wrote over a file with no copy. And zsh's qualifiers behind a name (`~/.zshrc(N)`) are no part of it (#275).
+- **The plugin's hook judges a call the project's own hook does not have.** Each hook leaves a line as it starts, and the plugin's stands down on that line and not on the settings file's word. So a session with `--setting-sources user` is judged, and so is a change that Claude Code's file watcher missed, which SECURITY.md named as a gap. `termaxa init` no longer warns of a session left with neither hook (#275).
+
+### Changed
+
+- The default asks nothing about a part of a line that changes nothing: a word that only steers the shell (`wait`, `break`, `set -e`), an assignment, arithmetic (`((n++))`), and a program that only reads, where nothing on it writes a file or starts another program: `sort`, `uniq -c`, `awk '{print $1}'`, `git reflog`, `npm ls`, `systemctl status`. `sort -o`, `sort a > b`, `awk '... > "f"'` and `npm ls --script-shell=x` ask as before. A rule that names such a command decides as before, and so do the path rules, the floor and a policy that denies by default (#275).
+- `$((n + 1))` is arithmetic and no command substitution, a `;` in `for ((i = 0; i < 3; i++))` ends no command, and an array may take several lines. Each of the three raised a question (#275).
+- An allow rule reads through `time`, `setsid`, `stdbuf`, zsh's `noglob` and `nocorrect`, and the `{` of a group, as it does through `timeout`; not through `time -o FILE`, which writes one (#275).
+- A command behind a line's end in `\` is that command to the rules: `git fetch && \` and `git add -A` below it was a command no rule names (#275).
+
+### Fixed
+
+- **The hook's time on a long line.** Every rule's pattern was built again for each comparison, the lines of a heredoc were judged again in every reading of the line, and the line was split again for the rules, for the preview and for the copy. Each is done once now, and a command that is the same on every way through a line is judged once (#275).
+- JavaScript in a heredoc is not refused for its template literals. `${rows.length}` is no expansion a shell computes, and where the line, or the program itself, spelled `rows=` the line was refused in every mode, since v0.29.0 (#275).
+- A line that nests blocks, groups or expansions a hundred deep is refused at once, in every mode, before a walk runs out of time or stack (#275).
+- A redirect to `<(...)`, `>(...)` or `$(...)` is read to where the substitution closes, and the `2>&1` of `` x=`make 2>&1` `` is no file called `1` (#275).
+
+### Measured and documented
+
+- The ranges, on the Linux binary of each of the 64 releases from v0.6.1 to v0.30.2, through the hook. From v0.6.1: a command in a place the gate did not read, asked about where the plain one is refused, and run in observe mode since that came with v0.20.0. From v0.15.0, the first to copy a file a redirection writes over: no copy where another redirection stands close behind; the startup files, on the floor since v0.26.3, could be written so in every mode. From v0.21.4, the first to follow a `cd`: a comment that moved the gate away from its own policy, whose overwriting was allowed from v0.21.7 on. From v0.21.9, the first to let a rebuilt folder go: a delete judged as one of `dist` that was of `src`. From v0.29.0: the last of several branches read for all. From v0.22.0, the first with `--plugin`: the plugin's hook standing down.
+- The shells' own answers, in the tests: 407 places a command can stand in, each with a command on the floor, through bash, and those and 59 of zsh's own through zsh; 71 lines with a choice on them, with every answer to it; and some 7,600 lines with two redirections, by the files bash writes. The same with the bash 3.2.57 of macOS, built from Apple's source.
+- And on lines made at random out of quotes, comments, heredocs, blocks, functions and subshells: what a name holds at the end was in none of the gate's readings on 2,379 of 13,163 lines with 0.30.2, and is on 29 of 13,576; the folder was not on 383, and is not on 11. Where bash runs a marked command, on some 7,200 lines, 0.30.2 did not see it on 121 and this release does not on 3.
+- Claude Code 2.1.358 with the plugin in a project that wires the hook itself, against a model that plays a fixed list of calls: with `--setting-sources user`, 0.30.2 let `kubectl delete ns prod` through and recorded nothing, and this release refuses it. Without the option each call is judged and recorded once, on both.
+- The everyday lines, for what this costs ordinary work: 14,961 command lines, both corpora's in twelve ordinary wrappings. In enforce mode 1,569 questions are gone and 309 lines are refused that were not: 261 of them are this release's own lines, and 48 the lines of an earlier advisory in a wrapping that had hidden them. 13 refusals are gone, each of a line whose plain form was not refused.
+- The friction corpus: of the 478 lines it calls ordinary the starter lets 246 through and asks about 231, where 0.30.2 let 195 through and asked about 282. Six lines that asked by a recorded decision (`sort`, `awk`, a bare `true`) are allowed now that the gate reads what they do.
+- The advisories' lines in `friction/corpus/advisories.yaml` gain three groups, 66 lines: 52 refused and 14 beside them, 688 lines in 39 groups. On a static build of this release every one gets its verdict in both modes. The released 0.30.2 lets 11 of the 52 through in enforce mode and asks about 34; in observe mode it runs 39 of the 44 that are held there. Eight ordinary lines of the older groups (`git reflog`, `npm config get registry`) are allowed where they were asked about.
+- The hook's time. On the friction corpus's short lines the median is 8.0 ms with both, four runs each, alternately, on one machine. On one project's record of 453 lines it is 32 s in all with the released 0.30.2 and 11 s with this release; the 82 lines of 1,000 characters and more take 20 s and 4.5 s, and the slowest line 1.5 s and 0.24 s.
+- 1,127 tests on Linux (24 new), 1,016 on Windows (1,001 at v0.30.2).
+
+### Upgrade note
+
+The upgrade is all there is to do. A line that leaves a name to `$(...)`, `read` or a loop and then deletes by that name is refused where 0.30.2 judged it by an older value: write the folder out, or put it in the command that needs it. The starter `init` writes is as it was, 652 rules, 426 of them floor.
+
 ## v0.30.2 — a file edit refused under Codex is refused, what an agent starts beside its shell tool is judged, what switches the gate's hook off is on the floor, and a rule that asks is asked of every spelling
 
 **In plain words:** under Codex, a file edit that the gate refused was made all the same. The gate answered with an exit code that Codex takes for a broken hook, so a guarded `.env`, or the gate's own hook file, was changed while the record said it was refused. It is refused now, and the upgrade alone does that.
