@@ -12,7 +12,7 @@ And the gate asks less and answers sooner. Waiting for a process, counting in a 
 
 There is nothing to do after the upgrade.
 
-Security release for three advisories, found in-house on Dec 27, 2026, by holding what the gate made of one project's record, 453 lines, against what bash does with them: High, a name or a folder judged with a value the shell did not have; High, a command, or the file a redirection writes, in a place the gate did not read; Moderate, the plugin's hook standing down for one that does not run. Affected from v0.21.4, v0.6.1 and v0.22.0 on; v0.30.3 is the first fixed version.
+Security release for three advisories, found in-house on Dec 27, 2026, by holding what the gate made of one project's record, 453 lines, against what bash does with them: High, a name or a folder judged with a value the shell did not have ([GHSA-6h5x-qmw4-2jm8](https://github.com/termaxa/termaxa/security/advisories/GHSA-6h5x-qmw4-2jm8)); High, a command, or the file a redirection writes, in a place the gate did not read ([GHSA-34qw-f44j-cmg4](https://github.com/termaxa/termaxa/security/advisories/GHSA-34qw-f44j-cmg4)); Moderate, the plugin's hook standing down for one that does not run ([GHSA-vmpw-pj8h-83mr](https://github.com/termaxa/termaxa/security/advisories/GHSA-vmpw-pj8h-83mr)). Affected from v0.21.4, v0.6.1 and v0.22.0 on; v0.30.3 is the first fixed version.
 
 ### Security
 
