@@ -579,6 +579,11 @@ mod tests {
         let Some(bash) = crate::shell::bash_for_tests() else {
             return;
         };
+        // Bash is handed this process's `HOME` and the gate reads it, and a
+        // `cd` with nothing after it goes there in both. A test that sets
+        // another `HOME` for a while holds this lock, and so does this one,
+        // or bash and the gate can each see a different one.
+        let _env = crate::testutil::lock();
         let tree = crate::testutil::TempTree::new("names-for-a-folder");
         tree.dir("a/sub/sub/sub");
         tree.dir("a/my sub (1)/sub");
