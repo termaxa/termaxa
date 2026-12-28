@@ -70,6 +70,17 @@ impl<'a> Reader<'a> {
         self
     }
 
+    /// The lines a block that `close` ends is given: `done < list`, and what
+    /// the line itself says in a heredoc or behind `<<<`.
+    fn input_of(&mut self, close: &Segment) -> Option<Vec<String>> {
+        match &close.stdin {
+            Some(crate::shell::Stdin::Text(text)) => {
+                Some(text.lines().take(MAX_NAMES).map(str::to_string).collect())
+            }
+            _ => self.read_lines(&crate::resolve::input_file(close)?),
+        }
+    }
+
     /// The lines of a file as a command here reads them: what a command
     /// before it on the line wrote there, where the names it printed are
     /// known, and otherwise what the disk holds. `find .claude -type f >
@@ -227,7 +238,7 @@ pub fn fed_segments(segments: &[Segment], ctx: &EvalContext) -> Vec<Segment> {
         }
         seen.push(key);
         out.extend(
-            crate::shell::segments_run_by(s, &line, &label)
+            crate::shell::segments_run_by(s, &line, &label, ctx.start())
                 .into_iter()
                 .filter(|x| !x.unread),
         );
@@ -256,7 +267,7 @@ pub fn fed_segments(segments: &[Segment], ctx: &EvalContext) -> Vec<Segment> {
             }
             seen.push(key);
             out.extend(
-                crate::shell::segments_run_by(s, &line, &label)
+                crate::shell::segments_run_by(s, &line, &label, ctx.start())
                     .into_iter()
                     .filter(|x| !x.unread),
             );
@@ -318,15 +329,11 @@ fn loop_lines(
                         let mut r =
                             Reader::new(&here.cwd, &ctx.root, budget).after(before(written, k));
                         let lines = if s.upstream.is_empty() {
-                            let done = matching_done(segments, k)?;
-                            r.read_lines(&crate::resolve::input_file(done)?)
+                            r.input_of(matching_done(segments, k)?)
                         } else {
                             pipeline_names(&s.upstream, &mut r).map(|(n, _)| n)
                         };
-                        Some((
-                            name,
-                            lines?.into_iter().map(|l| l.trim().to_string()).collect(),
-                        ))
+                        Some((name, lines?.iter().map(|l| l.trim().to_string()).collect()))
                     });
                 open[level].1.push(read);
             }
@@ -384,15 +391,11 @@ fn loop_lines(
                     }
                     let mut r = Reader::new(&here.cwd, &ctx.root, budget).after(before(written, k));
                     let lines = if s.upstream.is_empty() {
-                        let close = matching_close(segments, k)?;
-                        r.read_lines(&crate::resolve::input_file(close)?)
+                        r.input_of(matching_close(segments, k)?)
                     } else {
                         pipeline_names(&s.upstream, &mut r).map(|(n, _)| n)
                     };
-                    Some((
-                        name,
-                        lines?.into_iter().map(|l| l.trim().to_string()).collect(),
-                    ))
+                    Some((name, lines?.iter().map(|l| l.trim().to_string()).collect()))
                 });
                 open[level].2.push(read);
             }
@@ -407,7 +410,8 @@ fn loop_lines(
                 let read = (toks.get(at + 2).is_some_and(|t| t.text == "in")).then(|| {
                     let name = toks[at + 1].text.clone();
                     let mut r = Reader::new(&here.cwd, &ctx.root, budget).after(before(written, k));
-                    (name, loop_values(&toks[at + 3..], here.cwd_known, &mut r))
+                    let (values, _) = loop_values(&toks[at + 3..], here.cwd_known, &mut r);
+                    (name, values)
                 });
                 open[level].1.push(read.filter(|(n, _)| {
                     !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -426,7 +430,8 @@ fn loop_lines(
         let mut by_read = false;
         let loops = open[level].1.iter().flatten().map(|l| (l, false));
         let groups = open[level].2.iter().flatten().map(|l| (l, true));
-        for ((name, values), group) in loops.chain(groups) {
+        for (over, group) in loops.chain(groups) {
+            let (name, values) = over;
             if values.is_empty() || !mentions(s, name) {
                 continue;
             }
@@ -572,12 +577,152 @@ fn matching_done(segments: &[Segment], k: usize) -> Option<&Segment> {
 /// A loop whose values are read: its variable, and each value it takes.
 type Loop = (String, Vec<String>);
 
+/// What a loop's header gives its names, turn by turn: a value for each, or
+/// none where the gate cannot read it.
+pub type Turn = Vec<(String, Option<String>)>;
+
+/// The turns of a `for` loop whose words are `header` (`for f in a b`), run
+/// in `dir`. `arguments` is what `$@` holds, which a loop with no words goes
+/// through. None for a header of another kind.
+pub fn turns_for(header: &str, arguments: Option<Vec<String>>, dir: Option<&Path>) -> Vec<Turn> {
+    let toks = delete::tokenize_detailed(header);
+    let named = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let (values, whole) = match toks.as_slice() {
+        [head, name, r#in, list @ ..] if head.text == "for" && r#in.text == "in" => {
+            let mut budget = WalkBudget::new();
+            let here = dir.unwrap_or(Path::new("/"));
+            let mut reader = Reader::new(here, here, &mut budget);
+            if !named(&name.text) {
+                return Vec::new();
+            }
+            loop_values(list, dir.is_some(), &mut reader)
+        }
+        [head, name] if head.text == "for" && named(&name.text) => {
+            let known = arguments.is_some();
+            (arguments.unwrap_or_default(), known)
+        }
+        // `for ((i = 0; …))` counts from there.
+        [head, ..] if head.text == "for" => {
+            let first = |rest: &str| {
+                let (name, value) = rest.trim_start_matches('(').split_once('=')?;
+                let digits: String = value
+                    .trim()
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                let name = name.trim();
+                named(name).then(|| (name.to_string(), Some(digits).filter(|d| !d.is_empty())))
+            };
+            let behind = header
+                .trim_start()
+                .strip_prefix("for")
+                .unwrap_or("")
+                .trim_start();
+            let first = first(behind).filter(|_| behind.starts_with("(("));
+            let turns =
+                first.map(|(name, value)| vec![vec![(name.clone(), value)], vec![(name, None)]]);
+            return turns.unwrap_or_default();
+        }
+        _ => return Vec::new(),
+    };
+    let name = toks[1].text.clone();
+    let (values, enough) = first_the_guarded(values);
+    let turn = |value: &String| vec![(name.clone(), as_a_value(value))];
+    let mut turns: Vec<Turn> = values.iter().map(turn).collect();
+    if !(whole && enough) {
+        turns.push(vec![(name, None)]);
+    }
+    turns
+}
+
+/// The name a command that lists files prints, where that is one and no more.
+pub fn the_one_name(seg: &Segment, dir: &Path) -> Option<String> {
+    let mut budget = WalkBudget::new();
+    let mut reader = Reader::new(dir, dir, &mut budget);
+    let names = printed(seg, &mut reader)?;
+    let [name] = names.as_slice() else {
+        return None;
+    };
+    (!reader.budget.capped).then(|| name.clone())
+}
+
+/// The turns of a loop that reads its names a line at a time: `while read f`,
+/// by the lines it is given, if they are known.
+pub fn turns_reading(names: &[String], lines: Option<Vec<String>>) -> Vec<Turn> {
+    let none = || names.iter().map(|n| (n.clone(), None)).collect::<Turn>();
+    let Some(lines) = lines else {
+        return vec![none()];
+    };
+    let whole = lines.len() < MAX_NAMES;
+    let mut turns: Vec<Turn> = Vec::new();
+    let (lines, enough) = first_the_guarded(lines);
+    for line in lines {
+        // Each name takes a word, and the last one what is left.
+        let mut rest = line.trim();
+        let mut turn = Turn::new();
+        for (k, name) in names.iter().enumerate() {
+            let (word, behind) = match rest.split_once(char::is_whitespace) {
+                Some((word, behind)) if k + 1 < names.len() => (word, behind.trim_start()),
+                _ => (rest, ""),
+            };
+            turn.push((name.clone(), as_a_value(word)));
+            rest = behind;
+        }
+        turns.push(turn);
+    }
+    if !(whole && enough) {
+        turns.push(none());
+    }
+    turns
+}
+
+/// The lines a loop's `read` is given: what is piped into it (`upstream`,
+/// nearest first), or what its `done` reads.
+pub fn lines_read(
+    upstream: &[String],
+    done: Option<&Segment>,
+    dir: Option<&Path>,
+) -> Option<Vec<String>> {
+    let dir = dir?;
+    let mut budget = WalkBudget::new();
+    let mut reader = Reader::new(dir, dir, &mut budget);
+    match upstream {
+        [] => reader.input_of(done?),
+        stages => pipeline_names(stages, &mut reader).map(|(names, _)| names),
+    }
+}
+
+/// The values of which each is read in a turn of its own: all of them, in
+/// their order, or where there are more than `shell::MOST_TURNS` those first
+/// that a rule may be about: what is hidden, and what is named from the home
+/// or from `/`. And whether there are no more of those: the last turn is then
+/// left for the ones that are not read.
+fn first_the_guarded(values: Vec<String>) -> (Vec<String>, bool) {
+    if values.len() <= crate::shell::MOST_TURNS {
+        return (values, true);
+    }
+    let about = |v: &String| v.starts_with(['~', '/', '.']) || v.contains("/.");
+    let (mut first, rest): (Vec<String>, Vec<String>) = values.into_iter().partition(about);
+    let enough = first.len() <= crate::shell::MOST_TURNS;
+    first.extend(rest);
+    first.truncate(crate::shell::MOST_TURNS - usize::from(!enough));
+    (first, enough)
+}
+
+/// A value as a binding holds it, or none for one a shell would read again.
+fn as_a_value(value: &str) -> Option<String> {
+    (!value.contains(['$', '`', '"', '\\', '\n'])).then(|| value.to_string())
+}
+
 /// The values a `for` loop's words give its variable, as the shell opens
-/// them, where they can be read.
-fn loop_values(list: &[delete::Tok], cwd_known: bool, r: &mut Reader) -> Vec<String> {
+/// them, where they can be read, and whether each of them could.
+fn loop_values(list: &[delete::Tok], cwd_known: bool, r: &mut Reader) -> (Vec<String>, bool) {
     let mut out: Vec<String> = Vec::new();
+    let mut whole = true;
     for t in list {
-        if t.single_quoted || !(t.text.contains(['$', '`', '[']) || t.has_glob()) {
+        let before = out.len();
+        let read = t.text.contains(['$', '`']);
+        if t.single_quoted || !read && !crate::words::is_opened(&t.text) {
             out.push(t.text.clone());
         } else if let Some(inner) = t
             .text
@@ -586,18 +731,27 @@ fn loop_values(list: &[delete::Tok], cwd_known: bool, r: &mut Reader) -> Vec<Str
             .or_else(|| t.text.strip_prefix('`').and_then(|x| x.strip_suffix('`')))
             .filter(|_| cwd_known)
         {
-            if let Some((names, _)) = line_names(inner, r) {
-                out.extend(names.iter().flat_map(|n| xargs_words(n)));
+            match line_names(inner, r) {
+                Some((names, _)) => out.extend(names.iter().flat_map(|n| xargs_words(n))),
+                None => whole = false,
             }
-        } else if !t.text.contains(['$', '`']) && cwd_known {
-            out.extend(crate::words::opened_names(&t.text, r.cwd).unwrap_or_default());
+        } else if !t.text.contains(['$', '`']) {
+            let names = match cwd_known {
+                true => crate::words::opened_names(&t.text, r.cwd),
+                false => crate::words::opened_anywhere(&t.text),
+            };
+            out.extend(names.unwrap_or_default());
+            whole &= out.len() > before;
+        } else {
+            whole = false;
         }
         if out.len() >= MAX_NAMES {
+            whole = false;
             break;
         }
     }
     out.truncate(MAX_NAMES);
-    out
+    (out, whole)
 }
 
 /// Does `text` name the variable `name` (`$name` or `${name}`)?
@@ -1556,6 +1710,7 @@ pub fn printed(seg: &Segment, r: &mut Reader) -> Option<Vec<String>> {
                     .collect(),
             )
         }
+        "seq" | "gseq" => counted(args),
         "find" | "gfind" => find(args, r).map(|f| f.names),
         "fd" | "fdfind" => fd(args, r).map(|f| f.names),
         "ls" => ls(args, r.cwd),
@@ -1578,6 +1733,21 @@ pub fn printed(seg: &Segment, r: &mut Reader) -> Option<Vec<String>> {
     }?;
     names.truncate(MAX_NAMES);
     Some(names)
+}
+
+/// What `seq` prints, for whole numbers and no option.
+fn counted(args: &[String]) -> Option<Vec<String>> {
+    let numbers: Option<Vec<i64>> = args.iter().map(|a| a.parse().ok()).collect();
+    let (first, step, last) = match numbers?.as_slice() {
+        [last] => (1, 1, *last),
+        [first, last] => (*first, 1, *last),
+        [first, step, last] if *step != 0 => (*first, *step, *last),
+        _ => return None,
+    };
+    let within = |n: &i64| if step > 0 { *n <= last } else { *n >= last };
+    let each = std::iter::successors(Some(first), |n| n.checked_add(step));
+    let each = each.take_while(within).take(MAX_NAMES);
+    Some(each.map(|n| n.to_string()).collect())
 }
 
 /// Does `words` only drop, keep or reorder the lines it is fed, so that
@@ -2184,9 +2354,14 @@ pub struct Found {
 /// `find [-H|-L|-P] [start…] [expression]`.
 fn find(args: &[String], r: &mut Reader) -> Option<Found> {
     let mut i = 0;
+    // A link it starts from is followed.
+    let mut follows = false;
     while let Some(a) = args.get(i) {
         match a.as_str() {
-            "-H" | "-L" | "-P" => i += 1,
+            "-H" | "-L" | "-P" => {
+                follows = a != "-P";
+                i += 1;
+            }
             "-D" => i += 2,
             o if o.starts_with("-O") => i += 1,
             _ => break,
@@ -2202,6 +2377,11 @@ fn find(args: &[String], r: &mut Reader) -> Option<Found> {
     }
     if starts.is_empty() {
         starts.push(".".to_string());
+    }
+    for start in starts.iter_mut().filter(|s| follows && !s.ends_with('/')) {
+        if delete::resolve_path_in(&home_expanded(start), r.cwd).is_dir() {
+            start.push('/');
+        }
     }
     let mut parser = Parser {
         words: &args[i..],
@@ -2244,7 +2424,12 @@ fn walk_names(
     for start in starts {
         let start = &home_expanded(start);
         let base = delete::resolve_path_in(start, r.cwd);
-        let Ok(meta) = std::fs::symlink_metadata(&base) else {
+        // `link/` and `link/.` are the folder the link leads to.
+        let meta = match start.ends_with('/') || start.ends_with("/.") {
+            true => std::fs::metadata(&base),
+            false => std::fs::symlink_metadata(&base),
+        };
+        let Ok(meta) = meta else {
             continue;
         };
         let shown = |rel: &str| -> String {
@@ -3434,6 +3619,102 @@ mod tests {
 
     fn words(s: &str) -> Vec<String> {
         delete::tokenize_words(s)
+    }
+
+    /// Each turn bash takes of a loop is one the gate reads, or the gate says
+    /// it does not know them all.
+    #[cfg(unix)]
+    #[test]
+    fn the_turns_of_a_loop_are_the_shells() {
+        use crate::shell::{reading_as, split_segments_from, turns_through, Reading};
+        let Some(bash) = crate::shell::bash_for_tests() else {
+            return;
+        };
+        let tree = crate::testutil::TempTree::new("turns-of-a-loop");
+        for file in ["a.txt", "b c.txt", "sub/a.txt", "sub/deep/d.txt"] {
+            tree.file(file, "x");
+        }
+        std::fs::write(tree.path().join("list"), "a 1\nb 2\nsub/a 3\n").unwrap();
+        let start = tree.path().canonicalize().expect("it is there");
+        let loops = [
+            "for D in a b 'c d'; do HERE; done",
+            "for D in a \\\n  b; do HERE; done",
+            "for D in *.txt; do HERE; done",
+            "for D in {a,b}/x sub/*; do HERE; done",
+            "for D in $(ls); do HERE; done",
+            "for D in `ls sub`; do HERE; done",
+            "for D in $(find . -name '*.txt'); do HERE; done",
+            "for D in $(seq 3); do HERE; done",
+            "for D in $(seq 2 3 9); do HERE; done",
+            "for D in {1..3}; do HERE; done",
+            "for D in $(cat list); do HERE; done",
+            "L='a b'; for D in $L; do HERE; done",
+            "L='a b'; for D in \"$L\" c; do HERE; done",
+            "A=(a 'b c'); for D in \"${A[@]}\"; do HERE; done",
+            "set -- a 'b c'; for D; do HERE; done",
+            "set -- a 'b c'; for D in \"$@\"; do HERE; done",
+            "for D in a b; do for E in c d; do HERE; done; done",
+            "for D in a b; do for E in $D.x $D.y; do HERE; done; done",
+            "for D in a; do for E in c d e; do HERE; done; done; for D in z; do HERE; done",
+            "ls | while read D; do HERE; done",
+            "printf '%s\\n' a 'b c' | while read D E; do HERE; done",
+            "printf '%s\\n' a 'b c' | while IFS= read -r D; do HERE; done",
+            "echo a b | while read D E; do HERE; done",
+            "while read D E; do HERE; done < list",
+            "while read -r D; do HERE; done <<< a",
+            "while read D E; do HERE; done <<X\na b\nc d e\nX",
+            "cat list | while read D E; do HERE; done",
+            "find sub -name '*.txt' | while read D; do HERE; done",
+            "for D in a b; do E=\"$D/x\"; HERE; done",
+            "for D in a.txt b.txt; do E=\"${D%.txt}\"; HERE; done",
+            "for D in a.txt; do E=$(basename \"$D\" .txt); HERE; done",
+            "for D in a b; do E=$D; D=q; HERE; done",
+            "for D in a b c; do HERE; E=$D; done",
+            "E=x; for D in a b c; do HERE; E=$D; done",
+            "E=x; for D in a b; do HERE; if [ $D = a ]; then E=y; else E=z; fi; done",
+            "for D in a b c; do if [ $D = b ]; then E=y; else E=z; fi; HERE; done",
+            "for D in a b c; do [ $D = b ] && E=y || E=z; HERE; done",
+            "E=x; ls | while read D; do HERE; E=$D; done",
+            "D=a; while [ -z \"$E\" ]; do HERE; D=b; [ $D = b ] && E=y; done; HERE",
+            "for D in sub deep; do cd $D; E=${PWD##*/}; HERE; done",
+            "for D in a b; do for E in c d; do HERE; D=q; done; done",
+        ];
+        let mut wrong = Vec::new();
+        for line in loops {
+            let print = "printf '<%s|%s>\\n' \"$D\" \"$E\" >&2";
+            let ran = std::process::Command::new(bash)
+                .args(["-c", &line.replace("HERE", print)])
+                .current_dir(&start)
+                .env_remove("E")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .expect("bash runs");
+            let theirs = String::from_utf8_lossy(&ran.stderr).into_owned();
+            assert!(theirs.starts_with('<'), "{line}: {theirs}");
+            let line = line.replace("HERE", "rm \"$D\" \"$E\"");
+            let mut ours: Vec<(String, String)> = Vec::new();
+            for turn in 0..turns_through(&line, Some(&start)) {
+                let reading = Reading::Turn(turn as u8);
+                let segs = reading_as(reading, || split_segments_from(&line, Some(&start)));
+                for seg in segs.iter().filter(|s| s.command().starts_with("rm ")) {
+                    let words = crate::delete::tokenize_detailed(seg.command());
+                    let word = |k: usize| words.get(k).map(|t| t.text.clone()).unwrap_or_default();
+                    ours.push((word(1), word(2)));
+                }
+            }
+            let unread = |w: &str| w.contains(['$', '`']);
+            for turn in theirs.lines() {
+                let turn = turn.trim_start_matches('<').trim_end_matches('>');
+                let (d, e) = turn.split_once('|').expect("both");
+                let read = |(x, y): &(String, String)| {
+                    (x == d || unread(x)) && (y == e || unread(y) || e.is_empty())
+                };
+                if !ours.iter().any(read) {
+                    wrong.push(format!("{line:?}: {turn}, not {ours:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]

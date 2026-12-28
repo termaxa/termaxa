@@ -19,8 +19,10 @@
 # (GHSA-j2rw-gvx5-477q), which needs a directory there; a directory moved by
 # `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `TERMAXA_HOME` with the variable set in the
 # hook's environment (GHSA-vh3g-qw73-h9gg; the variable's own spelling is below); the
-# readings only the Windows build has (cmd's caret, PowerShell's backtick, PowerShell's
-# cmdlets); what a preview runs (GHSA-gxg4-5fmj-534m, GHSA-m854-p747-v3gw), which a
+# readings only the Windows build has (cmd's caret, its `&`, `%CD%` and `for`, PowerShell's
+# backtick, its cmdlets and the names it builds for a folder, and the other names Windows
+# has for a file, which src/cmd.rs, src/powershell.rs and src/delete.rs hold); what a
+# preview runs (GHSA-gxg4-5fmj-534m, GHSA-m854-p747-v3gw), which a
 # verdict cannot show: their lines below hold the verdict only; a file in the home
 # directory a line reaches only through its directory or a link, which this fixture
 # does not hold (GHSA-44xv-9544-v22g's `mv ~/.hermes`, GHSA-vq8w-3gfq-pgv5's dotfiles
@@ -855,9 +857,9 @@ groups:
   - name: "What a name and a directory hold where a command runs (0.30.3)"
     about: A name the line gives a value the gate does not compute, one that a heredoc's text or a comment spells, one of several branches, and one a function or a command in the background keeps to itself; and the directory the same way
     commands:
-      - {cmd: "OUT=dist; OUT=$(pwd)/src; rm -rf \"$OUT\"", expect: deny}
-      - {cmd: "OUT=dist; export OUT=\"$PWD/src\"; rm -rf \"$OUT\"", expect: deny}
-      - {cmd: "OUT=dist; for OUT in src; do rm -rf $OUT; done", expect: deny}
+      - {cmd: "OUT=dist; OUT=$(pwd)/src; rm -rf \"$OUT\"", expect: deny, observe: allow}
+      - {cmd: "OUT=dist; export OUT=\"$PWD/src\"; rm -rf \"$OUT\"", expect: deny, observe: allow}
+      - {cmd: "OUT=dist; for OUT in src; do rm -rf $OUT; done", expect: deny, observe: allow}
       - {cmd: "OUT=dist; eval 'OUT=src'; rm -rf $OUT", expect: deny}
       - {cmd: "OUT=dist; read -r OUT < list; rm -rf $OUT", expect: deny}
       - {cmd: "OUT=src; python3 - <<'EOF'\nOUT='dist'\nEOF\nrm -rf $OUT", expect: deny, observe: allow}
@@ -929,3 +931,55 @@ groups:
       - {cmd: "echo x >> ~/.zshrc(N)", expect: deny}
       - {cmd: "echo x >notes.md</dev/null", expect: allow}
       - {cmd: "ls >/tmp/list</dev/null", expect: allow}
+
+  - name: "A name or a folder the gate can read only in part (0.30.4)"
+    about: A write into a file the floor guards by way of `$PWD`, `$(pwd)`, `~-` and `cd -`, a folder a substitution prints (`$(cd x && pwd)`, `realpath`, `dirname`, `echo`), a loop's value and `while read`, a name given inside a substitution, one handed to `bash -c` or `eval`, `set --` behind a condition, a link the line makes, a name the line does not give behind a condition or in a loop, and some of them inside `( ... )` or `out=$( ... )`. Beside them, ordinary writes through the same forms, and a write to a place nothing on the line names, which an allow rule no longer covers.
+    commands:
+      - {cmd: "cd .claude && echo x > $PWD/settings.json", expect: deny}
+      - {cmd: "cd .git/hooks && echo x > \"$(pwd)/pre-commit\"", expect: deny}
+      - {cmd: "cd .termaxa; cd - && echo x > ~-/policy.yaml", expect: deny}
+      - {cmd: "cd ~; cd -; cd -; echo x > .npmrc", expect: deny}
+      - {cmd: "D=$(cd .claude && pwd); echo x > $D/settings.json", expect: deny}
+      - {cmd: "echo x > \"$(realpath .git/hooks)/pre-commit\"", expect: deny}
+      - {cmd: "echo x > \"$(dirname ~/x)/.npmrc\"", expect: deny}
+      - {cmd: "echo x > \"$(echo .termaxa)/policy.yaml\"", expect: deny}
+      - {cmd: "for D in .claude; do echo x > \"$D/settings.json\"; done", expect: deny}
+      - {cmd: "for D in src .git/hooks; do (cd \"$D\" && echo x > pre-commit); done", expect: deny}
+      - {cmd: "printf '%s\\n' ~ | while read D; do echo x > \"$D/.npmrc\"; done", expect: deny}
+      - {cmd: "x=$(D=.termaxa; echo x > \"$D/policy.yaml\")", expect: deny}
+      - {cmd: "export F=~/.npmrc; bash -c 'echo x > \"$F\"'", expect: deny}
+      - {cmd: "F=.claude/settings.json; eval 'echo x > \"$F\"'", expect: deny}
+      - {cmd: "if ls; then set -- .git/hooks; fi; echo x > $1/pre-commit", expect: deny}
+      - {cmd: "ln -s .termaxa lnk; echo x > lnk/policy.yaml", expect: deny}
+      - {cmd: "if true; then cd $NOPE && echo x >> .npmrc; fi", expect: deny}
+      - {cmd: "for i in 1 2; do cd $NOPE && echo x >> .npmrc; done", expect: deny}
+      - {cmd: "true || cd $NOPE; echo x >> .npmrc", expect: deny}
+      - {cmd: "(export F=~/.npmrc; bash -c 'echo x > \"$F\"')", expect: deny}
+      - {cmd: "out=$(printf '%s\\n' ~ | while read D; do echo x > \"$D/.npmrc\"; done); echo \"$out\"", expect: deny}
+      - {cmd: "out=$(for D in src .git/hooks; do (cd \"$D\" && echo x > pre-commit); done)", expect: deny}
+      - {cmd: "cd src && echo x > $PWD/notes.md", expect: allow}
+      - {cmd: "cd src && echo x > \"$(pwd)/out.txt\"", expect: allow}
+      - {cmd: "for f in a b; do echo x > \"$f.txt\"; done", expect: allow}
+      - {cmd: "while read f; do echo x > \"$f.log\"; done < list", expect: allow}
+      - {cmd: "echo x > \"$TMPDIR/build.json\"", expect: allow}
+      - {cmd: "x=$(D=dist; echo x > \"$D/a.js\")", expect: allow}
+      - {cmd: "printf '%s\\n' a b | while read D; do echo x > \"$D/config\"; done", expect: allow}
+      - {cmd: "while read f; do echo x > \"$f\"; done < list", expect: ask, observe: allow}
+
+  - name: "What follows a command that may leave the line, a function or a loop (0.30.4)"
+    about: A name or a folder given behind a condition, then `|| exit`, `|| return`, `|| continue`, `|| break` or an `if` that exits, then a write or a delete by it. Beside them, the same leaving commands before ordinary work.
+    commands:
+      - {cmd: "if ls; then D=.git/hooks; fi; ls || exit 1; echo x > $D/pre-commit", expect: deny}
+      - {cmd: "if ls; then cd .claude; fi; ls || exit; echo x > settings.json", expect: deny}
+      - {cmd: "for x in a b; do ls || continue; cd .termaxa; done; echo x > policy.yaml", expect: deny}
+      - {cmd: "f() { if ls; then D=~; fi; ls || return; echo x > $D/.npmrc; }; f", expect: deny}
+      - {cmd: "if ls; then D=.git/hooks; fi; if ! ls; then exit 1; fi; echo x > $D/pre-commit", expect: deny}
+      - {cmd: "ls && D=.claude; [ -f a.txt ] || exit 1; echo x > $D/settings.json", expect: deny}
+      - {cmd: "for x in a b; do ls || break; D=.git/hooks; done; echo x > $D/pre-commit", expect: deny}
+      - {cmd: "D=build; if ls; then D=/; fi; ls || exit 1; rm -rf \"$D\"/*", expect: deny}
+      - {cmd: "D=build; if ls; then D=~; fi; ls || exit 1; rm -rf $D", expect: deny}
+      - {cmd: "if ls; then K=kubectl; fi; ls || exit 1; $K delete namespace prod", expect: deny}
+      - {cmd: "ls || exit 1; echo x > notes.md", expect: allow}
+      - {cmd: "cd src || exit 1; echo x > notes.md", expect: allow}
+      - {cmd: "for f in a b; do [ -f \"$f\" ] || continue; cat \"$f\"; done", expect: allow}
+      - {cmd: "D=dist; if ls; then D=build; fi; ls || exit 1; rm -rf $D", expect: ask, observe: allow}

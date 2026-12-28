@@ -90,8 +90,10 @@ pub fn making_state(dir: &Path) {
 
 /// Take the lock, tolerating poisoning: if a test panicked while holding it,
 /// the rest should report their own verdicts instead of failing as collateral
-/// and hiding which one actually broke.
-fn lock() -> MutexGuard<'static, ()> {
+/// and hiding which one actually broke. A test that only reads the
+/// environment holds it too when another test's values would change what it
+/// reads, as a `cd` with nothing after it reads `HOME`.
+pub(crate) fn lock() -> MutexGuard<'static, ()> {
     GLOBAL_ENV.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -875,8 +877,10 @@ mod tests {
                 // scratch project, and removes it when the demo ends (its
                 // test checks that nothing is left behind); `child.rs` has a
                 // file that is off the disk before anything is written to it.
+                // And `folders.rs` says where `mktemp` makes its own, and
+                // makes nothing there.
                 let named = |name: &str| path.file_name() == Some(std::ffi::OsStr::new(name));
-                if ["testutil.rs", "demo.rs", "child.rs"]
+                if ["testutil.rs", "demo.rs", "child.rs", "folders.rs"]
                     .iter()
                     .any(|n| named(n))
                     || path.extension() != Some(std::ffi::OsStr::new("rs"))
