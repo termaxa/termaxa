@@ -275,9 +275,16 @@ pub(crate) fn moved_names() -> Vec<String> {
 fn read_moved_dirs() -> Vec<(Vec<String>, &'static str)> {
     let mut out = Vec::new();
     for (dir, name) in moved_paths() {
-        let seg = segments(&dir.to_string_lossy());
-        if !seg.is_empty() {
-            out.push((seg, name));
+        // And by its real name, where that is another: what a program prints
+        // of the directory and where a link to it leads are spelled by that
+        // one, as the home's are (`delete::home_by_its_real_name`, 0.30.4).
+        let real = crate::delete::real_path(&dir);
+        let real = (real != dir).then_some(real);
+        for dir in std::iter::once(dir).chain(real) {
+            let seg = segments(&dir.to_string_lossy());
+            if !seg.is_empty() && !out.contains(&(seg.clone(), name)) {
+                out.push((seg, name));
+            }
         }
     }
     out
