@@ -90,8 +90,10 @@ pub fn making_state(dir: &Path) {
 
 /// Take the lock, tolerating poisoning: if a test panicked while holding it,
 /// the rest should report their own verdicts instead of failing as collateral
-/// and hiding which one actually broke.
-fn lock() -> MutexGuard<'static, ()> {
+/// and hiding which one actually broke. A test that only reads the
+/// environment holds it too when another test's values would change what it
+/// reads, as a `cd` with nothing after it reads `HOME`.
+pub(crate) fn lock() -> MutexGuard<'static, ()> {
     GLOBAL_ENV.lock().unwrap_or_else(|e| e.into_inner())
 }
 
