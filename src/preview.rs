@@ -86,7 +86,7 @@ pub fn generate(
     // the line.
     let (own, calls) = crate::pg::calls(command, cwd);
     let segments = match own.is_empty() {
-        true => crate::shell::split_segments_deep(command),
+        true => crate::shell::split_segments_from(command, Some(cwd)),
         false => own,
     };
     if let Some(p) = segments

@@ -1009,7 +1009,7 @@ pub fn calls(line: &str, cwd: &Path) -> (Vec<Segment>, Vec<(usize, Call)>) {
         return Default::default();
     }
     let (line, looks) = crate::vars::lift(line);
-    let segments = crate::shell::split_segments_deep(&line);
+    let segments = crate::shell::split_segments_from(&line, Some(cwd));
     let own = |k: &usize| !segments[*k].body_line && !segments[*k].elsewhere;
     let found = (0..segments.len())
         .filter(own)

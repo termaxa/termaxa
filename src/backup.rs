@@ -149,7 +149,7 @@ impl Taken {
 pub fn losses(command: &str, cwd: &Path) -> Vec<Loss> {
     let mut out: Vec<Loss> = Vec::new();
     let loose = crate::words::loosened(command);
-    for segment in crate::shell::split_segments_deep(command)
+    for segment in crate::shell::split_segments_from(command, Some(cwd))
         .iter()
         // A heredoc body line the shell never runs names nothing to insure.
         .filter(|s| !s.body_line && !s.elsewhere)

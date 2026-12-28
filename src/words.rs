@@ -346,6 +346,17 @@ pub fn opened_names_within(
     Some(out)
 }
 
+/// `opened_names` of a word that opens into the same names in every folder:
+/// each of its brace list's words, and what a pattern from the root or the
+/// home matches. `None` for one whose pattern is looked for where the shell
+/// is.
+pub fn opened_anywhere(word: &str) -> Option<Vec<String>> {
+    let pieces: Vec<Piece> = word.chars().map(|c| Piece::Ch(c, false)).collect();
+    let words = braces(&pieces, MOST_KEPT).ok()?;
+    let from_here = |w: &Vec<Piece>| has_pattern(w) && !text_of(w).starts_with(['/', '~']);
+    (!words.iter().any(from_here)).then(|| opened_names(word, Path::new("/")))?
+}
+
 /// Whether `word`, a token with its quotes off, holds anything `directory`
 /// opens: a pattern or a brace list.
 pub fn is_opened(word: &str) -> bool {

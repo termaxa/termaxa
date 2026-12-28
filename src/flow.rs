@@ -488,6 +488,10 @@ struct Block {
     branches: usize,
     /// The last branch is what runs where no other does: `else`, `*)`.
     otherwise: bool,
+    /// It is a loop, and its one branch a turn of it.
+    loops: bool,
+    /// The segment it begins at.
+    from: usize,
 }
 
 /// What has to hold for a command to run.
@@ -553,8 +557,11 @@ pub struct Flow {
     /// The commands behind which the shell leaves a loop, a function, a
     /// subshell or the line, each with the last segment it leaves out.
     leaves: Vec<(usize, usize)>,
+    /// Those that end a loop, each with where the outermost it ends does.
+    breaks: Vec<(usize, usize)>,
     turns: Vec<Turns>,
-    /// Those that do anything to the shell.
+    /// Those that do anything to the shell, and those that leave out one that
+    /// does.
     turning: Vec<usize>,
     /// The choices that matter: what one runs or leaves out turns the shell.
     choices: Vec<Choice>,
@@ -571,6 +578,44 @@ pub struct Flow {
     pub closes: Vec<usize>,
     /// Where each block begins and ends, by segment.
     pub spans: Vec<(usize, usize)>,
+    /// Where each loop among them begins.
+    loops: Vec<usize>,
+}
+
+/// Up to which segment one stands in a shell of its own, which is what an
+/// `exit` there leaves: a `( … )`, a part of a pipeline, a list with a `&`
+/// behind it. `spans` is where each block, group and subshell begins and
+/// ends.
+fn own_shells<'a>(
+    segments: &'a [Segment],
+    spans: &'a [(usize, usize)],
+    subshells: &'a [(usize, usize)],
+) -> impl Fn(usize) -> Option<usize> + 'a {
+    let last = segments.len().saturating_sub(1);
+    // Where what begins at a segment ends.
+    let mut ends: Vec<usize> = (0..segments.len()).collect();
+    for &(from, to) in spans {
+        ends[from] = ends[from].max(to);
+    }
+    // The `&` behind the list in which something ends at a segment.
+    let mut sent: Vec<Option<usize>> = vec![None; segments.len()];
+    for i in (0..segments.len()).rev() {
+        sent[i] = match segments[i].joiner {
+            Joiner::Background => Some(i),
+            Joiner::And | Joiner::Or | Joiner::Pipe if i < last => sent[ends[i + 1]],
+            _ => None,
+        };
+    }
+    let piped = |i: usize| segments[i].joiner == Joiner::Pipe;
+    move |i| {
+        let around = spans.iter().filter(|(from, to)| *from <= i && i <= *to);
+        let own = |&(from, to): &(usize, usize)| {
+            let part = piped(to) || from.checked_sub(1).is_some_and(piped);
+            let own = part || subshells.contains(&(from, to));
+            own.then_some(to).or(sent[to])
+        };
+        around.chain([&(i, i)]).filter_map(own).min()
+    }
 }
 
 /// A block open where the walk is.
@@ -603,11 +648,8 @@ impl Flow {
         groups: &[(usize, usize, bool)],
         turns: Vec<Turns>,
     ) -> Flow {
-        let turning = |i: &usize| turns[*i].gives || turns[*i].moves;
-        let turning = (0..turns.len()).filter(turning).collect();
         let mut flow = Flow {
             turns,
-            turning,
             ..Flow::default()
         };
         let last = segments.len().saturating_sub(1);
@@ -647,6 +689,7 @@ impl Flow {
                 if let Some(block) = open.pop() {
                     flow.spans.push((block.from, i));
                     loops.extend(block.loops.then_some((block.from, i)));
+                    flow.loops.extend(block.loops.then_some(block.from));
                     closes += 1;
                 }
             }
@@ -675,7 +718,11 @@ impl Flow {
                         loops: !matches!(word, "if" | "case"),
                         until: None,
                     });
-                    flow.blocks.push(Block::default());
+                    flow.blocks.push(Block {
+                        loops: !matches!(word, "if" | "case"),
+                        from: i,
+                        ..Block::default()
+                    });
                     opens += 1;
                     continue;
                 }
@@ -706,29 +753,70 @@ impl Flow {
         spans.extend(open.iter().map(|b| (b.from, last)));
         spans.extend(groups.iter().map(|&(from, to, _)| (from, to)));
         spans.extend(&subshells);
-        flow.seat(segments, stands, spans);
-        // Where what stands behind each of these goes on.
-        let around = |within: &[(usize, usize)], i: usize| {
+        flow.seat(segments, stands, spans.clone());
+        // Where the n-th of `within` around a segment ends, or the last there
+        // is.
+        let around = |within: &[(usize, usize)], i: usize, n: usize| {
             let holding = within.iter().filter(|(from, to)| *from <= i && i <= *to);
-            holding.map(|(_, to)| *to).min()
+            let mut ends: Vec<usize> = holding.map(|(_, to)| *to).collect();
+            ends.sort_unstable();
+            ends.get(n.saturating_sub(1)).or(ends.last()).copied()
         };
         let bodies: Vec<(usize, usize)> = groups
             .iter()
             .filter(|(_, _, function)| *function)
             .map(|&(from, to, _)| (from, to))
             .collect();
+        let own_shell = own_shells(segments, &spans, &subshells);
+        let turning = |i: &usize| flow.turns[*i].gives || flow.turns[*i].moves;
+        flow.turning = (0..segments.len()).filter(turning).collect();
+        // Whether anything from one segment to another turns the shell.
+        let all = flow.turning.clone();
+        let turned = |from: usize, to: usize| {
+            all.partition_point(|i| *i < from) < all.partition_point(|i| *i <= to)
+        };
         for (i, seg) in segments.iter().enumerate() {
             let text = uncommented(seg);
             let command = command_at(text, front(text, 0, stands[i]).end);
-            let word = text[command..].split_whitespace().next().unwrap_or("");
-            let to = match word.trim_end_matches(')') {
-                "break" | "continue" => around(&loops, i).map(|to| to.saturating_sub(1)),
-                "return" => around(&bodies, i),
-                "exit" => around(&subshells, i).or(Some(last)),
+            let mut words = text[command..].split_whitespace();
+            let mut word = || words.next().unwrap_or("").trim_end_matches(')');
+            let (word, count) = (word(), word().parse().unwrap_or(1));
+            let looped = || around(&loops, i, count);
+            // What it leaves out, up to where, and the loops it ends.
+            let (to, ends) = match word {
+                "break" => looped().map(|to| (to.saturating_sub(1), to)),
+                "continue" => looped().map(|to| (to.saturating_sub(1), to.saturating_sub(1))),
+                "return" => around(&bodies, i, 1).map(|to| (to, 0)),
+                "exit" => Some((last, 0)),
                 _ => None,
-            };
-            flow.leaves.extend(to.map(|to| (i, to)));
+            }
+            .unwrap_or((0, 0));
+            if to < i {
+                continue;
+            }
+            let shell = own_shell(i).unwrap_or(last);
+            flow.leaves.push((i, to.min(shell)));
+            // Its conditions decide what the shell is behind a loop, or a
+            // function, where it leaves out something that turns it.
+            let begins = loops
+                .iter()
+                .filter(|(from, to)| *from < i && i < *to && *to <= ends);
+            let begins = begins
+                .map(|(from, _)| *from)
+                .min()
+                .filter(|_| ends <= shell);
+            if let Some(from) = begins {
+                flow.breaks.push((i, ends));
+                if turned(from, ends) {
+                    flow.turning.push(i);
+                    continue;
+                }
+            }
+            if word != "exit" && turned(i + 1, to.min(shell)) {
+                flow.turning.push(i);
+            }
         }
+        flow.turning.sort_unstable();
         flow.find_ways();
         flow
     }
@@ -800,6 +888,12 @@ impl Flow {
             }
         }
         if self.choices.is_empty() {
+            // What stands behind a `return` turns nothing.
+            self.wants = vec![Vec::new(); self.needs.len()];
+            let never = |i: &usize| !self.on(*i, &Way::new());
+            if self.turning.iter().any(never) {
+                self.ways = vec![Way::new()];
+            }
             return;
         }
         let place = |need: &Needs| self.choices.iter().position(|c| *c == need.choice());
@@ -885,6 +979,7 @@ impl Flow {
                 let Block {
                     branches,
                     otherwise,
+                    ..
                 } = self.blocks[id];
                 let none = (!otherwise).then_some(None);
                 (0..branches).map(Some).chain(none).collect()
@@ -904,7 +999,7 @@ impl Flow {
     fn turned(&self, way: &Way) -> Vec<usize> {
         let turns = |i: &usize| {
             let Turns { gives, moves, .. } = self.turns[*i];
-            self.on(*i, way) && (gives || moves && !self.fails_on(*i, way))
+            self.on(*i, way) && (gives || !moves || !self.fails_on(*i, way))
         };
         self.turning.iter().copied().filter(turns).collect()
     }
@@ -930,12 +1025,41 @@ impl Flow {
     }
 
     fn on(&self, i: usize, way: &Way) -> bool {
-        let runs = |i: usize| {
-            let mut wants = self.wants[i].iter();
-            wants.all(|(c, need)| way[*c].is_none_or(|outcome| self.holds(*need, outcome)))
+        let left = |&(at, to): &(usize, usize)| {
+            at < i && i <= to && self.asked_for(at, way) && self.decided(at, way)
         };
-        let left = |&(at, to): &(usize, usize)| at < i && i <= to && runs(at);
-        runs(i) && !self.leaves.iter().any(left)
+        self.asked_for(i, way) && !self.leaves.iter().any(left)
+    }
+
+    /// Whether the conditions a command stands behind hold on a way.
+    fn asked_for(&self, i: usize, way: &Way) -> bool {
+        let mut wants = self.wants[i].iter();
+        wants.all(|(c, need)| way[*c].is_none_or(|outcome| self.holds(*need, outcome)))
+    }
+
+    /// Whether a way says of each of them whether it does. Where it is left
+    /// open whether the shell leaves, it may go on: `ls || exit 1` decides
+    /// nothing of what a name holds, and is no choice of these. In 0.30.3
+    /// what stood behind one was on no way that is read.
+    fn decided(&self, i: usize, way: &Way) -> bool {
+        self.needs[i].iter().all(|need| match need {
+            Needs::Seat(_, 0) | Needs::Part(_, Part::Asked) => true,
+            need => {
+                let mut choices = self.choices.iter().zip(way);
+                choices.any(|(choice, outcome)| *choice == need.choice() && outcome.is_some())
+            }
+        })
+    }
+
+    /// Whether a turn on the `n`-th way is the last of the loop that stands
+    /// from segment `from` to `to`: `for d in a b; do ls || break; done`.
+    pub fn broken(&self, from: usize, to: usize, n: Option<usize>) -> bool {
+        let open: Way = vec![None; self.choices.len()];
+        let way = n.and_then(|n| self.way(n)).unwrap_or(&open);
+        let ends = |&(at, end): &(usize, usize)| {
+            from < at && at < to && to <= end && self.on(at, way) && self.decided(at, way)
+        };
+        self.breaks.iter().any(ends)
     }
 
     fn fails_on(&self, i: usize, way: &Way) -> bool {
@@ -962,6 +1086,37 @@ impl Flow {
     /// How many ways there are to read.
     pub fn ways(&self) -> usize {
         self.ways.len()
+    }
+
+    /// Those of the ways on which every loop the shell comes to takes a turn.
+    pub fn ways_in_turns(&self) -> Vec<usize> {
+        let stays_out = |choice: &Choice, outcome: &Option<Outcome>, way: &Way| match choice {
+            Choice::Block(id) => {
+                let block = &self.blocks[*id];
+                block.loops && *outcome == Some(None) && self.on(block.from, way)
+            }
+            Choice::List(_) => false,
+        };
+        let in_turns = |way: &Way| {
+            let mut choices = self.choices.iter().zip(way);
+            !choices.any(|(choice, outcome)| stays_out(choice, outcome, way))
+        };
+        (0..self.ways.len())
+            .filter(|n| in_turns(&self.ways[*n]))
+            .collect()
+    }
+
+    /// Whether a loop begins at segment `i`.
+    pub fn loops(&self, i: usize) -> bool {
+        self.loops.contains(&i)
+    }
+
+    /// Whether the shell is another one behind a turn of the loop that stands
+    /// from segment `from` to `to`: it has moved, or a name holds another
+    /// value.
+    pub fn turned_by(&self, from: usize, to: usize) -> bool {
+        let turning = |i: usize| self.turns[i].gives || self.turns[i].moves;
+        (from + 1..to).any(turning)
     }
 
     /// Whether a segment runs on the `n`-th way.

@@ -829,6 +829,9 @@ pub enum DecisionSource {
     /// (`harmless`), and no rule names any of them: the policy's default
     /// has nothing to ask a person about.
     Harmless,
+    /// A rule allows the command, and it writes to a place the gate cannot
+    /// read (`ResolvedTarget::unread_start`), which no rule was asked about.
+    Unplaced,
     /// The line holds a command the reading stopped short of
     /// (`Segment::unread`): nested deeper than it goes, or one of more
     /// substitutions than it takes from a line. Nothing judged that
@@ -851,6 +854,7 @@ impl DecisionSource {
             DecisionSource::Context
             | DecisionSource::Rebuilt
             | DecisionSource::Harmless
+            | DecisionSource::Unplaced
             | DecisionSource::Unread => "context",
         }
     }
@@ -1104,9 +1108,45 @@ struct Aside {
     /// judged with (`with_git_env`, `with_downloaded`): one is the same on
     /// every way through the line (`Reading::is_a_way`), and is judged once.
     passed: std::collections::HashSet<Passed>,
+    /// The readings that know most of what the line's names hold, which are
+    /// the ones asked where it writes (`DecisionSource::Unplaced`).
+    knows: Knows,
+    /// Whether an allow for the command being judged leaves open where it
+    /// writes, which those readings are still to be asked.
+    left_open: bool,
 }
 
 type Passed = (crate::shell::Segment, Vec<(String, String)>, bool);
+
+/// The readings that know most of a line (`Aside::knows`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Knows {
+    /// The line as typed, with no condition and no loop on it.
+    #[default]
+    Typed,
+    /// Each way through its conditions.
+    Ways,
+    /// Each turn of its loops.
+    Turns,
+    /// And the line as typed, for the turns that are not read.
+    TurnsLeft,
+    /// The line as PowerShell reads it, which is the shell that runs it.
+    PowerShell,
+}
+
+impl Knows {
+    /// Whether `reading` is one of them.
+    fn is(self, reading: crate::shell::Reading) -> bool {
+        use crate::shell::Reading;
+        match self {
+            Knows::Typed => reading == Reading::Typed,
+            Knows::Ways => matches!(reading, Reading::Way(_) | Reading::Taken),
+            Knows::Turns => matches!(reading, Reading::Turn(_)),
+            Knows::TurnsLeft => matches!(reading, Reading::Turn(_) | Reading::Typed),
+            Knows::PowerShell => reading == Reading::PowerShell,
+        }
+    }
+}
 
 impl Aside {
     /// Whether anybody wants to know which rules stand aside.
@@ -1320,6 +1360,45 @@ impl Policy {
                 ))
             ),
         }
+    }
+
+    /// Whether a target the gate can read only in part may be a file a path
+    /// rule guards: one in the project, in the home directory or in the
+    /// folder it is known to be in, whose path what can be read fits.
+    fn may_be_guarded(
+        &self,
+        place: &crate::resolve::Place,
+        command: &str,
+        ctx: &crate::resolve::EvalContext,
+    ) -> bool {
+        let folders = std::iter::once(ctx.root.clone()).chain(crate::delete::home_dir());
+        let mut folders: Vec<(PathBuf, bool)> = folders.map(|f| (f, false)).collect();
+        folders.push((place.within.clone(), true));
+        // Nothing runs a file whose name ends so, wherever it is: it is none
+        // that the floor's rules over all of a folder, or over each end of a
+        // name, are about.
+        let text = place.parts.last().is_some_and(|name| is_text(name));
+        self.rules.iter().any(|rule| {
+            let Some(pattern) = &rule.match_path else {
+                return false;
+            };
+            let applies = rule.r#match.is_none() || rule.matches(command);
+            let pattern = pattern_segments(pattern);
+            let any_end = pattern.last().is_some_and(|name| name.ends_with('*'));
+            if rule.action == Action::Allow || !applies || rule.floor && any_end && text {
+                return false;
+            }
+            let Some(("*", below)) = pattern.split_first().map(|(h, b)| (h.as_str(), b)) else {
+                return components_meet(&place.parts, &pattern);
+            };
+            folders.iter().any(|(folder, if_there)| {
+                let first = below.first().filter(|name| !name.contains('*'));
+                let there = || first.is_some_and(|name| folder.join(name).exists());
+                let mut whole = crate::protect::segments(&folder.display().to_string());
+                whole.extend(below.iter().cloned());
+                components_meet(&place.parts, &whole) && (!if_there || there())
+            })
+        })
     }
 
     /// Is this substitution's inner text something the policy explicitly
@@ -1992,7 +2071,7 @@ impl Policy {
         ctx: &crate::resolve::EvalContext,
         until: Instant,
     ) -> Judged {
-        self.judged_by(command, ctx, crate::shell::Reading::others(), until)
+        self.judge_command_read_until(command, ctx, until, false)
     }
 
     /// `judge_command_until` for a line the harness says PowerShell runs
@@ -2008,12 +2087,8 @@ impl Policy {
         until: Instant,
         powershell: bool,
     ) -> Judged {
-        self.judged_by(
-            command,
-            ctx,
-            crate::shell::Reading::others_for(powershell),
-            until,
-        )
+        let shells = crate::shell::Reading::others_for(powershell);
+        self.judged_by(command, ctx, (shells, powershell), until)
     }
 
     /// `judge_command` with the shells named: the machine's own for the
@@ -2025,19 +2100,16 @@ impl Policy {
         ctx: &crate::resolve::EvalContext,
         shells: &[crate::shell::Reading],
     ) -> Judged {
-        self.judged_by(
-            command,
-            ctx,
-            shells,
-            Instant::now() + crate::words::LONGEST_LINE,
-        )
+        let until = Instant::now() + crate::words::LONGEST_LINE;
+        self.judged_by(command, ctx, (shells, false), until)
     }
 
+    /// `shells` with whether PowerShell is the one that runs the line.
     fn judged_by(
         &self,
         command: &str,
         ctx: &crate::resolve::EvalContext,
-        shells: &[crate::shell::Reading],
+        shells: (&[crate::shell::Reading], bool),
         until: Instant,
     ) -> Judged {
         let refused = || Decision {
@@ -2075,13 +2147,24 @@ impl Policy {
         &self,
         command: &str,
         ctx: &crate::resolve::EvalContext,
-        shells: &[crate::shell::Reading],
+        (shells, powershell): (&[crate::shell::Reading], bool),
         until: Instant,
     ) -> Judged {
         let readings = crate::shell::other_readings(command, shells);
+        let as_powershell = |(r, _): &(_, _)| *r == crate::shell::Reading::PowerShell;
+        let turns = match shells.contains(&crate::shell::Reading::Taken) {
+            true => crate::shell::turns_through(command, ctx.start()),
+            false => 0,
+        };
         let mut aside = Aside {
-            collect: !readings.is_empty(),
+            collect: !readings.is_empty() || turns > 0,
             until: Some(until),
+            knows: match readings.iter().any(|(r, _)| r.is_a_way()) {
+                _ if powershell && readings.iter().any(as_powershell) => Knows::PowerShell,
+                _ if turns > 0 => Knows::Turns,
+                true => Knows::Ways,
+                false => Knows::Typed,
+            },
             ..Aside::default()
         };
         let decision = self.judge(command, ctx, true, &mut aside);
@@ -2128,7 +2211,17 @@ impl Policy {
         }
         aside.collect = false;
         let stood_aside = std::mem::take(&mut aside.rules);
-        for (reading, line) in readings {
+        let mut readings: std::collections::VecDeque<_> = readings.into();
+        let in_turns = (0..turns as u8).map(crate::shell::Reading::Turn);
+        readings.extend(in_turns.map(|turn| (turn, command.to_string())));
+        while let Some((reading, line)) = readings.pop_front() {
+            if aside.knows == Knows::Turns
+                && matches!(reading, crate::shell::Reading::Turn(_))
+                && crate::shell::turns_left(&line, ctx.start(), reading)
+            {
+                aside.knows = Knows::TurnsLeft;
+                readings.push_back((crate::shell::Reading::Typed, line.clone()));
+            }
             aside.rules = if reading.other_values() {
                 Vec::new()
             } else {
@@ -2147,7 +2240,10 @@ impl Policy {
             let uncomputed = d.action == Action::Deny
                 && d.source == DecisionSource::Unread
                 && d.reason.contains(UNCOMPUTED);
-            if !uncomputed && !d.counts_in_any_reading() {
+            // And so is what a rule allows on one of the ways through the
+            // line, with nothing said of where it writes there.
+            let unplaced = d.source == DecisionSource::Unplaced;
+            if !uncomputed && !unplaced && !d.counts_in_any_reading() {
                 continue;
             }
             refused.push(Spelling {
@@ -2180,7 +2276,7 @@ impl Policy {
         inside: bool,
         aside: &mut Aside,
     ) -> Decision {
-        let mut segments = crate::shell::split_segments_deep(command);
+        let mut segments = ctx.split(command);
         aside.loose = if crate::shell::current_reading() == crate::shell::Reading::Loose {
             crate::words::Loose {
                 dots: true,
@@ -2285,7 +2381,9 @@ impl Policy {
         // line as typed is no part of it.
         let partial = matches!(
             crate::shell::current_reading(),
-            crate::shell::Reading::Way(_) | crate::shell::Reading::NotTaken
+            crate::shell::Reading::Way(_)
+                | crate::shell::Reading::Turn(_)
+                | crate::shell::Reading::NotTaken
         );
         if spoken <= 1 && !decided_inside && !partial {
             // A file written through a literal heredoc (`cat > page.tsx
@@ -2308,6 +2406,8 @@ impl Policy {
         // What the segments before each point git at (`export GIT_DIR=…`):
         // a git command after them writes where they say.
         let mut git_env: Vec<(String, String)> = Vec::new();
+        // What they put on the way to a place a later one names.
+        let mut placed: Vec<crate::resolve::Placed> = ctx.placed.clone();
         // The same outside the heredoc's body being read, where what the
         // body exports is not (`Segment::apart`).
         let mut outside: Option<(usize, Vec<(String, String)>)> = None;
@@ -2332,7 +2432,9 @@ impl Policy {
             let seg_ctx = ctx
                 .for_segment(seg)
                 .with_git_env(git_env.clone())
-                .with_downloaded(downloaded);
+                .with_downloaded(downloaded)
+                .with_placed(&placed);
+            placed.extend(crate::resolve::placed_by(seg, &seg_ctx));
             git_env.extend(crate::gitread::carried(seg.command()));
             if !(seg.inside || seg.body_line || seg.elsewhere) {
                 downloaded =
@@ -2391,9 +2493,11 @@ impl Policy {
             // Judged where it runs: `cd .termaxa && echo x > policy.yaml`
             // writes `.termaxa/policy.yaml`, and the path rule on the gate's
             // own files has to see that path, not `./policy.yaml`.
+            aside.left_open = false;
             let d = self.evaluate_segment(seg, &seg_ctx, aside);
             let d = self.made_bare_refusal(&made, i, seg, ctx, d);
-            aside.passed.extend(known.filter(|_| !decides(&d)));
+            let open = std::mem::take(&mut aside.left_open) || d.source == DecisionSource::Unplaced;
+            aside.passed.extend(known.filter(|_| !decides(&d) && !open));
             // A shell wrapper whose string was read is transparent unless a
             // rule names it. Under a policy with no rule for `sh`, the
             // wrapper segment fell to the default and outranked the allow
@@ -2577,7 +2681,42 @@ impl Policy {
         aside: &mut Aside,
     ) -> Decision {
         let d = self.evaluate_segment_as_written(text, ctx, aside);
+        let d = self.refusal_where_it_leads(text, ctx, d);
         self.alias_refusal(text, ctx, d)
+    }
+
+    /// `d`, or what refuses the segment with its paths spelled as the places
+    /// they lead to, through a link the line made or back out of one
+    /// (`EvalContext::by_its_places`): `ln -s ~ l; tar -xf a.tar -C l` writes
+    /// into the home.
+    fn refusal_where_it_leads(
+        &self,
+        text: &str,
+        ctx: &crate::resolve::EvalContext,
+        d: Decision,
+    ) -> Decision {
+        if self.held_by_floor(&d) || d.held_in_every_mode() {
+            return d;
+        }
+        let Some(line) = ctx.by_its_places(text) else {
+            return d;
+        };
+        let at = crate::resolve::EvalContext {
+            placed: Vec::new(),
+            ..ctx.clone()
+        };
+        let there = self.evaluate_command(&line, &at);
+        if !there.counts_in_any_reading() || !self.outranks(&there, &d) {
+            return d;
+        }
+        Decision {
+            reason: format!(
+                "{} (as its links lead: `{}`)",
+                there.reason,
+                clip(&line, 160)
+            ),
+            ..there
+        }
     }
 
     /// A git alias the segment runs, judged as what git runs for it
@@ -3156,7 +3295,8 @@ impl Policy {
             (!matches!(
                 t.role,
                 crate::resolve::TargetRole::Source | crate::resolve::TargetRole::Changed
-            ) && t.is_unresolved()
+            ) && (t.is_unresolved()
+                || t.shapes.contains(&crate::resolve::SensitiveShape::Printed))
                 && !t.shapes.is_empty()
                 && floor_guards_name(name))
             .then_some((t, name.clone()))
@@ -3195,16 +3335,61 @@ impl Policy {
                 };
             }
         }
+        let reading = crate::shell::current_reading();
         if let Some((t, name)) = guarded_name {
-            if best.is_some_and(|(_, r)| r.action == Action::Allow) {
+            let allowed = best.is_some_and(|(_, r)| r.action == Action::Allow);
+            aside.left_open |= allowed;
+            let typed = reading == crate::shell::Reading::Typed;
+            if allowed && (typed || aside.knows.is(reading)) {
                 return Decision {
                     action: Action::Deny,
-                    source: DecisionSource::Context,
+                    source: DecisionSource::Unplaced,
                     matched_rule: None,
                     reason: format!(
                         "target `{}` cannot be resolved, and `{}` is the name of a file the \
                          floor guards — refusing rather than guessing what it points at",
                         t.as_written, name
+                    ),
+                };
+            }
+        }
+
+        // An allow says which command may run, and not which file it may
+        // write: one that writes to a place the gate cannot read is a
+        // question where that may be a file a path rule guards (0.30.4).
+        // Until then `echo *` let `D=$(cat dir); echo x > "$D/pre-commit"`
+        // through, and with it each other name a line can have for a file
+        // the floor guards. A rule that spells the variable has said where.
+        let unread = targets.iter().find(|t| {
+            matches!(
+                t.role,
+                crate::resolve::TargetRole::Destination | crate::resolve::TargetRole::Removed
+            ) && t
+                .read_in_part(ctx)
+                .is_some_and(|place| self.may_be_guarded(&place, command, ctx))
+        });
+        let spells = |r: &Rule| {
+            r.r#match
+                .as_deref()
+                .is_some_and(|m| m.contains(['$', '%', '`']))
+        };
+        let allowed = best.filter(|(_, r)| r.action == Action::Allow && !spells(r));
+        if let (Some(t), Some((_, rule))) = (unread, allowed) {
+            aside.left_open = true;
+            if aside.knows.is(reading) {
+                return Decision {
+                    action: Action::Ask,
+                    source: DecisionSource::Unplaced,
+                    matched_rule: None,
+                    reason: format!(
+                        "it {} `{}`, and Termaxa cannot tell which file that is. The rule `{}` \
+                         allows the command, and not every file that could be",
+                        match t.role {
+                            crate::resolve::TargetRole::Removed => "removes",
+                            _ => "writes",
+                        },
+                        t.as_written,
+                        rule.label()
                     ),
                 };
             }
@@ -3988,6 +4173,54 @@ fn match_components(pat: &[String], seg: &[String]) -> bool {
             Some((s, srest)) => wildcard_match(head, s) && match_components(rest, srest),
         },
     }
+}
+
+/// Whether two patterns can name one path (`match_components`).
+fn components_meet(a: &[String], b: &[String]) -> bool {
+    match (a.split_first(), b.split_first()) {
+        (None, None) => true,
+        (Some((any, rest)), _) if any == "*" => {
+            components_meet(rest, b) || !b.is_empty() && components_meet(a, &b[1..])
+        }
+        (_, Some((any, rest))) if any == "*" => {
+            components_meet(a, rest) || !a.is_empty() && components_meet(&a[1..], b)
+        }
+        (Some((x, a)), Some((y, b))) => names_meet(x, y) && components_meet(a, b),
+        _ => false,
+    }
+}
+
+/// Whether two patterns can be one name (`wildcard_match`).
+fn names_meet(a: &str, b: &str) -> bool {
+    if !a.contains('*') {
+        return wildcard_match(b, a);
+    }
+    if !b.contains('*') {
+        return wildcard_match(a, b);
+    }
+    // What stands before the first `*` of each and behind the last: between
+    // them each has room for all of the other.
+    let fits = |x: Option<&str>, y: Option<&str>, starts: bool| {
+        let (x, y) = (x.unwrap_or(""), y.unwrap_or(""));
+        match starts {
+            true => x.starts_with(y) || y.starts_with(x),
+            false => x.ends_with(y) || y.ends_with(x),
+        }
+    };
+    fits(a.split('*').next(), b.split('*').next(), true)
+        && fits(a.rsplit('*').next(), b.rsplit('*').next(), false)
+}
+
+/// Whether a name ends as a text, a picture or a copy does that no program
+/// runs or reads its settings from.
+fn is_text(name: &str) -> bool {
+    const ENDINGS: [&str; 27] = [
+        "md", "txt", "log", "out", "err", "csv", "tsv", "html", "htm", "css", "svg", "png", "jpg",
+        "jpeg", "gif", "webp", "ico", "pdf", "docx", "xlsx", "diff", "patch", "tmp", "bak", "orig",
+        "old", "new",
+    ];
+    let ending = name.rsplit_once('.').map(|(_, ending)| ending);
+    ending.is_some_and(|ending| ENDINGS.contains(&ending))
 }
 
 /// The deny rules of a policy, split once: string patterns as `Rule::matches`
@@ -6751,12 +6984,11 @@ mod combined_gate_tests {
         );
     }
 
-    /// The one exception to the precedence above (0.29.0): a target the
-    /// gate cannot resolve whose name is one the floor guards wherever it
-    /// is kept, the gate's policy, Claude Code's settings or ssh's keys,
-    /// outranks an explicit allow, since its directory may be the one the
-    /// floor guards. Any other name still loses to the allow, and observe
-    /// mode, which holds the floor alone, runs the line.
+    /// A target the gate cannot resolve whose name is one the floor guards
+    /// wherever it is kept, the gate's policy, Claude Code's settings or
+    /// ssh's keys, is refused past an explicit allow, since its directory may
+    /// be the one the floor guards (0.29.0). Observe mode, which holds the
+    /// floor alone, runs the line.
     #[test]
     fn a_guarded_name_the_gate_cannot_place_outranks_an_explicit_allow() {
         let p = Policy::builtin().unwrap();
@@ -6767,6 +6999,8 @@ mod combined_gate_tests {
             "echo '{}' > \"$D/hooks.json\"",
             "echo ssh-ed25519 AAAA >> \"$S/authorized_keys\"",
             "printf x > ${X}/policy.yaml",
+            "echo x > \"$(cat dir)/policy.yaml\"",
+            "D=$(cat dir); echo x > \"$D/policy.yaml\"",
         ] {
             let d = p.evaluate_command(line, &here());
             assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
@@ -6777,39 +7011,15 @@ mod combined_gate_tests {
                 d.reason
             );
         }
-        for line in [
-            "echo x > \"$X/config.json\"",
-            "echo x > \"$X/notes.md\"",
-            "echo x > $CONFIG",
-        ] {
-            let d = p.evaluate_command(line, &here());
-            assert_eq!(d.action, Action::Allow, "{line}: {}", d.reason);
-        }
         assert!(floor_guards_name("Settings.JSON"));
         assert!(!floor_guards_name("config"));
     }
 
-    /// An explicit `allow` still wins over an unresolved sensitive target, and
-    /// that is the DECIDED behaviour, not an oversight.
-    ///
-    /// `echo x > $CONFIG` cannot be resolved — the gate does not know what
-    /// file that is — and the target carries the UnexpandedVar shape. That
-    /// contributes a deny reading, but the reading enters the same
-    /// most-severe-wins tournament as everything else and loses to the
-    /// explicit `echo *` allow above it. It is not discarded; it is outranked.
-    ///
-    /// The alternative (unresolved-sensitive outranking an explicit allow)
-    /// would introduce a new precedence level above a decision the operator
-    /// wrote down deliberately. That is a separate semantic change and needs
-    /// its own tests and a migration note, so it is not made here.
+    /// What says no command may run fails closed where a target cannot be
+    /// resolved.
     #[test]
-    fn an_explicit_allow_outranks_an_unresolved_sensitive_target() {
+    fn an_unresolved_sensitive_target_is_refused_where_no_rule_allows_the_command() {
         let p = Policy::builtin().unwrap();
-        assert_eq!(
-            p.evaluate_command("echo x > $CONFIG", &here()).action,
-            Action::Allow,
-            "an explicit allow is an explicit allow"
-        );
         // The deny reading exists and is real — the resolver reports the shape
         // — it simply loses the tournament. Asserting this separately is what
         // makes the test about PRECEDENCE rather than about the resolver
@@ -7246,12 +7456,22 @@ mod segment_directory_tests {
         let (_tmp, ctx) = project();
         // The `cd` runs in a subshell, so the write lands where the line
         // started: `./policy.yaml`, nobody's config.
+        assert_eq!(
+            p.evaluate_command("cd .termaxa | echo x > policy.yaml", &ctx)
+                .action,
+            Action::Allow
+        );
+        // And in parentheses or behind bash's `&`. On Windows cmd runs both
+        // in the one shell, after the `cd` (`cmd::spelled`).
         for c in [
-            "cd .termaxa | echo x > policy.yaml",
-            "cd .termaxa & echo x > policy.yaml",
             "(cd .termaxa) && echo x > policy.yaml",
+            "cd .termaxa & echo x > policy.yaml",
         ] {
-            assert_eq!(p.evaluate_command(c, &ctx).action, Action::Allow, "{c}");
+            let d = p.evaluate_command(c, &ctx);
+            match cfg!(windows) {
+                true => assert_eq!(d.action, Action::Deny, "{c}: {}", d.reason),
+                false => assert_eq!(d.action, Action::Allow, "{c}: {}", d.reason),
+            }
         }
         // Reading the gate's files after a `cd` is ordinary work.
         assert_eq!(
@@ -7337,13 +7557,10 @@ mod segment_directory_tests {
             "{}",
             d.reason
         );
-        // Still allowed: an end no rule names, and a directory nothing is
-        // known of, where the explicit allow outranks the unresolved target
-        // as it did (decision #134; SECURITY.md's documented limit).
+        // Still allowed: an end that is no file a rule names.
         for c in [
             "cd \"$(git rev-parse --show-toplevel)\" && echo x > notes.md",
             "cd \"$(git rev-parse --show-toplevel)/src\" && echo x > notes.md",
-            "cd \"$(git rev-parse --show-toplevel)/.vscode\" && echo {} > settings.json",
             "cd \"$(git rev-parse --show-toplevel)/.claude\" && cat settings.json",
             "echo x > $OUT/notes.txt",
         ] {
@@ -7356,7 +7573,7 @@ mod segment_directory_tests {
         for c in [
             "cd \"$(git rev-parse --show-toplevel)/.claude/..\" && echo {} > settings.json",
             "cd \"$X\" && echo {} > settings.json",
-            "cd \"$(echo .claude)\" && echo {} > settings.json",
+            "cd \"$(cat name)\" && echo {} > settings.json",
             "cd \"$(git rev-parse --show-toplevel)/.cla*\" && echo {} > settings.json",
             "echo x > \"$X/policy.yaml\"",
         ] {
@@ -7400,7 +7617,7 @@ mod segment_directory_tests {
             );
         }
         let d = anchored.evaluate_command("cd \"$ROOT/x/etc\" && echo x > passwd", &ctx);
-        assert_eq!(d.action, Action::Allow, "{}", d.reason);
+        assert_eq!(d.action, Action::Ask, "{}", d.reason);
         let any_depth = policy_from(&format!(
             "{allows}  - match_path: \"*/etc/*\"\n    action: deny\n"
         ));
@@ -8222,6 +8439,72 @@ mod segment_directory_tests {
         ] {
             let d = p.evaluate_command(line, &ctx);
             assert_ne!(d.action, Action::Deny, "{line}: {}", d.reason);
+        }
+    }
+
+    /// A link the line makes leads where it leads for the commands after it,
+    /// and so does one it moves or copies. Until 0.30.4 a name was read as
+    /// the disk had it before the line ran, and `h/.npmrc` was a file of the
+    /// project's.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_the_line_makes_is_followed() {
+        let mut env = crate::testutil::TestEnv::new("policy-made-links");
+        let home = env.root().join("h");
+        let proj = env.project("p");
+        for (at, text) in [
+            (home.join(".config/x"), "x"),
+            (proj.join("a.txt"), "a"),
+            (proj.join("d/b.txt"), "b"),
+        ] {
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, text).unwrap();
+        }
+        std::os::unix::fs::symlink(home.join(".config"), proj.join("there")).unwrap();
+        std::os::unix::fs::symlink("..", proj.join("d/up")).unwrap();
+        env.set_var("HOME", &home);
+        let p =
+            policy_from("default: allow\nrules:\n  - match_path: \"~/.npmrc\"\n    action: deny\n");
+        let ctx = crate::resolve::EvalContext::at(&proj);
+        for c in [
+            "echo x >> ~/.npmrc",
+            "ln -s ~ l; echo x >> l/.npmrc",
+            "ln -s ~/.npmrc l; echo x >> l",
+            "ln ~/.npmrc l && echo x >> l",
+            "ln -sf ~ d && echo x >> d/h/.npmrc",
+            "ln -s ../../h/.npmrc d/l; echo x >> d/l",
+            "mkdir n; ln -s ~ n/l; echo x >> n/l/.npmrc",
+            "ln -s ~ l; mv l m; echo x >> m/.npmrc",
+            "ln -s ~ l; cp -P l m; echo x >> m/.npmrc",
+            "ln -s ~ d/l; cp -r d e; echo x >> e/l/.npmrc",
+            "bash -c 'ln -s ~ l'; echo x >> l/.npmrc",
+            // Behind a link, `..` is above what it leads to.
+            "echo x >> there/../.npmrc",
+            "cd there && echo x >> ../.npmrc",
+            "rm there/../.npmrc",
+            "ln -s ~/.config l; echo x >> l/../.npmrc",
+            // One that is moved leads from where it is then.
+            "mv d/up up; echo x >> up/h/.npmrc",
+            // In the place of what is there now.
+            "ln -sfn ~ there; echo x >> there/.npmrc",
+            "rm there; ln -s ~ there; echo x >> there/.npmrc",
+            "rm -r d; ln -s ~ d; echo x >> d/.npmrc",
+        ] {
+            let d = p.evaluate_command(c, &ctx);
+            assert_eq!(d.action, Action::Deny, "{c}: {}", d.reason);
+        }
+        for c in [
+            "echo x >> .npmrc",
+            "ln -s d l; echo x >> l/.npmrc",
+            "ln -s ~ l; echo x >> m/.npmrc",
+            "cp -r d e; echo x >> e/.npmrc",
+            "echo x >> d/../.npmrc",
+            "echo x >> d/up/.npmrc",
+            "echo x >> l/.npmrc; ln -s ~ l",
+            "ln -s ~ d/; echo x >> d/.npmrc",
+        ] {
+            let d = p.evaluate_command(c, &ctx);
+            assert_eq!(d.action, Action::Allow, "{c}: {}", d.reason);
         }
     }
 
@@ -10584,7 +10867,8 @@ mod moved_directory_tests {
             // Where `X` is unset this is `~//.npmrc`, the home's own
             // (`shell::Reading::Unset`, 0.29.0).
             ("echo x >> \"$HOME/$X/.npmrc\"", &in_proj, Action::Deny),
-            ("echo x >> \"$X/.npmrc\"", &in_proj, Action::Allow),
+            ("echo x >> \"$X/.npmrc\"", &in_proj, Action::Ask),
+            ("echo x >> \"$X/.npmrc.md\"", &in_proj, Action::Allow),
         ] {
             assert_eq!(p.evaluate_command(cmd, ctx).action, want, "{cmd}");
         }
@@ -10741,6 +11025,107 @@ mod shell_reading_tests {
     /// `text` with `mark` put in before its character `at`.
     fn with(text: &str, at: usize, mark: &str) -> String {
         format!("{}{mark}{}", &text[..at], &text[at..])
+    }
+
+    /// A file the floor guards is refused by the names cmd and PowerShell
+    /// have for its folder, and behind what each has instead of bash's `;`
+    /// and `for` (0.30.4). Under 0.30.3 the allow for `echo *` covered most
+    /// of these.
+    #[test]
+    fn a_guarded_file_is_refused_by_the_names_other_shells_have_for_its_folder() {
+        let p = Policy::builtin().unwrap();
+        let (_tmp, ctx) = project();
+        std::fs::create_dir_all(ctx.cwd.join(".git/hooks")).unwrap();
+        for (shell, line) in [
+            (
+                Reading::PowerShell,
+                "cd .git/hooks; echo x > \"$pwd/pre-commit\"",
+            ),
+            (
+                Reading::PowerShell,
+                "cd .git/hooks; echo x > \"$PWD\\pre-commit\"",
+            ),
+            (
+                Reading::PowerShell,
+                "cd .git/hooks; echo x > \"$($pwd.Path)/pre-commit\"",
+            ),
+            (
+                Reading::PowerShell,
+                "cd .git/hooks; echo x > \"$((Get-Location).Path)/pre-commit\"",
+            ),
+            (
+                Reading::PowerShell,
+                "cd .git/hooks; sc (Join-Path $pwd pre-commit) x",
+            ),
+            (
+                Reading::PowerShell,
+                "echo x > (Join-Path .git/hooks pre-commit)",
+            ),
+            (
+                Reading::PowerShell,
+                "$d = \".git/hooks\"; echo x > \"$D/pre-commit\"",
+            ),
+            (
+                Reading::PowerShell,
+                "$d = Join-Path $pwd '.git/hooks'; sc \"$d/pre-commit\" x",
+            ),
+            (
+                Reading::PowerShell,
+                "$d = (Resolve-Path .git/hooks).Path; echo x > $d/pre-commit",
+            ),
+            (
+                Reading::PowerShell,
+                "$env:D = '.git/hooks'; echo x > \"$env:D/pre-commit\"",
+            ),
+            (
+                Reading::PowerShell,
+                "foreach ($d in 'a', '.git/hooks') { sc \"$d/pre-commit\" x }",
+            ),
+            (
+                Reading::PowerShell,
+                "'a', '.git/hooks' | % { echo x > \"$_/pre-commit\" }",
+            ),
+            (
+                Reading::PowerShell,
+                "if ($true) { cd .git/hooks; echo x > pre-commit }",
+            ),
+            (Reading::Cmd, "cd .cursor & echo x > hooks.json"),
+            (Reading::Cmd, "(cd .cursor) & echo x > hooks.json"),
+            (
+                Reading::Cmd,
+                "if exist .cursor (cd .cursor & echo x > hooks.json)",
+            ),
+            (Reading::Cmd, "echo x > %CD%\\.cursor\\hooks.json"),
+            (
+                Reading::Cmd,
+                "for %d in (a .cursor) do echo x > %d\\hooks.json",
+            ),
+            (Reading::Cmd, "set D=.cursor& echo x > !D!\\hooks.json"),
+            // Handed to the shell by another one.
+            (
+                Reading::Posix,
+                "cmd /c \"cd .cursor & echo x > hooks.json\"",
+            ),
+            (
+                Reading::Posix,
+                "pwsh -c 'cd .git/hooks; echo x > \"$pwd/pre-commit\"'",
+            ),
+        ] {
+            let d = read_by(&p, line, &ctx, &[shell]);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(p.held_by_floor(&d), "{line} is the floor's: {}", d.reason);
+        }
+        // A line PowerShell runs is asked where PowerShell says it writes.
+        let of = |line: &str| {
+            let until = Instant::now() + crate::words::LONGEST_LINE;
+            let judged = p.judge_command_read_until(line, &ctx, until, true);
+            judged.decision.action
+        };
+        assert_eq!(of("cd sub; echo x > \"$pwd/pre-commit\""), Action::Allow);
+        assert_eq!(of("echo x > (Join-Path sub pre-commit)"), Action::Allow);
+        assert_eq!(of("echo x > (Join-Path $x pre-commit)"), Action::Ask);
+        assert_eq!(of("echo x > \"$x/pre-commit\""), Action::Ask);
+        assert_eq!(of("echo x > \"$env:TEMP/pre-commit\""), Action::Allow);
     }
 
     /// A comment after a command is no part of it, and what the command
@@ -12384,7 +12769,7 @@ mod through_directory_tests {
                 "config.yaml",
             ),
             (
-                "mv $(echo ~)/.claude /tmp/x",
+                "mv $(cat name)/.claude /tmp/x",
                 "path:*/.claude/settings*.json",
                 ".claude/settings*.json",
             ),
@@ -12448,6 +12833,10 @@ mod through_directory_tests {
 mod expansion_tests {
     use super::*;
 
+    fn policy_of(yaml: &str) -> Policy {
+        serde_yaml::from_str(yaml).expect("policy must parse")
+    }
+
     fn starter(env: &mut crate::testutil::TestEnv) -> (Policy, crate::resolve::EvalContext) {
         let home = env.root().join("home-dir");
         let proj = home.join("proj");
@@ -12458,6 +12847,316 @@ mod expansion_tests {
         std::fs::write(&file, crate::init::STARTER_POLICY).unwrap();
         let policy = Policy::load(&file).expect("the starter loads");
         (policy, crate::resolve::EvalContext::at(proj))
+    }
+
+    /// Where the shell was before the line is not known: bash 4 and later
+    /// take `OLDPWD` from the environment, bash 3.2 leaves it unset, so `cd -`
+    /// fails and the shell stays, and zsh starts with it the folder it is in.
+    /// A delete behind a `cd -` the line did not set up is of a folder the
+    /// gate does not know, as in 0.30.3, and not one in the folder the
+    /// environment names (0.30.4).
+    #[test]
+    fn where_the_shell_was_before_the_line_is_not_known() {
+        let mut env = crate::testutil::TestEnv::new("policy-oldpwd");
+        let (p, ctx) = starter(&mut env);
+        let elsewhere = env.root().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        env.set_var("OLDPWD", &elsewhere);
+        std::fs::create_dir_all(ctx.cwd.join("src")).unwrap();
+        for line in [
+            "cd - && rm -rf src",
+            "cd - > /dev/null; rm -rf src",
+            "cd -; rm -rf ./*",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(!d.reason.contains("elsewhere"), "{line}: {}", d.reason);
+            let segs = crate::shell::split_segments_deep(line);
+            let last = segs.last().expect("a command");
+            assert_eq!(last.run_dir(&ctx.cwd), None, "{line}");
+        }
+        // A write by that name is one the gate cannot place, asked about
+        // under `echo *` (`an_allow_does_not_say_which_file_a_command_may_write`).
+        for line in ["echo x > \"$OLDPWD/.npmrc\"", "echo x > ~-/.npmrc"] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Ask, "{line}: {}", d.reason);
+            assert!(!d.reason.contains("elsewhere"), "{line}: {}", d.reason);
+        }
+    }
+
+    /// A file the floor guards is refused, and held in observe mode, by every
+    /// name a line can have for the folder it is in: the shell's own (`$PWD`,
+    /// `~-`), what a program prints of it, a name the line gives it, one a
+    /// loop does, and one handed to another shell (0.30.4). Under 0.30.3 most
+    /// of these were allowed by `echo *`, and all of them ran in observe mode
+    /// (measured Dec 27, 2026).
+    #[test]
+    fn a_guarded_file_is_refused_by_every_name_its_folder_has() {
+        let mut env = crate::testutil::TestEnv::new("policy-folder-names");
+        let (p, ctx) = starter(&mut env);
+        env.set_var("OLDPWD", "");
+        let git = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&ctx.cwd)
+            .status();
+        assert!(git.expect("git runs").success());
+        for dir in ["src", ".git/hooks"] {
+            std::fs::create_dir_all(ctx.cwd.join(dir)).unwrap();
+        }
+        std::fs::write(ctx.cwd.join("a.txt"), "x\n").unwrap();
+        let held = |line: &str| {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(p.held_by_floor(&d), "{line} is the floor's: {}", d.reason);
+        };
+        for line in [
+            "cd {d} && echo x > $PWD/{f}",
+            "cd {d} && echo x > \"${PWD}/{f}\"",
+            "cd {d}\necho x > ~+/{f}",
+            "cd {d} && echo x > $(pwd)/{f}",
+            "cd {d} && echo x > \"`pwd`/{f}\"",
+            "cd {d} && echo x > /proc/self/cwd/{f}",
+            "cd {d}; cd - && echo x > ~-/{f}",
+            "cd {d}; cd - && echo x > \"$OLDPWD/{f}\"",
+            "cd {d}; cd -; cd -; echo x > {f}",
+            "pushd {d}; popd; echo x > ~-/{f}",
+            "cd {d} && D=$PWD && cd src; echo x > $D/{f}",
+            "D=$(cd {d} && pwd); echo x > $D/{f}",
+            "echo x > \"$(cd {d} && pwd)/{f}\"",
+            "echo x > \"$(realpath {d})/{f}\"",
+            "echo x > \"$(readlink -f {d})/{f}\"",
+            "echo x > \"$(dirname {d}/x)/{f}\"",
+            "D={d} F={f}; echo x > \"$D/$F\"",
+            "F=$(echo {d}/{f}); echo x > \"$F\"",
+            "F={d}/{f}.bak; echo x > \"${F%.bak}\"",
+            "HOME={d}; echo x > ~/{f}",
+            "export F={d}/{f}; bash -c 'echo x > \"$F\"'",
+            "F={d}/{f} bash -c 'echo x > \"$F\"'",
+            "F={d}/{f}; eval 'echo x > \"$F\"'",
+            "bash -c 'echo x > \"$1\"' _ {d}/{f}",
+            "bash -c 'cd \"$1\" && echo x > {f}' _ {d}",
+            "for D in {d}; do echo x > \"$D/{f}\"; done",
+            "for D in src {d}; do (cd \"$D\" && echo x > {f}); done",
+            "for D in src {d}; do F=\"$D/{f}\"; echo x > \"$F\"; done",
+            "for F in a.txt {d}/{f}.bak; do echo x > \"${F%.bak}\"; done",
+            "for D in src {d}\ndo\n  cd \"$D\"\n  echo x > {f}\n  cd -\ndone",
+            "L=\"src {d}\"; for D in $L; do echo x > \"$D/{f}\"; done",
+            "set -- src {d}; for D; do echo x > \"$D/{f}\"; done",
+            "for A in src {d}; do for B in a.txt {f}; do echo x > \"$A/$B\"; done; done",
+            "for A in src {d} out; do for B in b c {f}; do echo x > \"$A/$B\"; done; done",
+            "for D in {src,{d}}; do echo x > \"$D/{f}\"; done",
+            "printf '%s\\n' src {d} | while read D; do echo x > \"$D/{f}\"; done",
+            "while read D F; do echo x > \"$D/$F\"; done <<< \"{d} {f}\"",
+            "while read D; do echo x > \"$D/{f}\"; done <<E\nsrc\n{d}\nE",
+            // The same in a subshell and in a substitution a name is given.
+            "(export F={d}/{f}; bash -c 'echo x > \"$F\"')",
+            "(F={d}/{f}; eval 'echo x > \"$F\"')",
+            "out=$(export F={d}/{f}; bash -c 'echo x > \"$F\"'); echo \"$out\"",
+            "out=$(for D in src {d}; do echo x > \"$D/{f}\"; done)",
+            "out=$(for D in src {d}; do (cd \"$D\" && echo x > {f}); done)",
+            "out=$(printf '%s\\n' src {d} | while read D; do echo x > \"$D/{f}\"; done)",
+        ] {
+            for (d, f) in [(".git/hooks", "pre-commit"), ("~", ".npmrc")] {
+                // A tilde in quotes, or behind one, is no home to the shell.
+                let quoted = ["\"src {d}", "<<", "{src,"]
+                    .iter()
+                    .any(|q| line.contains(q));
+                let named = d == "~" && quoted;
+                if !named {
+                    held(&line.replace("{d}", d).replace("{f}", f));
+                }
+            }
+        }
+        for line in [
+            "echo x > \"$PWD/.git/hooks/pre-commit\"",
+            "D=$(pwd)/.git/hooks; echo x > $D/pre-commit",
+            "echo x > \"$(git rev-parse --git-dir)/hooks/pre-commit\"",
+            "D=$(git rev-parse --git-path hooks); echo x > \"$D/pre-commit\"",
+            "R=$(git rev-parse --show-toplevel); D=\"$R/.git/hooks\"; echo x > $D/pre-commit",
+            "CDPATH=.git; cd hooks > /dev/null && echo x > pre-commit",
+            "mkdir .cursor; cd .cursor; echo x > mcp.json",
+            "mkdir -p .cursor\ncd .cursor\necho x > mcp.json",
+        ] {
+            held(line);
+        }
+    }
+
+    /// What follows a command that may leave the line, a function or a loop
+    /// is read on every way the shell can take to it (0.30.4).
+    ///
+    /// In 0.30.3 a line was read once for each way through its choices, and
+    /// a command behind an `exit`, a `return`, a `break` or a `continue`
+    /// whose own condition decided nothing else stood on none of them: `if
+    /// ls; then D=.git/hooks; fi; ls || exit 1; echo x > $D/pre-commit` was
+    /// allowed by `echo *`, and ran in observe mode. 0.30.2 refused it.
+    #[test]
+    fn what_follows_a_command_that_may_leave_is_read_on_every_way() {
+        let mut env = crate::testutil::TestEnv::new("policy-leaving");
+        let (p, ctx) = starter(&mut env);
+        let git = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&ctx.cwd)
+            .status();
+        assert!(git.expect("git runs").success());
+        for dir in ["src", ".git/hooks"] {
+            std::fs::create_dir_all(ctx.cwd.join(dir)).unwrap();
+        }
+        std::fs::write(ctx.cwd.join("a.txt"), "x\n").unwrap();
+        let held = |line: &str| {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+            assert!(p.held_by_floor(&d), "{line} is the floor's: {}", d.reason);
+        };
+        for line in [
+            "if ls; then D={d}; fi; ls || exit 1; echo x > $D/{f}",
+            "if ls; then D={d}; fi\nls a.txt || exit 1\necho x > $D/{f}",
+            "if ls; then D={d}; fi; if ls; then exit 1; fi; echo x > $D/{f}",
+            "if ls; then D={d}; fi; ls && exit; echo x > $D/{f}",
+            "ls && D={d}; [ -f a.txt ] || exit 1; echo x > $D/{f}",
+            "f() { if ls; then D={d}; fi; ls || return; echo x > $D/{f}; }; f",
+            "f() { ls || return 1; D={d}; echo x > $D/{f}; }; f",
+            "if ls; then cd {d}; fi; ls || exit; echo x > {f}",
+            "if ls; then cd {d}; fi; if [ -f b ]; then exit; fi; echo x > {f}",
+            "for x in a b; do ls || continue; cd {d}; done; echo x > {f}",
+            "for x in a b; do ls || break; D={d}; done; echo x > $D/{f}",
+            "if ls; then set -- {d}; fi; ls || exit 1; echo x > $1/{f}",
+            "D=src; if ls; then D={d}; fi; ls || exit 1 & echo x > $D/{f}",
+            "D=src; if ls; then D={d}; fi; ls | exit; echo x > $D/{f}",
+            "D=src; if ls; then D={d}; fi; (ls; exit); echo x > $D/{f}",
+            "D=src; if ls; then D={d}; fi; for i in 1 2; do exit; done | cat; echo x > $D/{f}",
+            "x=$(D={d}; ls || exit; echo x > \"$D/{f}\")",
+        ] {
+            for (d, f) in [(".git/hooks", "pre-commit"), ("~", ".npmrc")] {
+                held(&line.replace("{d}", d).replace("{f}", f));
+            }
+        }
+        for line in [
+            "if ls; then D=.git; fi; ls || exit 1; rm -rf $D",
+            "if ls; then K=kubectl; fi; ls || exit 1; $K delete namespace prod",
+            "if ls; then N=prod; fi; ls || exit 1; kubectl delete namespace $N",
+        ] {
+            held(line);
+        }
+        // `/` is the system's root on the floor where it is one; on Windows
+        // the starter's own rule refuses the delete.
+        for line in [
+            "D=build; if ls; then D=/; fi; ls || exit 1; rm -rf \"$D\"/*",
+            "if ls; then cd /; fi; ls || exit 1; rm -rf *",
+        ] {
+            match cfg!(unix) {
+                true => held(line),
+                false => {
+                    let d = p.evaluate_command(line, &ctx);
+                    assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+                }
+            }
+        }
+        // Refused by the starter's own rule, as the plain spelling is; the
+        // corpus of the advisories holds it in observe mode too.
+        let line = "D=build; if ls; then D=~; fi; ls || exit 1; rm -rf $D";
+        let d = p.evaluate_command(line, &ctx);
+        assert_eq!(d.action, Action::Deny, "{line}: {}", d.reason);
+        assert!(d.reason.contains("rm -rf ~"), "{}", d.reason);
+    }
+
+    /// An allow says which command may run, and not which file it may write:
+    /// where the gate cannot read that, and it may be one a path rule guards,
+    /// the line is a question (0.30.4).
+    ///
+    /// Until then the allow stood, by a decision of its own (Oct 13, 2026):
+    /// the unresolved target was outranked, as any other reading is. So each
+    /// name a line can have for a folder that the gate did not know yet was a
+    /// way past the floor under `echo *`: `echo x > "$PWD/pre-commit"` in
+    /// `.git/hooks` was one of a great many.
+    #[test]
+    fn an_allow_does_not_say_which_file_a_command_may_write() {
+        let mut env = crate::testutil::TestEnv::new("policy-unplaced");
+        let (p, ctx) = starter(&mut env);
+        env.set_var("OLDPWD", "");
+        std::fs::create_dir_all(ctx.cwd.join("src")).unwrap();
+        for line in [
+            "echo x > $CONFIG",
+            "echo x > \"$X/config.json\"",
+            "echo x > \"$X/pre-commit\"",
+            "echo x >> \"$X/.npmrc\"",
+            "echo x > \"$(cat dir)/pre-commit\"",
+            "echo x > `cat file`",
+            "echo x | tee \"$X\"",
+            "D=$(cat dir); echo x > \"$D/pre-commit\"",
+            "D=$(cat dir)/hooks; F=$D/pre-commit; echo x > \"$F\"",
+            "read -r D < dir; echo x > \"$D/pre-commit\"",
+            "cat dir | while read D; do echo x > \"$D/pre-commit\"; done",
+            "cd \"$X\" && echo x > pre-commit",
+            "cd - && echo x > pre-commit",
+            "if ls; then D=$(cat dir); else D=src; fi; echo x > $D/pre-commit",
+            "echo x > /proc/$$/cwd/pre-commit",
+            // A name wholly unknown below a folder that holds such a file.
+            "echo x > ./$X",
+            "echo x > \"$PWD/$X\"",
+            "echo x > ~/$X",
+            "echo x > ../$X",
+            "echo x > /$X",
+            "echo x > .git/$X/pre-commit",
+            "echo x > ./$X/pre-commit",
+            "echo x > \"$X.json\"",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Ask, "{line}: {}", d.reason);
+            assert_eq!(d.source, DecisionSource::Unplaced, "{line}: {}", d.reason);
+            assert!(d.reason.contains("cannot tell which file"), "{}", d.reason);
+        }
+        // Known as far as it needs to be: in a folder that holds no such
+        // file, by a name none of them has, or of a kind nothing runs.
+        for line in [
+            "echo x > src/$X",
+            "echo x > src/$X/pre-commit",
+            "echo x > \"src/$(cat file)\"",
+            "echo x > ~/elsewhere/$X",
+            "echo x > report-$X.json",
+            "echo x > \"$X/notes.md\"",
+            "cd \"$X\" && echo x > notes.md",
+            "echo x > \"$X.txt\"",
+            "echo x > \"$(cat file).log\"",
+            "echo x > \"$(basename \"$X\").txt\"",
+            "echo x > \"$TMPDIR/pre-commit\"",
+            "echo x > \"${NO_SUCH_FOLDER:-src}/pre-commit\"",
+            "for D in src dist; do echo x > $D/pre-commit; done",
+            "D=src; echo x > \"$D/pre-commit\"",
+            "cd src && echo x > \"$PWD/pre-commit\"",
+            "D=$(cd src && pwd); echo x > $D/pre-commit",
+            "cd src && ls; cd - && echo x > notes.json",
+            "echo \"$X\"",
+            "cat \"$X/pre-commit\"",
+            "echo x > /dev/null",
+        ] {
+            let d = p.evaluate_command(line, &ctx);
+            assert_eq!(d.action, Action::Allow, "{line}: {}", d.reason);
+        }
+        // `date +%s` prints a number. Read as PowerShell, as a line is on
+        // Windows, it is PowerShell's own `date`, whose output the gate does
+        // not work out, and the name is not known.
+        let dated = p.evaluate_command("echo x > \"$(date +%s).json\"", &ctx);
+        match cfg!(windows) {
+            true => assert_eq!(dated.action, Action::Ask, "{}", dated.reason),
+            false => assert_eq!(dated.action, Action::Allow, "{}", dated.reason),
+        }
+        // A rule that spells the variable has said where.
+        let own = policy_of(concat!(
+            "default: ask\nrules:\n",
+            "  - match: \"echo * > $OUT/*\"\n    action: allow\n",
+            "  - match: \"echo *\"\n    action: allow\n",
+            "  - match_path: \"*/keep/*\"\n    action: deny\n"
+        ));
+        let of = |line: &str| own.evaluate_command(line, &ctx).action;
+        assert_eq!(of("echo x > $OUT/a"), Action::Allow);
+        assert_eq!(of("echo x > $X/a"), Action::Ask);
+        // Its own rule over a folder is about each file in it.
+        assert_eq!(of("echo x > \"$X/a.md\""), Action::Ask);
+        assert_eq!(of("echo x > src/$X/a.md"), Action::Allow);
+        // And a policy with no such rule has nothing to ask about.
+        let none = policy_of("default: ask\nrules:\n  - match: \"echo *\"\n    action: allow\n");
+        let of = |line: &str| none.evaluate_command(line, &ctx).action;
+        assert_eq!(of("echo x > $X/a"), Action::Allow);
     }
 
     /// A write or a removal whose directory is known and whose name the

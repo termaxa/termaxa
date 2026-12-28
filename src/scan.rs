@@ -223,7 +223,8 @@ pub fn past_brackets(c: &[char], i: usize, open: char, close: char) -> Option<us
                 k + 1
             }
             x if x == close => {
-                depth -= 1;
+                // A close with none open: `i` stood at no bracket.
+                depth = depth.checked_sub(1)?;
                 if depth == 0 {
                     return Some(k + 1);
                 }
