@@ -1,4 +1,4 @@
-[English](README.md) · **日本語**
+[English](README.md) · [简体中文](README.zh-CN.md) · **日本語**
 
 > この日本語版は、英語版の README（v0.21.7、コミット `77ec8e1` 時点）を AI（Claude）で翻訳したもので、ネイティブスピーカーによる確認はまだ受けていません。英語版より古い場合があります。内容が食い違う場合は英語版が正です。誤訳や不自然な表現に気づいたら、[#60](https://github.com/termaxa/termaxa/issues/60) で教えてください。
 

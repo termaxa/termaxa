@@ -1,8 +1,10 @@
+[English](README.md) · **简体中文** · [日本語](README.ja.md)
+
+> 这个中文版由为 Mark 工作的 AI 助手 Muse 根据截至 v0.30.3（提交 `4b26260`）的英文版 README 翻译，并非由母语者手写。它可能落后于英文版；两者不一致时，以英文版为准。如发现误译或不自然的表达，欢迎[提一个 issue](https://github.com/termaxa/termaxa/issues/new)。
+
 <div align="center">
 
 # 🛡 Termaxa
-
-[English](README.md) · [日本語](README.ja.md)
 
 **在 AI 编程 agent 和你的 shell 之间把关的一道门。** 命令运行之前，Termaxa 先事前拦截：算清它会波及什么、会毁掉什么，先备份，再按一份你能读懂的策略询问或拒绝；万一真跑了，还能靠备份事后恢复。适合单独或无人值守地运行 Claude Code、Codex、Cursor、Copilot CLI 或 Hermes Agent 的人。
 
