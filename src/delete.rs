@@ -3481,6 +3481,34 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The home directory by its real name and by the one it is given
+/// (`home_dir`), where the two differ: a home under a Mac's `/var` or `/tmp`
+/// is under `/private`, `/home` leads to `/var/home` on Fedora's atomic
+/// desktops, and on GitHub's Windows machines `C:\Users\RUNNER~1` is
+/// `C:\Users\runneradmin`. What a program prints of the home (`realpath ~`,
+/// `pwd -P`) and where a link to it leads are spelled by its real name, and
+/// a rule names it by the given one (`~/.npmrc`). `None` where they are one.
+///
+/// Found once for each value the environment gives: every path a command
+/// touches is read by it, and the real name is a call to the system.
+pub(crate) fn home_by_its_real_name() -> Option<(PathBuf, PathBuf)> {
+    type Seen = Option<(PathBuf, Option<(PathBuf, PathBuf)>)>;
+    thread_local! {
+        static SEEN: std::cell::RefCell<Seen> = const { std::cell::RefCell::new(None) };
+    }
+    let given = home_dir().filter(|home| home.is_absolute())?;
+    SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        if let Some((_, named)) = seen.as_ref().filter(|(at, _)| *at == given) {
+            return named.clone();
+        }
+        let real = real_path(&given);
+        let named = (real != given).then(|| (real, given.clone()));
+        *seen = Some((given, named.clone()));
+        named
+    })
+}
+
 // ---------------------------------------------------------------------------
 // signals
 // ---------------------------------------------------------------------------

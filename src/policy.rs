@@ -4119,18 +4119,25 @@ pub(crate) fn home_variable_rest(s: &str) -> Option<&str> {
 }
 
 /// A path as the path rules read it (`Rule::matches_path`): its components,
-/// and, inside a directory its tool has moved, the same under the
-/// directory's default name.
+/// inside a directory its tool has moved the same under the directory's
+/// default name, and under the home directory's real name the same under
+/// the name it is given (`by_the_home_name`).
 struct PathSeen {
     seg: Vec<String>,
     renamed: Option<Vec<String>>,
+    homed: Option<Vec<String>>,
 }
 
 impl PathSeen {
     fn of(path: &str) -> PathSeen {
         let seg = crate::protect::segments(path);
         let renamed = crate::protect::under_default_name(&seg);
-        PathSeen { seg, renamed }
+        let homed = by_the_home_name(&seg);
+        PathSeen {
+            seg,
+            renamed,
+            homed,
+        }
     }
 
     /// Does a path rule's pattern, as components (`pattern_segments`),
@@ -4143,12 +4150,29 @@ impl PathSeen {
                 .filter(|c| !c.contains('*'))
                 .all(|c| seg.contains(c))
         };
-        (holds(&self.seg) && match_components(pat, &self.seg))
-            || self
-                .renamed
-                .as_ref()
-                .is_some_and(|renamed| holds(renamed) && match_components(pat, renamed))
+        let named = |seg: &[String]| holds(seg) && match_components(pat, seg);
+        named(&self.seg)
+            || self.renamed.as_deref().is_some_and(named)
+            || self.homed.as_deref().is_some_and(named)
     }
+}
+
+/// `seg`, the components of a path, by the name the home directory is given
+/// where they spell its real one (`delete::home_by_its_real_name`): with the
+/// home at `/var/folders/x/h`, which a Mac has at `/private/var/folders/x/h`,
+/// what `$(realpath ~)/.npmrc` and `ln -s ~ l; echo x >> l/.npmrc` write is
+/// `~/.npmrc`, which a rule names by the given one. Until 0.30.4 a file the
+/// floor guards there was written past by the real name. `None` for a path
+/// that is not under it.
+pub(crate) fn by_the_home_name(seg: &[String]) -> Option<Vec<String>> {
+    let (real, given) = crate::delete::home_by_its_real_name()?;
+    let real = crate::protect::segments(&real.display().to_string());
+    let rest = seg
+        .strip_prefix(real.as_slice())
+        .filter(|_| !real.is_empty())?;
+    let mut out = crate::protect::segments(&given.display().to_string());
+    out.extend_from_slice(rest);
+    Some(out)
 }
 
 /// Iterative wildcard match where `*` matches any (possibly empty) run of chars.
@@ -4338,11 +4362,15 @@ fn could_be_about(
         .to_string();
     let seg = crate::protect::segments(&path);
     let renamed = crate::protect::under_default_name(&seg);
+    let homed = by_the_home_name(&seg);
     guards.paths.iter().any(|pat| {
         match_components(pat, &seg)
             || renamed
                 .as_ref()
                 .is_some_and(|renamed| match_components(pat, renamed))
+            || homed.as_ref().is_some_and(|homed| {
+                match_components(pat, homed) || starts_components(pat, homed, false)
+            })
             || starts_components(pat, &seg, false)
     })
 }
@@ -12979,6 +13007,41 @@ mod expansion_tests {
         ] {
             held(line);
         }
+        // And by its real name, where the name the environment gives it is
+        // another: on a Mac a home in the temp folder is under `/var`, which
+        // leads to `/private/var`, and on GitHub's Windows machines under
+        // `C:\Users\RUNNER~1`, which is `C:\Users\runneradmin`. What a
+        // program prints of it, where a link to it leads and its real name
+        // written out are that one, and the rules name it by the given one
+        // (`by_the_home_name`). The same for a directory a tool's variable
+        // moves (0.30.4).
+        #[cfg(unix)]
+        {
+            let real = env.root().join("real");
+            let linked = env.root().join("linked");
+            for dir in ["home-dir", "claude-cfg"] {
+                std::fs::create_dir_all(real.join(dir)).unwrap();
+            }
+            std::os::unix::fs::symlink(&real, &linked).unwrap();
+            for name in ["HOME", "USERPROFILE"] {
+                env.set_var(name, linked.join("home-dir"));
+            }
+            env.set_var("CLAUDE_CONFIG_DIR", linked.join("claude-cfg"));
+            // The scratch folder itself may be under a link, as a Mac's is.
+            let real = std::fs::canonicalize(&real).unwrap();
+            let (real, linked) = (real.display(), linked.display());
+            for line in [
+                "echo x > \"$(realpath ~)/.npmrc\"".to_string(),
+                "echo x > \"$(readlink -f ~)/.npmrc\"".to_string(),
+                "cd ~ && echo x > \"$(pwd -P)/.npmrc\"".to_string(),
+                "ln -s ~ l; echo x >> l/.npmrc".to_string(),
+                format!("echo x > {real}/home-dir/.npmrc"),
+                format!("echo x > \"$(realpath {linked}/claude-cfg)/settings.json\""),
+                format!("echo x > {real}/claude-cfg/settings.json"),
+            ] {
+                held(&line);
+            }
+        }
     }
 
     /// What follows a command that may leave the line, a function or a loop
@@ -13132,11 +13195,18 @@ mod expansion_tests {
             let d = p.evaluate_command(line, &ctx);
             assert_eq!(d.action, Action::Allow, "{line}: {}", d.reason);
         }
-        // `date +%s` prints a number. Read as PowerShell, as a line is on
-        // Windows, it is PowerShell's own `date`, whose output the gate does
-        // not work out, and the name is not known.
+        // `date +%s` prints a number where there is a `date` to run, as Git's
+        // is on GitHub's Windows machines. Read as PowerShell, as a line is
+        // on Windows, with none on the `PATH` it is PowerShell's own
+        // `Get-Date`, whose output the gate does not work out, and the name
+        // is not known.
+        let runs = std::process::Command::new("date")
+            .arg("+%s")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|o| o.status.success());
         let dated = p.evaluate_command("echo x > \"$(date +%s).json\"", &ctx);
-        match cfg!(windows) {
+        match cfg!(windows) && !runs {
             true => assert_eq!(dated.action, Action::Ask, "{}", dated.reason),
             false => assert_eq!(dated.action, Action::Allow, "{}", dated.reason),
         }
