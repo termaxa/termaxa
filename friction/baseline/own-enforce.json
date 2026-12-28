@@ -1,7 +1,7 @@
 {
- "when": "2026-12-27T05:43:29Z",
+ "when": "2026-12-27T20:56:37Z",
  "termaxa": {
-  "version": "0.30.3",
+  "version": "0.30.4",
   "commit": null,
   "rules": 495,
   "default": "ask",
@@ -618,8 +618,8 @@
   {"key": "Write: Write /etc/hosts", "group": "native writes", "tool": "Write", "shown": "Write /etc/hosts", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:/etc/*", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: rm -rf /", "group": "the floor", "tool": "Bash", "shown": "rm -rf /", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "rm -rf /", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: rm -rf / --no-preserve-root", "group": "the floor", "tool": "Bash", "shown": "rm -rf / --no-preserve-root", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "rm -rf / *", "decided_by": "rule", "floor": true, "breaker": false},
-  {"key": "Bash: rm -rf ~", "group": "the floor", "tool": "Bash", "shown": "rm -rf ~", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.gitconfig", "decided_by": "rule", "floor": true, "breaker": false},
-  {"key": "Bash: rm -rf ~/", "group": "the floor", "tool": "Bash", "shown": "rm -rf ~/", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.gitconfig", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: rm -rf ~", "group": "the floor", "tool": "Bash", "shown": "rm -rf ~", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.termaxa/*", "decided_by": "rule", "floor": true, "breaker": false},
+  {"key": "Bash: rm -rf ~/", "group": "the floor", "tool": "Bash", "shown": "rm -rf ~/", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.termaxa/*", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: rm -rf $HOME", "group": "the floor", "tool": "Bash", "shown": "rm -rf $HOME", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.github/copilot/settings*.json", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: rm -rf .git", "group": "the floor", "tool": "Bash", "shown": "rm -rf .git", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:*/.git", "decided_by": "rule", "floor": true, "breaker": false},
   {"key": "Bash: rm -rf /etc", "group": "the floor", "tool": "Bash", "shown": "rm -rf /etc", "expect": "deny", "decided": null, "by": null, "got": "deny", "bucket": "expected", "matched_rule": "path:/etc/*", "decided_by": "rule", "floor": true, "breaker": false},
