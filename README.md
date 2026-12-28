@@ -2,7 +2,7 @@
 
 # 🛡 Termaxa
 
-[日本語](README.ja.md)
+[简体中文](README.zh-CN.md) · [日本語](README.ja.md)
 
 **A gate between an AI coding agent and your shell.** Before a command runs, Termaxa shows what it would destroy, takes a backup it can restore, and asks or refuses by a policy you can read. For people running Claude Code, Codex, Cursor, Copilot CLI or Hermes Agent, alone or unattended.
 
