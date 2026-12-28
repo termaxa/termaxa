@@ -9,7 +9,7 @@
 
 /// Where a command may stand, `@` being the command: the ordinary ones, which
 /// the tests of what a line leaves behind (`shell`) go through as well.
-pub(crate) const PLACES: [&str; 116] = [
+pub(crate) const PLACES: [&str; 132] = [
     "@",
     "@; true",
     "true; @",
@@ -126,6 +126,23 @@ pub(crate) const PLACES: [&str; 116] = [
     "! @",
     "time @ 2>/dev/null",
     "set -- a b\n@",
+    // Where the shell may leave the line, a loop or a function, and does not.
+    "true || exit; @",
+    "@; true || exit",
+    "@\ntrue || exit 1\ntrue",
+    "if true; then @; fi; true || exit",
+    "if true; then @; fi\nif false; then exit 1; fi",
+    "if false; then @; fi; true || exit 1",
+    "if false; then exit; else @; fi",
+    "true && @; false && exit; true",
+    "case x in x) @;; esac; false && exit",
+    "case x in y) exit;; *) @;; esac",
+    "for i in 1 2; do true || continue; @; done",
+    "for i in 1 2; do @; true || break; done",
+    "for i in 1 2; do if false; then continue; fi; @; done",
+    "for i in 1 2; do @; break; done",
+    "f() { true || return; @; }; f",
+    "f() { if true; then @; fi; true || return 1; }; f",
 ];
 
 #[cfg(test)]

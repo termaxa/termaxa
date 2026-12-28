@@ -82,6 +82,11 @@ const SHELL_SETS: &[&str] = &[
     "TERM",
 ];
 
+/// Whether a shell has a value for `name` that no line gave it.
+pub(crate) fn is_always_set(name: &str) -> bool {
+    SHELL_SETS.contains(&name) || is_home_name(name) || name == "CDPATH"
+}
+
 /// The variables that hold the home directory, as `policy::home_variable_rest`
 /// reads them.
 fn is_home_name(name: &str) -> bool {
@@ -103,15 +108,56 @@ enum Shell {
 }
 
 /// `text` with every parameter expansion whose value the reading knows put
-/// in (see the module). Single quotes keep their text, as does a backslash
-/// and what follows it.
+/// in (see the module), and with the shell's own names for a folder
+/// (`folders`). Single quotes keep their text, as does a backslash and what
+/// follows it.
 pub(crate) fn expand(text: &str, bindings: &[(String, String)]) -> Expanded {
+    expand_as(text, bindings, Substitutions::Kept, false).0
+}
+
+/// `expand`, with what a substitution prints in its place where the gate
+/// can work it out (`folders::printed`): for the words a command acts on,
+/// and not for the text its rules are matched against.
+pub(crate) fn expand_printed(text: &str, bindings: &[(String, String)]) -> Expanded {
+    expand_as(text, bindings, Substitutions::Printed, false).0
+}
+
+/// `expand_printed`, of a path whose quotes have been read: where a
+/// redirection writes.
+pub(crate) fn expand_path(path: &str, bindings: &[(String, String)]) -> Expanded {
+    expand_as(path, bindings, Substitutions::Printed, true).0
+}
+
+/// What `expand_as` makes of a substitution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Substitutions<'a> {
+    /// Nothing: it stays as written.
+    Kept,
+    /// What it prints, where that is known.
+    Printed,
+    /// The same, and otherwise the name its value is given to, as one whose
+    /// value is not known.
+    Named(&'a str),
+}
+
+/// `expand`, and whether a substitution in `text` prints what the gate does
+/// not know.
+fn expand_as(
+    text: &str,
+    bindings: &[(String, String)],
+    substitutions: Substitutions,
+    a_path: bool,
+) -> (Expanded, bool) {
     let reading = crate::shell::current_reading();
-    if !text.contains('$') {
-        return Expanded {
-            text: text.to_string(),
-            ..Expanded::default()
-        };
+    if !text.contains(['$', '~', '`']) {
+        let text = text.to_string();
+        return (
+            Expanded {
+                text,
+                ..Expanded::default()
+            },
+            false,
+        );
     }
     let mut cx = Cx {
         bindings,
@@ -125,13 +171,19 @@ pub(crate) fn expand(text: &str, bindings: &[(String, String)]) -> Expanded {
         uncomputed: None,
         assigned: Vec::new(),
         concrete_values: false,
+        substitutions,
+        unprinted: false,
+        a_path,
+        quoted: a_path,
+        whole: false,
     };
     let out = cx.walk(text, 0);
-    Expanded {
+    let expanded = Expanded {
         text: out,
         uncomputed: cx.uncomputed,
         assigned: cx.assigned,
-    }
+    };
+    (expanded, cx.unprinted)
 }
 
 /// Does `line` hold something zsh reads differently from bash: an
@@ -236,6 +288,15 @@ struct Cx<'a> {
     /// Inside a pattern, a replacement or arithmetic, where a value is
     /// compared and not read back as a word: as the shell holds it.
     concrete_values: bool,
+    substitutions: Substitutions<'a>,
+    /// Whether one of them prints what is not known.
+    unprinted: bool,
+    /// Whether the text is a path with its quotes read, and no words.
+    a_path: bool,
+    /// Whether the expansion being read stands between double quotes, and
+    /// whether its value is one word without them (`is_whole`).
+    quoted: bool,
+    whole: bool,
 }
 
 /// How deep an expansion inside an expansion's word is followed: past this
@@ -249,6 +310,9 @@ impl Cx<'_> {
         let mut out = String::with_capacity(text.len());
         let mut single = false;
         let mut double = false;
+        // Where a substitution ends that prints what is not known: it stays
+        // as written, and so do the ones in it.
+        let mut unknown_to = 0;
         let mut i = 0;
         while i < chars.len() {
             let c = chars[i];
@@ -275,8 +339,28 @@ impl Cx<'_> {
                     double = !double;
                     out.push(c);
                 }
-                '$' => {
-                    let (piece, end) = self.expansion(&chars, i, &out, double, depth);
+                '$' | '`' | '~' => {
+                    let was = (self.quoted, self.whole);
+                    self.quoted = double || self.a_path;
+                    self.whole = self.is_whole(&out);
+                    let inner = match self.substitutions {
+                        Substitutions::Kept => None,
+                        _ if i < unknown_to => None,
+                        _ => substituted(&chars, i),
+                    };
+                    let (piece, end) = match inner {
+                        Some((inner, end)) => match self.printed(&inner, depth) {
+                            Some(piece) => (piece, end),
+                            None => {
+                                unknown_to = end;
+                                (c.to_string(), i + 1)
+                            }
+                        },
+                        None if c == '$' => self.expansion(&chars, i, &out, double, depth),
+                        None if c == '~' && !double && word_starts(&out) => self.tilde(&chars, i),
+                        None => (c.to_string(), i + 1),
+                    };
+                    (self.quoted, self.whole) = was;
                     out.push_str(&piece);
                     i = end;
                     continue;
@@ -286,6 +370,73 @@ impl Cx<'_> {
             i += 1;
         }
         out
+    }
+
+    /// Whether a value behind `before` is one word whatever blanks it has:
+    /// to zsh each is, and to bash what a name is given (`D=$PWD/x`).
+    fn is_whole(&self, before: &str) -> bool {
+        let word = before.rsplit(char::is_whitespace).next().unwrap_or("");
+        self.shell == Shell::Zsh || assignment_word(word).is_some()
+    }
+
+    /// The `~` that starts a word at `chars[at]`, with the name behind it:
+    /// the home where the line gives `HOME` a value of its own, the shell's
+    /// folder and the one before it (`~+`, `~-`), and `~me` as `~`.
+    fn tilde(&self, chars: &[char], at: usize) -> (String, usize) {
+        let ends = |c: &char| c.is_whitespace() || "/:;|&()<>\"'\\".contains(*c);
+        let to = chars[at + 1..].iter().position(ends);
+        let end = to.map_or(chars.len(), |n| at + 1 + n);
+        let name: String = chars[at + 1..end].iter().collect();
+        // No shell cuts what a `~` stands for at a blank.
+        let known = |name: &str| match self.lookup(name) {
+            Val::Known(v) if !v.contains(UNREAD) => {
+                let v = self.placed(&v, true);
+                Some(crate::folders::spelled(&v, self.quoted, true))
+            }
+            _ => None,
+        };
+        let folder = match name.as_str() {
+            "" => known("HOME"),
+            "+" => known("PWD"),
+            "-" => known("OLDPWD"),
+            own if crate::folders::account().as_deref() == Some(own) => Some("~".to_string()),
+            _ => None,
+        };
+        match folder {
+            Some(folder) => (folder, end),
+            None => ("~".to_string(), at + 1),
+        }
+    }
+
+    /// What a substitution that runs `inner` is in the text, where the
+    /// reading puts anything in its place.
+    fn printed(&mut self, inner: &str, depth: usize) -> Option<String> {
+        if depth >= MOST_DEPTH {
+            return None;
+        }
+        // What it assigns, and what is not computed in it, stays in there.
+        let (assigned, uncomputed) = (self.assigned.len(), self.uncomputed.clone());
+        let holds = std::mem::replace(&mut self.substitutions, Substitutions::Printed);
+        let unprinted = self.unprinted;
+        let line = self.walk(inner, depth + 1);
+        self.assigned.truncate(assigned);
+        self.uncomputed = uncomputed;
+        self.substitutions = holds;
+        self.unprinted = unprinted;
+        let at = match self.lookup(crate::folders::AT) {
+            Val::Known(at) => Some(at),
+            _ => None,
+        };
+        let text = crate::folders::printed(&line, at.as_deref().map(std::path::Path::new))
+            .filter(|text| !text.contains(['$', '`', '"', '\\']));
+        if let Some(text) = text {
+            return Some(self.spelled(text));
+        }
+        self.unprinted = true;
+        match holds {
+            Substitutions::Named(name) => Some(format!("${{{name}}}")),
+            _ => None,
+        }
     }
 
     /// The expansion at `chars[at]`, which is a `$`: what it becomes, and
@@ -424,6 +575,11 @@ impl Cx<'_> {
         if is_home_name(name) {
             return Val::Home(name.to_string());
         }
+        // A folder the environment names (`$TMPDIR`), which the harness gives
+        // the gate as it gives it the shell.
+        if let Some(folder) = crate::folders::given(name).filter(|_| !self.unset) {
+            return Val::Known(folder);
+        }
         if self.unset
             && !SHELL_SETS.contains(&name)
             && (is_name(name) || name.chars().all(|c| c.is_ascii_digit()) || name == "@")
@@ -437,14 +593,18 @@ impl Cx<'_> {
     fn plain(&mut self, val: &Val, name: &str, starts_word: bool, double: bool) -> Out {
         match val {
             Val::Known(v) if v.contains(UNREAD) => Out::Uncomputed,
-            Val::Known(v) => Out::Text(self.placed(v, starts_word)),
+            Val::Known(v) => Out::Text(self.put(v, starts_word)),
             Val::Array(items) => match (self.shell, items.len()) {
                 (Shell::Bash, _) => {
-                    Out::Text(self.placed(items.first().map_or("", String::as_str), starts_word))
+                    Out::Text(self.put(items.first().map_or("", String::as_str), starts_word))
                 }
                 (Shell::Zsh, _) => Out::Text(join(items, true, double)),
             },
-            Val::Home(_) => Out::Keep,
+            // Behind other text it is a part of a path, and no home.
+            Val::Home(_) => match self.home.clone().filter(|_| !starts_word) {
+                Some(home) => Out::Text(self.spelled(home)),
+                None => Out::Keep,
+            },
             Val::Unset => Out::Text(String::new()),
             Val::Unknown => {
                 let _ = name;
@@ -467,6 +627,19 @@ impl Cx<'_> {
             Some(h) => format!("{}{}", h.trim_end_matches(['/', '\\']), &v[1..]),
             None => v.to_string(),
         }
+    }
+
+    /// A value of the line's put where an expansion stood, as one that a
+    /// character in it cannot end (`folders::spelled`).
+    fn put(&self, v: &str, starts_word: bool) -> String {
+        self.spelled(self.placed(v, starts_word))
+    }
+
+    fn spelled(&self, text: String) -> String {
+        if self.concrete_values {
+            return text;
+        }
+        crate::folders::spelled(&text, self.quoted, self.whole)
     }
 
     /// The value as the shell holds it, to compute with: the home put in for
@@ -583,7 +756,8 @@ impl Cx<'_> {
                 Val::Known(a.first().cloned().unwrap_or_default())
             }
             Val::Array(a) => {
-                if b.op == Op::None {
+                let set = matches!(b.op, Op::Default { .. } | Op::Error { .. }) && !a.is_empty();
+                if b.op == Op::None || set {
                     return Out::Text(join(&a, true, double));
                 }
                 return Out::Uncomputed;
@@ -661,7 +835,7 @@ impl Cx<'_> {
 
     fn on_known(&mut self, op: &Op, v: &str, name: &str, starts_word: bool, depth: usize) -> Out {
         match op {
-            Op::None => Out::Text(self.placed(v, starts_word)),
+            Op::None => Out::Text(self.put(v, starts_word)),
             Op::Default {
                 colon,
                 assign,
@@ -676,12 +850,12 @@ impl Cx<'_> {
                     }
                     Out::Text(t)
                 } else {
-                    Out::Text(self.placed(v, starts_word))
+                    Out::Text(self.put(v, starts_word))
                 }
             }
             // The shell stops there, as for a variable that is not set.
             Op::Error { colon: true } if v.is_empty() => Out::Keep,
-            Op::Error { .. } => Out::Text(self.placed(v, starts_word)),
+            Op::Error { .. } => Out::Text(self.put(v, starts_word)),
             Op::Alt { colon, word } => {
                 if *colon && v.is_empty() {
                     Out::Text(String::new())
@@ -695,6 +869,8 @@ impl Cx<'_> {
             _ => {
                 let v = self.concrete(v);
                 match self.compute(op, &v, depth) {
+                    // What is left of a folder's name is one still.
+                    Some(r) if self.spelled(v.clone()) != v => Out::Text(self.spelled(r)),
                     Some(r) => Out::Text(r),
                     None => Out::Uncomputed,
                 }
@@ -1251,6 +1427,28 @@ fn join(items: &[String], apart: bool, double: bool) -> String {
         items.join("\" \"")
     } else {
         items.join(" ")
+    }
+}
+
+/// What the substitution that begins at `chars[at]` runs, and where it ends;
+/// `None` where none does, or none that ends.
+fn substituted(chars: &[char], at: usize) -> Option<(String, usize)> {
+    match (chars[at], chars.get(at + 1)) {
+        ('$', Some('(')) if chars.get(at + 2) != Some(&'(') => {
+            let end = crate::scan::substitution_end(chars, at + 2)?;
+            Some((chars[at + 2..end].iter().collect(), end + 1))
+        }
+        ('`', _) => {
+            let mut inner = String::new();
+            let mut k = at + 1;
+            while *chars.get(k)? != '`' {
+                k += usize::from(chars[k] == '\\' && k + 1 < chars.len());
+                inner.push(chars[k]);
+                k += 1;
+            }
+            Some((inner, k + 1))
+        }
+        _ => None,
     }
 }
 
@@ -2106,17 +2304,21 @@ mod tests {
 /// not compute as `UNREAD`), or `None` where the command unsets it.
 ///
 /// A value is held where the walk can read it back in place of the name:
-/// no substitution, no blank space, no glob and no shell operator after its
-/// quotes are read, and no `$` but a variable's name. A command that assigns
-/// one that is not is not read as assigning (`T=$(…)`), and the walk forgets
-/// what the name held before it (`may_set`).
+/// no blank space, no glob and no shell operator after its quotes are read,
+/// but in the name of the folder the line runs in, and no `$` but a
+/// variable's name. What a substitution in it prints is put in where the
+/// gate can work it out (`folders`), and stands under the name itself where
+/// it cannot, for what is known behind it: `D=$(tool)/.claude` is
+/// `${D}/.claude`. A command that assigns a value that is not held is not
+/// read as assigning (`T=$(…)`), and the walk forgets what the name held
+/// before it (`may_set`).
 pub(crate) fn assignments(
     command: &str,
     bindings: &[(String, String)],
 ) -> Option<Vec<(String, Option<String>)>> {
     let words = raw_words(command)?;
     let first = words.first()?;
-    let held = |w: &str| held_value(w, bindings);
+    let held = |name: &str, w: &str| held_value(name, w, bindings);
     match first.as_str() {
         "export" | "declare" | "typeset" | "local" | "readonly" => {
             let mut opts = String::new();
@@ -2200,14 +2402,14 @@ pub(crate) fn assignments(
             };
             let mut values = Vec::new();
             for w in items {
-                values.push(held(w)?);
+                values.push(held("_", w)?);
             }
             Some(vec![("@".to_string(), Some(array_value(&values)))])
         }
         "read" => {
             let (names, here, opts_ok) = read_words(&words[1..])?;
             let here = here?;
-            let value = held(&here)?;
+            let value = held("_", &here)?;
             if !opts_ok || value.contains(UNREAD) {
                 return Some(
                     names
@@ -2228,7 +2430,7 @@ pub(crate) fn assignments(
         "mapfile" | "readarray" => {
             let (names, here, opts_ok) = mapfile_words(&words[1..])?;
             let here = here?;
-            let value = held(&here)?;
+            let value = held("_", &here)?;
             let name = names
                 .into_iter()
                 .last()
@@ -2246,22 +2448,63 @@ pub(crate) fn assignments(
             let format = words.get(3)?;
             let mut args = Vec::new();
             for w in &words[4..] {
-                args.push(held(w)?);
+                args.push(held("_", w)?);
             }
             let format = format_text(format)?;
             let value = printf(&format, &args).unwrap_or_else(|| UNREAD.to_string());
             Some(vec![(name, Some(value))])
         }
-        _ => {
-            if words.len() != 1 {
-                return None;
+        // A loop with one word to go through has it in every turn.
+        "for" => match words.as_slice() {
+            [_, name, r#in, word] if r#in == "in" && is_name(name) => {
+                Some(vec![(name.clone(), Some(held(name, word)?))])
             }
+            _ => None,
+        },
+        _ if words.len() == 1 => {
             let (name, op, value) = assignment_word(first)?;
-            Some(vec![(
-                name.clone(),
-                assigned_value(&name, op, value, bindings, &held)?,
-            )])
+            let value = assigned_value(&name, op, value, bindings, &held)?;
+            Some(vec![(name, value)])
         }
+        // `D=x F=y`, each read with the ones before it.
+        _ => {
+            let mut now = bindings.to_vec();
+            let mut out = Vec::new();
+            for w in &words {
+                let (name, _, _) = assignment_word(w)?;
+                let value = assignments(w, &now).and_then(|all| all.into_iter().next()?.1);
+                // One whose value is not held is not known, by its own name.
+                let value = value.unwrap_or_else(|| format!("${{{name}}}"));
+                now.retain(|(n, _)| *n != name);
+                now.push((name.clone(), value.clone()));
+                out.push((name, Some(value)));
+            }
+            Some(out)
+        }
+    }
+}
+
+/// The names a command gives to what it starts, of this shell's: `export S`,
+/// `export S=x`, `declare -x S`; every one, as `*`, for `set -a`.
+pub(crate) fn exported(command: &str) -> Vec<String> {
+    let words = crate::scan::words(command);
+    let Some((head, rest)) = words.split_first() else {
+        return Vec::new();
+    };
+    let has = |letter: char| {
+        let given = rest.iter().take_while(|w| w.starts_with('-'));
+        given.into_iter().any(|w| w.contains(letter))
+    };
+    let named = |w: &String| {
+        let bare: String = w.chars().filter(|c| !matches!(c, '"' | '\'')).collect();
+        let name = bare.split(['=', '+']).next().unwrap_or("");
+        is_name(name).then(|| name.to_string())
+    };
+    match head.as_str() {
+        "export" if !has('n') => rest.iter().filter_map(named).collect(),
+        "declare" | "typeset" if has('x') => rest.iter().filter_map(named).collect(),
+        "set" if has('a') || rest.iter().any(|w| w == "allexport") => vec!["*".to_string()],
+        _ => Vec::new(),
     }
 }
 
@@ -2302,7 +2545,7 @@ fn assigned_value(
     op: AssignOp,
     value: &str,
     bindings: &[(String, String)],
-    held: &dyn Fn(&str) -> Option<String>,
+    held: &dyn Fn(&str, &str) -> Option<String>,
 ) -> Option<Option<String>> {
     let before = bindings
         .iter()
@@ -2330,11 +2573,11 @@ fn assigned_value(
             if w.starts_with('[') {
                 return None;
             }
-            items.push(held(&w)?);
+            items.push(held(name, &w)?);
         }
         return Some(Some(array_value(&items)));
     }
-    let v = held(value)?;
+    let v = held(name, value)?;
     Some(Some(match op {
         AssignOp::Set => v,
         AssignOp::Append => match &before {
@@ -2364,8 +2607,18 @@ fn assigned_value(
     }))
 }
 
+/// What `$@` holds, as `bindings` has it, if they do.
+pub(crate) fn arguments(bindings: &[(String, String)]) -> Option<Vec<String>> {
+    let given = bindings.iter().rev().find(|(n, _)| n == "@");
+    let held = given.and_then(|(_, v)| v.strip_prefix(ARRAY))?;
+    Some(match held.is_empty() {
+        true => Vec::new(),
+        false => held.split(ELEMENT).map(String::from).collect(),
+    })
+}
+
 /// Elements as a binding holds them.
-fn array_value(items: &[String]) -> String {
+pub(crate) fn array_value(items: &[String]) -> String {
     let mut s = String::from(ARRAY);
     s.push_str(&items.join(&ELEMENT.to_string()));
     s
@@ -2666,9 +2919,16 @@ fn redirection(w: &str) -> Option<&str> {
 
 /// Whether `text` holds an expansion of `name`: `$S`, `${S:-x}`, `${#S}`; for
 /// `@`, what `set --` gives, one of any of the shell's arguments. A `~` is
-/// one of `HOME`.
+/// one of `HOME`, and a `cd` asks for the names it goes by.
 pub(crate) fn reads(text: &str, name: &str) -> bool {
-    if name == "HOME" && text.contains('~') {
+    let asks = match name {
+        "HOME" => ["~", "cd"].as_slice(),
+        "CDPATH" => &["cd"],
+        "PWD" => &["~+", "cd"],
+        "OLDPWD" => &["~-", "cd"],
+        _ => &[],
+    };
+    if asks.iter().any(|a| text.contains(a)) {
         return true;
     }
     text.match_indices('$').any(|(at, _)| {
@@ -2708,7 +2968,7 @@ fn names_in(text: &str) -> Vec<String> {
 
 /// A word of the line as the shell splits it, quotes kept: at blank space
 /// outside quotes, a `$( … )`, a `${ … }` and an array's `( … )`. `None` for
-/// a word that holds a substitution, which only the running shell reads.
+/// one that does not end on the line.
 fn raw_words(text: &str) -> Option<Vec<String>> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
@@ -2718,6 +2978,12 @@ fn raw_words(text: &str) -> Option<Vec<String>> {
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
+        if c == '$' && chars.get(i + 1) == Some(&'(') && quote != Some('\'') {
+            let end = crate::scan::substitution_end(&chars, i + 2)?;
+            cur.extend(&chars[i..=end]);
+            i = end + 1;
+            continue;
+        }
         match quote {
             Some(q) if c == q => {
                 quote = None;
@@ -2743,8 +3009,15 @@ fn raw_words(text: &str) -> Option<Vec<String>> {
                         i += 1;
                     }
                 }
-                '`' => return None,
-                '$' if chars.get(i + 1) == Some(&'(') => return None,
+                '`' => {
+                    let end = crate::scan::past(&chars, i);
+                    if end - i < 2 || chars[end - 1] != '`' {
+                        return None;
+                    }
+                    cur.extend(&chars[i..end]);
+                    i = end;
+                    continue;
+                }
                 '(' | '{' => {
                     depth += 1;
                     cur.push(c);
@@ -2777,11 +3050,12 @@ fn raw_words(text: &str) -> Option<Vec<String>> {
 /// quotes read, and nothing left but characters with no meaning to the walk
 /// and the names of variables the gate does not know. A value computed from
 /// words the gate reads, with a form it does not compute, is `UNREAD`.
-fn held_value(raw: &str, bindings: &[(String, String)]) -> Option<String> {
-    if raw.contains('`') || raw.contains("$(") {
+fn held_value(name: &str, raw: &str, bindings: &[(String, String)]) -> Option<String> {
+    let (e, unprinted) = expand_as(raw, bindings, Substitutions::Named(name), false);
+    let unset = crate::shell::current_reading() == crate::shell::Reading::Unset;
+    if unprinted && (unset || unquoted_name(&e.text) == name) {
         return None;
     }
-    let e = expand(raw, bindings);
     if e.uncomputed.is_some() {
         return Some(UNREAD.to_string());
     }
@@ -2810,30 +3084,48 @@ fn held_value(raw: &str, bindings: &[(String, String)]) -> Option<String> {
     if quote.is_some() {
         return None;
     }
-    let chars: Vec<char> = out.chars().collect();
-    for (k, c) in chars.iter().enumerate() {
-        if c.is_whitespace()
+    holdable(&out, bindings).then_some(out)
+}
+
+/// Whether the walk can read a value back in place of the name that holds
+/// it, its quotes read (`assignments`).
+pub(crate) fn holdable(value: &str, bindings: &[(String, String)]) -> bool {
+    // The folder the line runs in is one name whatever its characters are.
+    let folders = [crate::folders::AT, "PWD", "OLDPWD"];
+    let mut folders = bindings
+        .iter()
+        .filter(|(n, _)| folders.contains(&n.as_str()));
+    let own = folders.find_map(|(_, v)| value.strip_prefix(v.as_str()));
+    let chars: Vec<char> = own.unwrap_or(value).chars().collect();
+    chars.iter().enumerate().all(|(k, c)| {
+        if *c == '$' {
+            // Only the name of a variable, `$X` and `${X}`, with what stands
+            // in for one that is not set (`${X:-dist}`), and `$$`.
+            let rest: String = chars[k + 1..].iter().collect();
+            let braced = || {
+                let (inner, _) = rest.strip_prefix('{')?.split_once('}')?;
+                let named = |c: char| c.is_ascii_alphanumeric() || c == '_';
+                let otherwise = inner.trim_start_matches(named);
+                let known = |op: &str| otherwise.strip_prefix(op).is_some_and(|w| !w.contains('$'));
+                Some(otherwise.is_empty() || known(":-") || known("-"))
+            };
+            return rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                || k > 0 && chars[k - 1] == '$'
+                || rest.starts_with('$')
+                || braced() == Some(true);
+        }
+        !(c.is_whitespace()
             || matches!(
                 c,
                 ';' | '&' | '|' | '<' | '>' | '(' | ')' | '*' | '?' | '[' | '\'' | '"'
-            )
-        {
-            return None;
-        }
-        if *c == '$' {
-            // Only the name of a variable: `$X`, `${X}`.
-            let rest: String = chars[k + 1..].iter().collect();
-            let named = rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                || rest
-                    .strip_prefix('{')
-                    .and_then(|r| r.split_once('}'))
-                    .is_some_and(|(n, _)| is_name(n));
-            if !named {
-                return None;
-            }
-        }
-    }
-    Some(out)
+            ))
+    })
+}
+
+/// The name a text is, where it is `${NAME}` and nothing else.
+fn unquoted_name(text: &str) -> &str {
+    let bare = text.trim_matches('"').strip_prefix("${");
+    bare.and_then(|t| t.strip_suffix('}')).unwrap_or("")
 }
 
 /// A `printf` format's text, its quotes read and its escapes put in; `None`

@@ -875,8 +875,10 @@ mod tests {
                 // scratch project, and removes it when the demo ends (its
                 // test checks that nothing is left behind); `child.rs` has a
                 // file that is off the disk before anything is written to it.
+                // And `folders.rs` says where `mktemp` makes its own, and
+                // makes nothing there.
                 let named = |name: &str| path.file_name() == Some(std::ffi::OsStr::new(name));
-                if ["testutil.rs", "demo.rs", "child.rs"]
+                if ["testutil.rs", "demo.rs", "child.rs", "folders.rs"]
                     .iter()
                     .any(|n| named(n))
                     || path.extension() != Some(std::ffi::OsStr::new("rs"))

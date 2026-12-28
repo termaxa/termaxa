@@ -80,6 +80,55 @@ pub struct EvalContext {
     /// it in its pipeline printed (`curl … | tar -xz`): an archive read
     /// from it holds whatever the server sends (`unpacked_for_rules`).
     pub downloaded: bool,
+    /// What the line has linked, copied or moved before this command
+    /// (`placed_by`).
+    pub placed: Vec<Placed>,
+    /// Whether `cwd_known` is false for a `cd` that cannot be read (`cd
+    /// "$X"`), and not for one that may not have been made.
+    pub unread_cd: bool,
+}
+
+/// A place a command on the line fills, and the one that holds now what is
+/// there by then: `ln -s ~/x l` makes `l` what `~/x` is, and after `mv a b`
+/// what is in `b` is what was in `a`, its links among it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placed {
+    pub at: PathBuf,
+    pub is: PathBuf,
+    /// A link, so that what is written at the one is written at the other.
+    /// Of a copy only the links in it do that.
+    pub link: bool,
+}
+
+impl Placed {
+    /// What `path` is now, if it is at this place or below it, and where
+    /// what is written to it goes by then, if that is somewhere else. A link
+    /// that is moved or copied leads from where it is then.
+    fn is_now(&self, path: &std::path::Path) -> Option<(PathBuf, Option<PathBuf>)> {
+        let rest = path.strip_prefix(&self.at).ok()?;
+        let below = |p: PathBuf, rest: &std::path::Path| match rest.as_os_str().is_empty() {
+            true => p,
+            false => p.join(rest),
+        };
+        let there = below(self.is.clone(), rest);
+        if self.link {
+            return Some((there.clone(), Some(there)));
+        }
+        let (mut now, mut then) = (self.is.clone(), self.at.clone());
+        let mut parts = rest.components();
+        loop {
+            if let Ok(to) = std::fs::read_link(&now) {
+                let from = then.parent().unwrap_or(&then);
+                let leads = below(from.join(to), parts.as_path());
+                return Some((there, Some(delete::normalise(leads))));
+            }
+            let Some(part) = parts.next() else {
+                return Some((there, None));
+            };
+            now.push(part);
+            then.push(part);
+        }
+    }
 }
 
 impl EvalContext {
@@ -94,6 +143,8 @@ impl EvalContext {
             moved: false,
             git_env: Vec::new(),
             downloaded: false,
+            placed: Vec::new(),
+            unread_cd: false,
         }
     }
 
@@ -110,6 +161,8 @@ impl EvalContext {
             moved: false,
             git_env: Vec::new(),
             downloaded: false,
+            placed: Vec::new(),
+            unread_cd: false,
         }
     }
 
@@ -131,6 +184,8 @@ impl EvalContext {
             moved: false,
             git_env: Vec::new(),
             downloaded: false,
+            placed: Vec::new(),
+            unread_cd: false,
         }
     }
 
@@ -143,20 +198,13 @@ impl EvalContext {
             Some(d) if self.cwd_known => Self {
                 moved: self.moved || d != self.cwd,
                 cwd: d,
-                root: self.root.clone(),
-                cwd_known: true,
                 cwd_end: Vec::new(),
-                git_env: self.git_env.clone(),
-                downloaded: self.downloaded,
+                ..self.clone()
             },
             _ => Self {
-                cwd: self.cwd.clone(),
-                root: self.root.clone(),
                 cwd_known: false,
                 cwd_end: end.unwrap_or_default(),
-                moved: self.moved,
-                git_env: self.git_env.clone(),
-                downloaded: self.downloaded,
+                ..self.clone()
             },
         }
     }
@@ -166,6 +214,95 @@ impl EvalContext {
     pub fn with_downloaded(mut self, downloaded: bool) -> Self {
         self.downloaded = downloaded;
         self
+    }
+
+    /// This context with what the line has put somewhere before.
+    pub fn with_placed(mut self, placed: &[Placed]) -> Self {
+        self.placed = placed.to_vec();
+        self
+    }
+
+    /// Each place `path` leads to by the time this command runs, through what
+    /// the line put on its way.
+    pub fn by_then(&self, path: &std::path::Path) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = Vec::new();
+        let mut seen: Vec<PathBuf> = vec![path.to_path_buf()];
+        let mut next = 0;
+        while let Some(path) = seen.get(next).cloned().filter(|_| seen.len() < 32) {
+            next += 1;
+            for (there, leads) in self.placed.iter().filter_map(|p| p.is_now(&path)) {
+                let real = leads.as_deref().map(delete::real_path);
+                out.extend(real.filter(|l| !out.contains(l)));
+                for more in std::iter::once(there).chain(leads) {
+                    if !seen.contains(&more) {
+                        seen.push(more);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Where the system finds `raw` by the time this command runs, where a
+    /// `..` in it stands behind a link (`delete::behind_links`).
+    pub fn behind_links(&self, raw: &str) -> Option<PathBuf> {
+        delete::behind_links(raw, &self.cwd, &|p| {
+            self.by_then(p)
+                .pop()
+                .unwrap_or_else(|| delete::real_path(p))
+        })
+    }
+
+    /// `command` with each path in it that leads through a link the line made,
+    /// or back out of one (`l/..`), spelled as the place it leads to: `cp -r
+    /// src/. l/` after `ln -s ~ l` is `cp -r src/. ~/`, and is judged as that
+    /// as well. `None` where none does.
+    pub fn by_its_places(&self, command: &str) -> Option<String> {
+        if !self.cwd_known || self.placed.is_empty() && !command.contains("..") {
+            return None;
+        }
+        let place = |word: &str| -> Option<String> {
+            let leads = self.behind_links(word).or_else(|| {
+                let path = delete::resolve_path_in(word, &self.cwd);
+                self.by_then(&path).pop()
+            })?;
+            let end = if word.ends_with(['/', '\\']) { "/" } else { "" };
+            Some(format!("{}{end}", leads.to_str()?))
+        };
+        let words = delete::tokenize_words(command);
+        let (_, head) = delete::resolve_head(&words)?;
+        let mut led = false;
+        let mut out: Vec<String> = Vec::new();
+        for (k, word) in words.into_iter().enumerate() {
+            let (option, path) = match word.split_once('=') {
+                Some((option, path)) if word.starts_with('-') => (Some(option), path),
+                _ => (None, word.as_str()),
+            };
+            let named = k > head && !path.starts_with('-') && !has_unexpanded_var(path);
+            let leads = named.then_some(path).and_then(place);
+            led |= leads.is_some();
+            let word = match (option, leads) {
+                (Some(option), Some(place)) => format!("{option}={place}"),
+                (None, Some(place)) => place,
+                (_, None) => word,
+            };
+            // What the shell opens stays open to it.
+            out.push(match word.contains(['$', '*', '?', '[']) {
+                true => word,
+                false => crate::shell::quote_words(&[word]),
+            });
+        }
+        led.then(|| out.join(" "))
+    }
+
+    /// Where a line that is read here starts, where that is known.
+    pub fn start(&self) -> Option<&std::path::Path> {
+        self.cwd_known.then_some(self.cwd.as_path())
+    }
+
+    /// The commands of a line that runs here (`shell::split_segments_deep`).
+    pub fn split(&self, line: &str) -> Vec<crate::shell::Segment> {
+        crate::shell::split_segments_from(line, self.start())
     }
 
     /// This context with what earlier segments of the line point git at.
@@ -178,7 +315,10 @@ impl EvalContext {
     /// before it on the line left the shell (`Segment::run_dir`). A redirect
     /// target resolves here.
     pub fn for_segment(&self, seg: &crate::shell::Segment) -> Self {
-        self.in_dir(seg.run_dir(&self.cwd), seg.run_dir_end(self.start_end()))
+        Self {
+            unread_cd: self.unread_cd || seg.dir.is_unread(&self.cwd),
+            ..self.in_dir(seg.run_dir(&self.cwd), seg.run_dir_end(self.start_end()))
+        }
     }
 
     /// Where a segment's own operands resolve: `for_segment`, then git's
@@ -230,6 +370,12 @@ pub enum SensitiveShape {
     /// rm -r build`). Like a variable, it makes the target unresolvable:
     /// the directory it is relative to is not known until the shell runs.
     UnknownDirectory,
+    /// A path in a folder the system names by a number, one that a program
+    /// has open or that another one is in (`/dev/fd/3/x`, `/proc/$$/cwd/x`).
+    OpenFolder,
+    /// A path that starts with what a command prints (`$(cat dir)/x`), where
+    /// the gate does not know what that is (`folders::printed`).
+    Printed,
     /// A commit, a stash or a patch git is told to bring into the tree,
     /// named by a variable or a substitution (`git checkout "$B"`, `git
     /// reset --hard $(…)`): what it changes is not known until the shell
@@ -249,6 +395,10 @@ impl SensitiveShape {
             SensitiveShape::UnknownDirectory => {
                 "is relative to a directory an earlier `cd` moved to, which the gate cannot read"
             }
+            SensitiveShape::OpenFolder => {
+                "is in a folder the system names by a number, which the gate cannot read"
+            }
+            SensitiveShape::Printed => "starts with what a command prints",
             SensitiveShape::UnreadCommit => {
                 "names what git brings into the tree, which the gate cannot read before the \
                  shell runs"
@@ -390,11 +540,125 @@ pub struct ResolvedTarget {
     pub shown_as: Option<String>,
 }
 
+/// What can be read of where a target is (`ResolvedTarget::read_in_part`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    /// The folder it is in or below, as far as that is known.
+    pub within: PathBuf,
+    /// Its folders and its name, as a path rule's pattern spells them: a `*`
+    /// alone for any number of them, one in a name for any part of it.
+    pub parts: Vec<String>,
+}
+
+impl Place {
+    fn of(spelled: &str) -> Place {
+        let mut within: Vec<&str> = Vec::new();
+        let mut parts: Vec<String> = Vec::new();
+        for part in spelled.split(['/', '\\']) {
+            let known = !parts.iter().any(|p| p.contains('*'));
+            match part {
+                "" | "." => {}
+                // Out of what is not known is not known.
+                ".." if known => {
+                    within.pop();
+                    parts.pop();
+                }
+                ".." => {}
+                _ => {
+                    if known && !part.contains('*') {
+                        within.push(part);
+                    }
+                    // What a name starts with may hold folders too.
+                    if part.starts_with('*') && part != "*" {
+                        parts.push("*".to_string());
+                    }
+                    parts.push(part.to_ascii_lowercase());
+                }
+            }
+        }
+        let root = if spelled.starts_with(['/', '\\']) {
+            "/"
+        } else {
+            ""
+        };
+        Place {
+            within: PathBuf::from(format!("{root}{}", within.join("/"))),
+            parts,
+        }
+    }
+}
+
 impl ResolvedTarget {
     /// Did resolution complete? `false` means the gate does not know what path
     /// this is, which is a different situation from knowing it is dangerous.
     pub fn is_unresolved(&self) -> bool {
         self.resolved.is_none()
+    }
+
+    /// Where this is as far as it can be read, for one of which not all can:
+    /// its folders and its name, `*` for what a variable or a command holds,
+    /// which may be several of them. `None` where all of it is known, where
+    /// what is not known is one of two places the line itself names (`cd x;
+    /// …`, with no `x` there), and for the system's own folder for what may
+    /// go (`$TMPDIR/x`).
+    pub fn read_in_part(&self, ctx: &EvalContext) -> Option<Place> {
+        let text = self.as_written.as_str();
+        let below_home = crate::policy::home_variable_rest(text);
+        let own = below_home.unwrap_or(text);
+        let whole = delete::is_dir_independent(text) || below_home.is_some();
+        let unread = has_unexpanded_var(own) || own.contains("$(") || own.contains('`');
+        let nowhere = self.shapes.contains(&SensitiveShape::OpenFolder)
+            || text.starts_with('(')
+            || !whole && (ctx.unread_cd || text.starts_with('~'));
+        if !unread && !nowhere {
+            return None;
+        }
+        if let Some(name) = own.strip_prefix(['$', '%']) {
+            let inner = name.strip_prefix('{');
+            let name = inner.unwrap_or(name);
+            let name = name.strip_prefix("env:").unwrap_or(name);
+            let name: String = name
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            let behind = inner.map_or("", |i| i.trim_start_matches("env:"));
+            let behind = behind.get(name.len()..).unwrap_or_default();
+            let word = [":-", "-", ":=", "="]
+                .iter()
+                .find_map(|op| behind.strip_prefix(op));
+            // `${X:-out}/a`, where nothing gives `X` a value.
+            let instead = word.is_some_and(|word| !word.contains(['$', '`']));
+            // The harness may give the shell one of its own.
+            let temporary = matches!(name.as_str(), "TMPDIR" | "TMP" | "TEMP");
+            if temporary || instead && crate::folders::exact_var(&name).is_none() {
+                return None;
+            }
+        }
+        // PowerShell opens an expression where a file is named.
+        let own = if text.starts_with('(') { "*" } else { own };
+        let own = unknown_as_any(own);
+        let known = |dir: &std::path::Path| dir.display().to_string();
+        let spelled = match below_home {
+            Some(_) => format!("{}/{own}", known(&delete::home_dir()?)),
+            None if self.shapes.contains(&SensitiveShape::OpenFolder) => {
+                format!("*/{}", self.end.clone().unwrap_or_default().join("/"))
+            }
+            None if nowhere => match own.strip_prefix('~') {
+                Some(rest) => {
+                    let rest = rest.split_once(['/', '\\']).map_or("", |(_, rest)| rest);
+                    format!("*/{rest}")
+                }
+                None => format!("*/{}/{own}", ctx.cwd_end.join("/")),
+            },
+            None if own.starts_with('*') => own,
+            None if whole => match own.strip_prefix('~') {
+                Some(rest) => format!("{}/{rest}", known(&delete::home_dir()?)),
+                None => own,
+            },
+            None if !ctx.cwd_known => return None,
+            None => format!("{}/{own}", known(&ctx.cwd)),
+        };
+        Some(Place::of(&spelled))
     }
 
     /// Used by tests asserting on a specific shape. Production reads the
@@ -444,13 +708,13 @@ impl ResolvedTarget {
 /// read. That is the same mistake as matching a path rule against a
 /// command's source, which shipped once already.
 pub fn command_targets(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
-    targets_of(crate::shell::split_segments_deep(segment), ctx)
+    targets_of(ctx.split(segment), ctx)
 }
 
 /// What a line writes at the places its words name, for the preview: its
 /// `command_targets` that are written, and what `written_by_operand` adds.
 pub fn overwritten(command: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
-    let segments = crate::shell::split_segments_deep(command);
+    let segments = ctx.split(command);
     let more: Vec<ResolvedTarget> = segments
         .iter()
         .filter(|s| !s.body_line && !s.elsewhere)
@@ -472,7 +736,7 @@ pub fn overwritten(command: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
 /// (`mirror_onto`) where the place is not known: a variable, or a relative
 /// path after a `cd` the gate cannot follow.
 pub fn mirrored_onto_unknown(command: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
-    crate::shell::split_segments_deep(command)
+    ctx.split(command)
         .iter()
         .filter(|s| !s.body_line && !s.elsewhere)
         .filter_map(|seg| mirror_unknown(seg, &ctx.for_operands(seg)))
@@ -597,7 +861,7 @@ pub fn written_by_operand(seg: &crate::shell::Segment, ctx: &EvalContext) -> Vec
 /// `$(…)`, a function's body, a wrapper's string): each of those is a
 /// segment of its own, judged with its own rules (`command_contents`).
 fn own_targets(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
-    let mut segs = crate::shell::split_segments_deep(segment);
+    let mut segs = ctx.split(segment);
     segs.truncate(1);
     targets_of(segs, ctx)
 }
@@ -907,6 +1171,16 @@ fn through_links<'a>(
             }
             _ => delete::real_path(p),
         };
+        // And what the line itself puts on its way.
+        for there in ctx.by_then(p) {
+            let shown = format!("{} -> {}", t.as_written, there.display());
+            out.push(alias(t, there, shown));
+        }
+        // And where a `..` behind a link leads.
+        if let Some(there) = ctx.behind_links(&t.as_written) {
+            let shown = format!("{} -> {}", t.as_written, there.display());
+            out.push(alias(t, there, shown));
+        }
         if on_the_way {
             out.push(alias(
                 t,
@@ -940,6 +1214,182 @@ fn through_links<'a>(
         }
     }
     out
+}
+
+/// What a command puts in a place of its own that may lead somewhere else:
+/// a link, or a folder with links in it. `ln -s ~ h; echo x >> h/.npmrc`
+/// writes `~/.npmrc`, and there is no `h` yet when the line is read.
+pub fn placed_by(seg: &crate::shell::Segment, ctx: &EvalContext) -> Vec<Placed> {
+    if seg.body_line || seg.elsewhere || !ctx.cwd_known {
+        return Vec::new();
+    }
+    let words = delete::tokenize_words(seg.command());
+    let Some((head, at)) = delete::resolve_head(&words) else {
+        return Vec::new();
+    };
+    let Some(put) = Put::by(&head, &words[at + 1..]) else {
+        return Vec::new();
+    };
+    // The home's variable is the home; another one may be anywhere.
+    let known = |w: &String| -> Option<String> {
+        let w = match crate::policy::home_variable_rest(w) {
+            Some(rest) => format!("~{rest}"),
+            None => w.clone(),
+        };
+        (!has_unexpanded_var(&w) && !w.contains(['`', '*', '?', '[', '{'])).then_some(w)
+    };
+    let Some(to) = known(&put.to) else {
+        return Vec::new();
+    };
+    let there = delete::resolve_path_in(&to, &ctx.cwd);
+    let mut out: Vec<Placed> = Vec::new();
+    for from in put.from.iter().filter_map(known).take(64) {
+        // The name the shell gives it: of `~` that of the home.
+        let named = delete::resolve_path_in(&from, &ctx.cwd);
+        let contents = head == "rsync" && from.ends_with('/');
+        // Into the folder, or under its own name where there is none.
+        let within = named
+            .file_name()
+            .filter(|_| !contents && !put.stands_there)
+            .map(|n| there.join(n));
+        // Or in its stead, whatever is there now: `ln -sfn x l`, and `rm -r l;
+        // ln -s x l`. Not what is written as a folder.
+        let itself = contents || put.stands_there || !there.is_dir() || !to.ends_with('/');
+        let itself = itself.then(|| there.clone());
+        for at in within.into_iter().chain(itself) {
+            let beside = at.parent().unwrap_or(&at).to_path_buf();
+            let is = match put.as_written {
+                true => delete::resolve_path_in(&from, &beside),
+                false => named.clone(),
+            };
+            if is != at {
+                out.push(Placed {
+                    at,
+                    is,
+                    link: put.links,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// What a command puts where, as its words say it.
+struct Put {
+    from: Vec<String>,
+    to: String,
+    /// It makes links, and no copies.
+    links: bool,
+    /// The link says what the word says, which is read from where it stands.
+    as_written: bool,
+    /// `to` is the place itself, and never a folder to put it in.
+    stands_there: bool,
+}
+
+impl Put {
+    /// `None` for a command that puts nothing somewhere, or no link and
+    /// nothing with links in it.
+    fn by(head: &str, args: &[String]) -> Option<Put> {
+        match head {
+            "ln" | "link" | "cp" | "mv" | "rsync" => Put::unix(head, args),
+            // A folder shown in a second place, which is what a link is.
+            "mount" => {
+                let said = args.join(" ");
+                let bound = args
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "--bind" | "--rbind" | "-B" | "-R"))
+                    || said.contains("-o") && said.contains("bind");
+                let named = |a: &&String| !a.starts_with('-') && !a.contains("bind");
+                let named: Vec<&String> = args.iter().filter(named).collect();
+                match named.as_slice() {
+                    [from, to] if bound => Some(Put::link(from, to)),
+                    _ => None,
+                }
+            }
+            // `mklink /D link target`.
+            "mklink" => {
+                let named: Vec<&String> = args.iter().filter(|a| !a.starts_with('/')).collect();
+                match named.as_slice() {
+                    [link, target] => Some(Put::link(target, link)),
+                    _ => None,
+                }
+            }
+            "new-item" | "ni" => {
+                let value = |names: &[&str]| {
+                    let of = |a: &String| names.contains(&a.to_ascii_lowercase().as_str());
+                    args.iter().position(of).and_then(|at| args.get(at + 1))
+                };
+                let kind = value(&["-itemtype", "-type"])?.to_ascii_lowercase();
+                let links = matches!(kind.as_str(), "symboliclink" | "junction" | "hardlink");
+                let at = value(&["-path", "-name"]).or(args.first())?;
+                links.then(|| Some(Put::link(value(&["-target", "-value"])?, at)))?
+            }
+            _ => None,
+        }
+    }
+
+    fn link(from: &str, to: &str) -> Put {
+        Put {
+            from: vec![from.to_string()],
+            to: to.to_string(),
+            links: true,
+            as_written: false,
+            stands_there: true,
+        }
+    }
+
+    fn unix(head: &str, args: &[String]) -> Option<Put> {
+        let mut links = matches!(head, "ln" | "link");
+        let mut folder: Option<String> = None;
+        let mut from: Vec<String> = Vec::new();
+        let (mut symbolic, mut relative, mut keeps) = (false, false, head != "cp");
+        let mut stands_there = false;
+        let mut args = args.iter();
+        while let Some(w) = args.next() {
+            if let Some(long) = w.strip_prefix("--") {
+                symbolic |= long == "symbolic";
+                relative |= long == "relative";
+                links |= head == "cp" && matches!(long, "symbolic-link" | "link");
+                keeps |= ["recursive", "archive", "no-dereference"].contains(&long)
+                    || long.starts_with("preserve");
+                stands_there |= long == "no-target-directory";
+                match long.strip_prefix("target-directory") {
+                    Some("") => folder = args.next().cloned(),
+                    Some(rest) => folder = rest.strip_prefix('=').map(str::to_string),
+                    None => {}
+                }
+            } else if let Some(letters) = w.strip_prefix('-').filter(|l| !l.is_empty()) {
+                symbolic |= letters.contains('s');
+                relative |= letters.contains('r');
+                links |= head == "cp" && letters.contains(['s', 'l']);
+                keeps |= letters.contains(['r', 'R', 'a', 'd', 'P']);
+                stands_there |= letters.contains('T') && head != "rsync";
+                if letters.ends_with('t') && head != "rsync" {
+                    folder = args.next().cloned();
+                } else if letters.ends_with('S') && head != "rsync" {
+                    args.next();
+                }
+            } else {
+                from.push(w.clone());
+            }
+        }
+        if !keeps && !links {
+            return None;
+        }
+        let to = match folder {
+            Some(folder) => folder,
+            None if from.len() > 1 => from.pop()?,
+            None if links => ".".to_string(),
+            None => return None,
+        };
+        Some(Put {
+            from,
+            to,
+            links,
+            as_written: head == "ln" && symbolic && !relative,
+            stands_there,
+        })
+    }
 }
 
 /// Each file or directory the floor names that is a link, or lies under one
@@ -1314,10 +1764,7 @@ fn tree_contents(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
     let mut budget = delete::WalkBudget::new();
     // What earlier segments point git at (`export GIT_DIR=…`).
     let mut carried: Vec<(String, String)> = ctx.git_env.clone();
-    for seg in crate::shell::split_segments_deep(segment)
-        .into_iter()
-        .filter(|s| !s.elsewhere)
-    {
+    for seg in ctx.split(segment).into_iter().filter(|s| !s.elsewhere) {
         let ctx = ctx.for_operands(&seg);
         carried.extend(crate::gitread::carried(seg.command()));
         for t in delete::segment_targets(&seg) {
@@ -4030,7 +4477,7 @@ impl Replacement {
 /// every destination, wherever it is. A destination that does not exist
 /// yet is being created, and nothing is written over there.
 pub fn replacements(command: &str, ctx: &EvalContext) -> Vec<Replacement> {
-    crate::shell::split_segments_deep(command)
+    ctx.split(command)
         .iter()
         .filter(|s| !s.body_line && !s.elsewhere)
         .flat_map(|seg| segment_replacements(seg, &ctx.for_operands(seg)))
@@ -4955,7 +5402,7 @@ fn unpacked_for_rules(ex: &Extract, ctx: &EvalContext, out: &mut Vec<ResolvedTar
 /// because what writes cannot all be listed.
 fn unread_writes(segment: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
     let mut out = Vec::new();
-    let mut segs = crate::shell::split_segments_deep(segment);
+    let mut segs = ctx.split(segment);
     segs.truncate(1);
     for seg in segs.into_iter().filter(|s| !s.elsewhere) {
         let tokens = crate::delete::tokenize_words(seg.command());
@@ -7751,12 +8198,32 @@ pub fn target(raw: &str, role: TargetRole, ctx: &EvalContext) -> ResolvedTarget 
         // `.env` wherever `$PWD` is, and a path rule matching at any depth
         // names that end. `$X/policy.yaml` ends in a name no rule has, and
         // stays the documented limit.
-        let end = delete::readable_end_of(&as_written).filter(|e| !e.is_empty());
+        // And `$PWD` is where the shell is, of which the end may be known.
+        let own = ["$PWD/", "${PWD}/", "~+/"];
+        let own = own.iter().find_map(|name| as_written.strip_prefix(name));
+        let end = match own.filter(|_| !ctx.cwd_known) {
+            Some(rest) => Some(delete::join_end(&ctx.cwd_end, rest)),
+            None => delete::readable_end_of(&as_written),
+        }
+        .filter(|e| !e.is_empty());
         return ResolvedTarget {
             role,
             as_written,
             resolved: None,
             end,
+            shapes,
+            appends: false,
+            shown_as: None,
+        };
+    }
+
+    if let Some(rest) = in_an_open_folder(&as_written) {
+        shapes.push(SensitiveShape::OpenFolder);
+        return ResolvedTarget {
+            role,
+            resolved: None,
+            end: Some(delete::join_end(&[], rest)).filter(|e| !e.is_empty()),
+            as_written,
             shapes,
             appends: false,
             shown_as: None,
@@ -7803,15 +8270,39 @@ pub fn target(raw: &str, role: TargetRole, ctx: &EvalContext) -> ResolvedTarget 
         shapes.push(SensitiveShape::ProtectedName);
     }
 
+    // The folder may be any: this one stands for it.
+    let printed = as_written.starts_with("$(") || as_written.starts_with('`');
+    let end = delete::readable_end_of(&as_written).filter(|e| printed && !e.is_empty());
+    shapes.extend(printed.then_some(SensitiveShape::Printed));
     ResolvedTarget {
         role,
         as_written,
         resolved: Some(resolved),
-        end: None,
+        end,
         shapes,
         appends: false,
         shown_as: None,
     }
+}
+
+/// What stands behind the name the system has for a folder that a program
+/// has open, or that another one is in: `x` of `/dev/fd/3/x` and of
+/// `/proc/$$/cwd/x`. Which folder that is, the gate does not know.
+fn in_an_open_folder(path: &str) -> Option<&str> {
+    let behind = |rest: &'_ str| rest.split_once('/').map(|(_, rest)| rest.len());
+    let rest = match path.strip_prefix("/dev/fd/") {
+        Some(rest) => behind(rest)?,
+        None => {
+            let (who, rest) = path.strip_prefix("/proc/")?.split_once('/')?;
+            let own = matches!(who, "self" | "thread-self");
+            match rest.split_once('/')? {
+                ("fd", rest) => behind(rest)?,
+                ("cwd" | "root", rest) if !own => rest.len(),
+                _ => return None,
+            }
+        }
+    };
+    Some(&path[path.len() - rest..]).filter(|rest| !rest.is_empty())
 }
 
 /// Does this target's path depend on a shell variable?
