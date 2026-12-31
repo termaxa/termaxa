@@ -8,9 +8,22 @@ Termaxa is a safety tool, so it owes you an honest account of what it does and d
 
 This is the common, real, daily failure mode. It is the one Termaxa addresses well.
 
+## What it promises, and against whom
+
+Termaxa makes three kinds of promise, and each holds against a different agent. Containment, the fourth thing people ask of a tool like this, is a sandbox's job.
+
+| | The promise | Holds against | Where |
+|---|---|---|---|
+| **The reader** | Each command is judged by what it would do: refused, asked about or let through, and what the gate can tell it loses is copied first where a copy can hold it | an agent making an ordinary mistake | every mode |
+| **Termaxa's own work** | A preview says what the command would do, a copy holds what it says it holds, and `termaxa rollback` puts back what it says | anyone, whoever wrote the line | every mode |
+| **The grade you run** | The agent's domain can do no more than its grade leaves open | an agent that is trying | the four grades below: hook, hook + modes, wrapped, supervised |
+| **Containment** | Nothing from Termaxa: what a program does outside what it may touch is a sandbox's to stop | not Termaxa's | a sandbox, a container, a VM |
+
+What a grade leaves open can be a lot: under the default hook grade it includes every execution path the hook does not see (*Four grades, and what each one leaves open*, below). An agent steered by text it read, such as a README, an issue or a tool's output, counts here as an agent that is trying. The reader does not stop it; the grade you run and a sandbox are what limit it.
+
 ## What Termaxa is NOT
 
-**It is not a sandbox, and not a defense against a malicious or adversarial agent.**
+**It is not a sandbox, and its reader is not a defense against a malicious or adversarial agent.** Against such an agent it promises only what its grade's row says.
 
 Termaxa works by *cooperative interception*: it sees commands that flow through the agent's hooks (Claude Code `PreToolUse`/`PostToolUse` on `Bash|PowerShell` and the write tools, on `Bash` alone until v0.26.0, so a command run through Claude Code's PowerShell tool reached no hook ([GHSA-2xr2-fc34-j5c5](https://github.com/termaxa/termaxa/security/advisories/GHSA-2xr2-fc34-j5c5)); Codex `PreToolUse`/`PostToolUse` on `Bash|apply_patch`, deny only; Cursor `beforeShellExecution`/`afterShellExecution` and, on 3.11+, `preToolUse`/`postToolUse` on `Write|Delete`; Copilot CLI's `.github/hooks`), through the shims `termaxa wrap` puts in front of a harness, or that you run via `termaxa run --`. That covers the normal path an agent takes. It does **not** cover:
 
@@ -19,7 +32,7 @@ Termaxa works by *cooperative interception*: it sees commands that flow through 
 - **An agent's own native file/edit tools, where no path rule names the file.** Since v0.19 a `Write`/`Edit`/`Delete` and a patch's file headers are judged by their target against the `match_path` rules, with insurance and a receipt when one fires; a file no rule names gets no decision, and the policy default does not apply. Observed in live testing before that: a Cursor agent, blocked on shell deletes, switched to its built-in file-delete tool and removed ~20 files that never passed through the shell hook. Every harness's write payloads are now captured and read (`docs/dialects.md`); Cursor's `Delete` passed through by default until v0.19.2.
 - Anything on a machine where the hook isn't installed.
 
-If your threat model includes an agent *actively trying to evade you*, you need OS-level isolation — containers, seccomp, VMs, restricted credentials. Termaxa is complementary to those, not a replacement. **Run both.** Termaxa is the windshield; a sandbox is the seatbelt.
+If your threat model includes an agent *actively trying to evade you*, you need OS-level isolation — containers, seccomp, VMs, restricted credentials. Termaxa is complementary to those, not a replacement. **Run both.** Termaxa is the windshield; a sandbox is the seatbelt. Paired, they cover each other: a sandbox limits where a command can reach, and Termaxa judges what it does there, copies it first and can put it back.
 
 **Termaxa is an enforcement and recovery layer, not an isolation layer.** It can decide what an intercepted action should do, explain the consequence before it happens, preserve recoverability, and record what happened. It does not make an untrusted agent unable to act outside the interception boundary. Everything below follows from that sentence.
 
@@ -27,7 +40,7 @@ Supervised mode (v0.17) does not change it. It moves *who decides and who holds 
 
 ### Where the line is, and what it costs
 
-The distinction is **intent to evade**, not degree of misbehaviour.
+For the reader, the distinction is **intent to evade**, not degree of misbehaviour.
 
 Termaxa is built for an agent that is erring or misbehaving but still doing what it appears to be doing — running the command it says it is running, through the shell, in the open. An agent that is *trying* to get past the gate has execution paths the hook cannot see, and no amount of rule-writing closes them.
 
@@ -54,11 +67,21 @@ restored the file.
 That is the erring-agent case the tool is built for, and it is also why `deny`
 and insurance carry the weight rather than `ask`.
 
-**The decision rule this gives us**, and the one we apply to every bypass report:
+### The decision rules
+
+Each promise above has its own rule, and we apply the one that fits to every report.
+
+**The reader:**
 
 > Would a cooperative agent, making an ordinary mistake, hit this?
 
-If yes, it is a bug and it gets fixed regardless of threat model — a careless agent hits `rm -r -f /` and `git push -f` exactly as readily as a hostile one. If it only fires under deliberate evasion — quoting a command name to dodge a rule, a payload hidden in `python -c` or `eval`, a SQL comment inside a keyword — it is a documented limit, and this section is that documentation. (A POSIX shell's `-c` string — `sh`, `bash`, `dash`, `zsh` — is read as the command it runs, since v0.17.1 (#62), and so is `eval '…'` with a single-quoted string (v0.18.5), which is how Claude Code spells every tool call; a quoted heredoc inside `$(cat <<'EOF' … EOF)` is read as the data it is (v0.19.3), and so is one that plain `cat` or `tee` writes to a file, where the write is judged by its path as a write through the Write tool is (v0.21.7). The string `cmd /c` runs, and the string `powershell` or `pwsh` runs with `-Command`, are read the same way (#64), and under the cmd and PowerShell readings on Windows as those shells read them. A script file, PowerShell's `-File` and `-EncodedCommand`, and `-Command -` (the command on stdin) are not read; an unquoted heredoc is, as is one a shell runs (*Shell parsing is heuristic*, below).)
+If yes, it is a bug and it gets fixed regardless of threat model — a careless agent hits `rm -r -f /` and `git push -f` exactly as readily as a hostile one. If it only fires under deliberate evasion — quoting a command name to dodge a rule, a payload hidden in `python -c` or `eval`, a SQL comment inside a keyword — it is a documented limit, and this section is that documentation. (A POSIX shell's `-c` string — `sh`, `bash`, `dash`, `zsh` — is read as the command it runs, since v0.17.1 (#62), and so is `eval '…'` with a single-quoted string (v0.18.5), which is how Claude Code spells every tool call; a quoted heredoc inside `$(cat <<'EOF' … EOF)` is read as the data it is (v0.19.3), and so is one that plain `cat` or `tee` writes to a file, where the write is judged by its path as a write through the Write tool is (v0.21.7). The string `cmd /c` runs, and the string `powershell` or `pwsh` runs with `-Command`, are read the same way (#64), and under the cmd and PowerShell readings on Windows as those shells read them. A script file, PowerShell's `-File` and `-EncodedCommand`, and `-Command -` (the command on stdin) are not read; an unquoted heredoc is, as is one a shell runs (*Shell parsing is heuristic*, below).) An advisory made under this rule names the ordinary line that hits it.
+
+**Termaxa's own work:** a preview that says the wrong thing, a copy that does not hold what it says, or a rollback that writes somewhere else is a bug whoever wrote the line, because a person, or observe mode, acts on what Termaxa said.
+
+**The grade you run:** each grade's row in *Four grades, and what each one leaves open*, below, says what the agent's domain can still do under it. A way for an agent that is trying to do more than that is a vulnerability of the grade, however the line is spelled.
+
+**Containment:** what a program does outside what it may touch is the sandbox's to stop, and a gap there is the sandbox's limit, not Termaxa's.
 
 We state this because it would be very convenient to call every bypass "out of scope," and that is exactly when a framing deserves suspicion.
 
@@ -291,6 +314,6 @@ If you find a way to bypass a policy that *should* hold (e.g. a compound-command
 - Email **security@termaxa.com**, or
 - Open a GitHub issue for non-sensitive reports.
 
-Before reporting, please check the decision rule above: a bypass that only fires under deliberate evasion is a documented limit rather than a bug. Report it anyway if it surprises you — the boundary itself is worth arguing about, and the limitations list above exists because people did.
+Before reporting, please check the decision rules above: a way past the reader that only fires under deliberate evasion is a documented limit rather than a bug, while a way past what your grade promises, or a preview or copy that is wrong, is a bug however it was found. Report it anyway if it surprises you — the boundary itself is worth arguing about, and the limitations list above exists because people did.
 
 Bypass reports are the most valuable contribution you can make. The compound-command splitting in v0.7 exists because the first live agent found exactly such a bypass within minutes — that finding is now a named regression test. The v0.11.1 intent classifier for `find -exec`/`xargs` deletes exists for the same reason: a live Cursor agent found the gap. The v0.11.4 Cursor 3.11 fix exists because a live payload capture showed the gate had gone silent. And the whole of v0.14.1, plus most of the limitations listed above, exists because Tim Schipper read the source and then attacked it. We'd rather have yours the same way.

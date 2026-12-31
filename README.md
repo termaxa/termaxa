@@ -443,7 +443,7 @@ Rust 2021, ~70,900 lines of production code and ~52,000 of tests, 1,139 tests on
 
 ## Security
 
-Found a bypass? [SECURITY.md](SECURITY.md) says how to report it and what happens next. Every bypass its decision rule calls a bug, whether we found it or someone reported it, is published there as an advisory with its exposure window in UTC; the rest are documented as limits.
+Found a bypass? [SECURITY.md](SECURITY.md) says how to report it and what happens next. Every bypass its decision rules call a bug, whether we found it or someone reported it, is published there as an advisory with its exposure window in UTC; the rest are documented as limits.
 
 ## License
 
