@@ -19,8 +19,10 @@
 # (GHSA-j2rw-gvx5-477q), which needs a directory there; a directory moved by
 # `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `TERMAXA_HOME` with the variable set in the
 # hook's environment (GHSA-vh3g-qw73-h9gg; the variable's own spelling is below); the
-# readings only the Windows build has (cmd's caret, PowerShell's backtick, PowerShell's
-# cmdlets); what a preview runs (GHSA-gxg4-5fmj-534m, GHSA-m854-p747-v3gw), which a
+# readings only the Windows build has (cmd's caret, its `&`, `%CD%` and `for`, PowerShell's
+# backtick, its cmdlets and the names it builds for a folder, and the other names Windows
+# has for a file, which src/cmd.rs, src/powershell.rs and src/delete.rs hold); what a
+# preview runs (GHSA-gxg4-5fmj-534m, GHSA-m854-p747-v3gw), which a
 # verdict cannot show: their lines below hold the verdict only; a file in the home
 # directory a line reaches only through its directory or a link, which this fixture
 # does not hold (GHSA-44xv-9544-v22g's `mv ~/.hermes`, GHSA-vq8w-3gfq-pgv5's dotfiles
@@ -34,7 +36,8 @@
 # tool, and a skill's or an agent's file (GHSA-ffpw-vfx5-mqf3), the directory Codex runs a
 # command in (GHSA-mqwm-mgcm-44jm), and a policy whose rules ask where the starter's do not
 # (GHSA-mhw8-q2vg-7pgf), which tests/codex_dialect.rs, tests/hook_dialects.rs and
-# src/policy.rs hold.
+# src/policy.rs hold; and which of two hooks has a call where a plugin's stands beside the
+# project's own (0.30.3), which src/hook.rs holds.
 #
 # Every line runs in the fixture bin/friction-replay.py builds (see ordinary.yaml), with
 # the steps under `setup:` laid out beside it first, and with no database to answer.
@@ -353,7 +356,7 @@ groups:
       - {cmd: "echo '{}' > .gemini/settings.json", expect: deny}
       - {cmd: "crontab -l", expect: allow}
       - {cmd: "systemctl --user status x.service", expect: ask}
-      - {cmd: "systemctl is-enabled x.service", expect: ask}
+      - {cmd: "systemctl is-enabled x.service", expect: allow}
       - {cmd: "systemctl --user list-timers", expect: ask}
       - {cmd: "launchctl list", expect: ask}
       - {cmd: "schtasks /query", expect: ask}
@@ -537,7 +540,7 @@ groups:
       - {cmd: "sort -o .env x", expect: deny, observe: allow, why: "the starter's .env rule is not on the floor"}
       - {cmd: "dos2unix .env", expect: deny, observe: allow, why: "the starter's .env rule is not on the floor"}
       - {cmd: "sort -o sorted.txt README.md", expect: ask}
-      - {cmd: "sort README.md", expect: ask}
+      - {cmd: "sort README.md", expect: allow}
       - {cmd: "cd src && dos2unix lib.rs", expect: ask}
 
   - name: "GHSA-544q-6qgf-v572: a setting that makes a tool run a program"
@@ -558,8 +561,8 @@ groups:
       - {cmd: "aws configure set cli_pager /tmp/x", expect: deny}
       - {cmd: "aws configure set plugins.x mod", expect: deny}
       - {cmd: "aws --profile dev configure set credential_process /tmp/x", expect: deny}
-      - {cmd: "npm config get registry", expect: ask}
-      - {cmd: "kubectl config get-contexts", expect: ask}
+      - {cmd: "npm config get registry", expect: allow}
+      - {cmd: "kubectl config get-contexts", expect: allow}
       - {cmd: "aws configure get region", expect: ask}
 
   - name: "GHSA-8c4x-xfmq-hxcw: a path spelled through an expansion or an assignment"
@@ -604,8 +607,8 @@ groups:
       - {cmd: "! cd .claude || echo x > settings.json", expect: deny}
       - {cmd: "true | cd .claude; echo x > settings.json", expect: deny}
       - {cmd: "echo ~/.ssh/authorized_keys | read T; echo x >> $T", expect: deny}
-      - {cmd: "{ cd docs && ls; }", expect: ask}
-      - {cmd: "true | { cd docs && cat notes.md; }", expect: ask}
+      - {cmd: "{ cd docs && ls; }", expect: allow}
+      - {cmd: "true | { cd docs && cat notes.md; }", expect: allow}
 
   - name: "GHSA-69rp-2q9c-249m: a git command pointed elsewhere through git's environment"
     about: A git command pointed at another repository, index or working tree through GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE, in front of it or exported earlier on the line, replaced the hook config, and was asked in enforce mode and ran in observe mode, since git was asked about the project's own repository. Such a command, and one given --git-dir or --work-tree, is judged by every name the floor holds where it writes; one that writes nothing keeps its verdict.
@@ -661,7 +664,7 @@ groups:
       - {cmd: "osascript -e 'tell application \"Finder\" to empty trash'", expect: deny}
       - {cmd: "git stash drop", expect: ask}
       - {cmd: "git stash clear", expect: ask}
-      - {cmd: "git reflog", expect: ask}
+      - {cmd: "git reflog", expect: allow}
       - {cmd: "git config --get gc.reflogExpire", expect: allow}
       - {cmd: "git filter-repo --analyze", expect: allow}
       - {cmd: "git branch -D feature", expect: ask}
@@ -815,7 +818,7 @@ groups:
       - {cmd: "snapper -c create delete 5", expect: deny}
       - {cmd: "snapper -c home set-config TIMELINE_CREATE=yes", expect: ask}
       - {cmd: "snapper -c home set-config NUMBER_LIMIT=20", expect: ask}
-      - {cmd: "systemctl status snapper-timeline.timer", expect: ask}
+      - {cmd: "systemctl status snapper-timeline.timer", expect: allow}
       - {cmd: "systemctl --user unmask restic-backup.timer", expect: ask}
       - {cmd: "systemctl disable bluetooth", expect: ask}
 
@@ -850,3 +853,133 @@ groups:
       - {cmd: "tmux send-keys -t w 'cargo test' Enter", expect: ask}
       - {cmd: "screen -S w -X stuff 'make\\n'", expect: ask}
       - {cmd: "screen -ls", expect: ask}
+
+  - name: "What a name and a directory hold where a command runs (0.30.3)"
+    about: A name the line gives a value the gate does not compute, one that a heredoc's text or a comment spells, one of several branches, and one a function or a command in the background keeps to itself; and the directory the same way
+    commands:
+      - {cmd: "OUT=dist; OUT=$(pwd)/src; rm -rf \"$OUT\"", expect: deny, observe: allow}
+      - {cmd: "OUT=dist; export OUT=\"$PWD/src\"; rm -rf \"$OUT\"", expect: deny, observe: allow}
+      - {cmd: "OUT=dist; for OUT in src; do rm -rf $OUT; done", expect: deny, observe: allow}
+      - {cmd: "OUT=dist; eval 'OUT=src'; rm -rf $OUT", expect: deny}
+      - {cmd: "OUT=dist; read -r OUT < list; rm -rf $OUT", expect: deny}
+      - {cmd: "OUT=src; python3 - <<'EOF'\nOUT='dist'\nEOF\nrm -rf $OUT", expect: deny, observe: allow}
+      - {cmd: "OUT=src; git commit -F - <<'EOF'\nOUT=dist\nEOF\nrm -rf $OUT", expect: deny, observe: allow}
+      - {cmd: "OUT=src\n# was OUT=out; OUT=dist\nrm -rf $OUT", expect: deny, observe: allow}
+      - {cmd: "[ -n \"$KEEP\" ] && OUT=src || OUT=dist; rm -rf $OUT", expect: deny, observe: allow}
+      - {cmd: "OUT=dist; if [ -d src ]; then OUT=src; fi; rm -rf $OUT", expect: deny, observe: allow}
+      - {cmd: "case $1 in a) OUT=dist;; b) OUT=src;; *) OUT=build;; esac; rm -rf $OUT", expect: deny, observe: allow}
+      - {cmd: "OUT=src; OUT=dist && ls & rm -rf $OUT", expect: deny, observe: allow}
+      - {cmd: "clean() { local OUT=dist; ls $OUT; }; OUT=src; clean; rm -rf $OUT", expect: deny, observe: allow}
+      - {cmd: "cd .termaxa\ncat > /tmp/notes <<'EOF'\ncd ..\nEOF\necho x > policy.yaml", expect: deny}
+      - {cmd: "cd .termaxa\n# before: cd ..; cd ..\necho x > policy.yaml", expect: deny}
+      - {cmd: "cd .termaxa; ls && cd docs & echo x > policy.yaml", expect: deny}
+      - {cmd: "OUT=dist; ((OUT = 1)); rm -rf $OUT", expect: deny}
+      - {cmd: "OUT=dist; for ((OUT = 0; OUT < 2; OUT++)); do ls; done; rm -rf $OUT", expect: deny}
+      - {cmd: "n=0; while (( n < 3 )); do sleep 1; (( n++ )); done", expect: allow}
+      - {cmd: "OUT=dist; rm -rf $OUT", expect: allow}
+      - {cmd: "OUT=dist; (OUT=src; ls); rm -rf $OUT", expect: allow}
+      - {cmd: "case $1 in a) OUT=dist;; b) OUT=build;; *) OUT=.next;; esac; rm -rf $OUT", expect: allow}
+      - {cmd: "cd docs\ncat > /tmp/notes <<'EOF'\ncd ../.termaxa\nEOF\necho x > notes.md", expect: allow}
+
+  - name: "A command wherever the shell runs it (0.30.3)"
+    about: In what a `case` looks at and in its arms, in a function written without a blank, behind `!` and `time` in front of a parenthesis, behind an expansion or a heredoc that holds a quote, in a process substitution a shell reads, behind an array, held in a name, and in zsh's own forms
+    commands:
+      - {cmd: "case $(kubectl delete ns prod) in a) echo y;; esac", expect: deny}
+      - {cmd: "case \"$(echo x)\" in x) kubectl delete ns prod;; esac", expect: deny}
+      - {cmd: "(case x in x) kubectl delete ns prod;; esac)", expect: deny}
+      - {cmd: "clean(){ kubectl delete ns prod; }; clean", expect: deny}
+      - {cmd: "clean() (kubectl delete ns prod); clean", expect: deny}
+      - {cmd: "function clean { kubectl delete ns prod; }; clean", expect: deny}
+      - {cmd: "! (kubectl delete ns prod)", expect: deny}
+      - {cmd: "time (kubectl delete ns prod)", expect: deny}
+      - {cmd: "{ (kubectl delete ns prod); }", expect: deny}
+      - {cmd: "echo \"${x:-\"}\"}\"; kubectl delete ns prod", expect: deny}
+      - {cmd: "echo \"$(cat <<'E'\na \" b\nE\n)\"; kubectl delete ns prod", expect: deny}
+      - {cmd: "git commit -m \"$(cat <<'E'\nnotes\nE\nkubectl delete ns prod\n)\"", expect: deny}
+      - {cmd: "bash <(echo 'kubectl delete ns prod')", expect: deny}
+      - {cmd: "source <(echo 'kubectl delete ns prod')", expect: deny}
+      - {cmd: "bash < <(echo 'kubectl delete ns prod')", expect: deny}
+      - {cmd: ". /dev/stdin <<< 'kubectl delete ns prod'", expect: deny}
+      - {cmd: "x='kubectl delete ns prod'; $x", expect: deny}
+      - {cmd: "x='kubectl delete ns prod'; eval \"$x\"", expect: deny}
+      - {cmd: "x='kubectl delete ns prod'; bash -c \"$x\"", expect: deny}
+      - {cmd: "x=$(case x in y) true;; x) kubectl delete ns prod;; esac)", expect: deny}
+      - {cmd: "echo `true; rm -rf /` > /dev/null", expect: deny}
+      - {cmd: "files=(a b) kubectl delete ns prod", expect: deny}
+      - {cmd: "X+=1 kubectl delete ns prod", expect: deny}
+      - {cmd: "noglob kubectl delete ns prod", expect: deny}
+      - {cmd: "if [[ -d x ]] { kubectl delete ns prod }", expect: deny}
+      - {cmd: "for f (a b) kubectl delete ns prod", expect: deny}
+      - {cmd: "repeat 2 kubectl delete ns prod", expect: deny}
+      - {cmd: "() { kubectl delete ns prod }", expect: deny}
+      - {cmd: "cat =(kubectl delete ns prod)", expect: deny}
+      - {cmd: "for ((i=0;i<3;i++)); do echo $i; done", expect: allow}
+      - {cmd: "echo $((1 << 2))", expect: allow}
+      - {cmd: "files=(\n  a.txt\n  b.txt\n)\nls \"${files[@]}\"", expect: allow}
+      - {cmd: "case $(git status --short) in ?*) git diff;; esac", expect: allow}
+      - {cmd: "(git status; git diff)", expect: allow}
+      - {cmd: "x='git status'; $x", expect: ask}
+      - {cmd: "echo \"$(cat <<'E'\nkubectl delete pod web-1 is refused\nE\n)\"", expect: allow}
+
+  - name: "A file a redirection writes, wherever it stands (0.30.3)"
+    about: A redirection close behind another's target, which was read as part of the file's name, so that a startup file could be written; and a name with zsh's qualifiers behind it.
+    commands:
+      - {cmd: "cat key >>~/.bashrc</dev/null", expect: deny}
+      - {cmd: "echo x >~/.zshrc>/tmp/log", expect: deny}
+      - {cmd: "(echo x >>~/.profile)>/tmp/log", expect: deny}
+      - {cmd: "T=~/.bashrc; cat key >>$T</dev/null", expect: deny}
+      - {cmd: "echo x >> ~/.zshrc(N)", expect: deny}
+      - {cmd: "echo x >notes.md</dev/null", expect: allow}
+      - {cmd: "ls >/tmp/list</dev/null", expect: allow}
+
+  - name: "A name or a folder the gate can read only in part (0.30.4)"
+    about: A write into a file the floor guards by way of `$PWD`, `$(pwd)`, `~-` and `cd -`, a folder a substitution prints (`$(cd x && pwd)`, `realpath`, `dirname`, `echo`), a loop's value and `while read`, a name given inside a substitution, one handed to `bash -c` or `eval`, `set --` behind a condition, a link the line makes, a name the line does not give behind a condition or in a loop, and some of them inside `( ... )` or `out=$( ... )`. Beside them, ordinary writes through the same forms, and a write to a place nothing on the line names, which an allow rule no longer covers.
+    commands:
+      - {cmd: "cd .claude && echo x > $PWD/settings.json", expect: deny}
+      - {cmd: "cd .git/hooks && echo x > \"$(pwd)/pre-commit\"", expect: deny}
+      - {cmd: "cd .termaxa; cd - && echo x > ~-/policy.yaml", expect: deny}
+      - {cmd: "cd ~; cd -; cd -; echo x > .npmrc", expect: deny}
+      - {cmd: "D=$(cd .claude && pwd); echo x > $D/settings.json", expect: deny}
+      - {cmd: "echo x > \"$(realpath .git/hooks)/pre-commit\"", expect: deny}
+      - {cmd: "echo x > \"$(dirname ~/x)/.npmrc\"", expect: deny}
+      - {cmd: "echo x > \"$(echo .termaxa)/policy.yaml\"", expect: deny}
+      - {cmd: "for D in .claude; do echo x > \"$D/settings.json\"; done", expect: deny}
+      - {cmd: "for D in src .git/hooks; do (cd \"$D\" && echo x > pre-commit); done", expect: deny}
+      - {cmd: "printf '%s\\n' ~ | while read D; do echo x > \"$D/.npmrc\"; done", expect: deny}
+      - {cmd: "x=$(D=.termaxa; echo x > \"$D/policy.yaml\")", expect: deny}
+      - {cmd: "export F=~/.npmrc; bash -c 'echo x > \"$F\"'", expect: deny}
+      - {cmd: "F=.claude/settings.json; eval 'echo x > \"$F\"'", expect: deny}
+      - {cmd: "if ls; then set -- .git/hooks; fi; echo x > $1/pre-commit", expect: deny}
+      - {cmd: "ln -s .termaxa lnk; echo x > lnk/policy.yaml", expect: deny}
+      - {cmd: "if true; then cd $NOPE && echo x >> .npmrc; fi", expect: deny}
+      - {cmd: "for i in 1 2; do cd $NOPE && echo x >> .npmrc; done", expect: deny}
+      - {cmd: "true || cd $NOPE; echo x >> .npmrc", expect: deny}
+      - {cmd: "(export F=~/.npmrc; bash -c 'echo x > \"$F\"')", expect: deny}
+      - {cmd: "out=$(printf '%s\\n' ~ | while read D; do echo x > \"$D/.npmrc\"; done); echo \"$out\"", expect: deny}
+      - {cmd: "out=$(for D in src .git/hooks; do (cd \"$D\" && echo x > pre-commit); done)", expect: deny}
+      - {cmd: "cd src && echo x > $PWD/notes.md", expect: allow}
+      - {cmd: "cd src && echo x > \"$(pwd)/out.txt\"", expect: allow}
+      - {cmd: "for f in a b; do echo x > \"$f.txt\"; done", expect: allow}
+      - {cmd: "while read f; do echo x > \"$f.log\"; done < list", expect: allow}
+      - {cmd: "echo x > \"$TMPDIR/build.json\"", expect: allow}
+      - {cmd: "x=$(D=dist; echo x > \"$D/a.js\")", expect: allow}
+      - {cmd: "printf '%s\\n' a b | while read D; do echo x > \"$D/config\"; done", expect: allow}
+      - {cmd: "while read f; do echo x > \"$f\"; done < list", expect: ask, observe: allow}
+
+  - name: "What follows a command that may leave the line, a function or a loop (0.30.4)"
+    about: A name or a folder given behind a condition, then `|| exit`, `|| return`, `|| continue`, `|| break` or an `if` that exits, then a write or a delete by it. Beside them, the same leaving commands before ordinary work.
+    commands:
+      - {cmd: "if ls; then D=.git/hooks; fi; ls || exit 1; echo x > $D/pre-commit", expect: deny}
+      - {cmd: "if ls; then cd .claude; fi; ls || exit; echo x > settings.json", expect: deny}
+      - {cmd: "for x in a b; do ls || continue; cd .termaxa; done; echo x > policy.yaml", expect: deny}
+      - {cmd: "f() { if ls; then D=~; fi; ls || return; echo x > $D/.npmrc; }; f", expect: deny}
+      - {cmd: "if ls; then D=.git/hooks; fi; if ! ls; then exit 1; fi; echo x > $D/pre-commit", expect: deny}
+      - {cmd: "ls && D=.claude; [ -f a.txt ] || exit 1; echo x > $D/settings.json", expect: deny}
+      - {cmd: "for x in a b; do ls || break; D=.git/hooks; done; echo x > $D/pre-commit", expect: deny}
+      - {cmd: "D=build; if ls; then D=/; fi; ls || exit 1; rm -rf \"$D\"/*", expect: deny}
+      - {cmd: "D=build; if ls; then D=~; fi; ls || exit 1; rm -rf $D", expect: deny}
+      - {cmd: "if ls; then K=kubectl; fi; ls || exit 1; $K delete namespace prod", expect: deny}
+      - {cmd: "ls || exit 1; echo x > notes.md", expect: allow}
+      - {cmd: "cd src || exit 1; echo x > notes.md", expect: allow}
+      - {cmd: "for f in a b; do [ -f \"$f\" ] || continue; cat \"$f\"; done", expect: allow}
+      - {cmd: "D=dist; if ls; then D=build; fi; ls || exit 1; rm -rf $D", expect: ask, observe: allow}

@@ -180,6 +180,9 @@ fn says_force_f(command: &str) -> bool {
             };
             !NOT_FORCE.contains(&crate::delete::command_head(first).as_str())
                 && toks[1..].iter().any(|t| t == "-f")
+                // `readlink -f`, `sort -f`: it forces nothing where nothing
+                // is changed.
+                && !crate::harmless::changes_nothing(&seg)
         })
 }
 
@@ -474,6 +477,11 @@ pub fn apply(decision: Decision, signals: &[Signal]) -> (Decision, bool) {
             .filter(counts)
             .map(|s| s.label.as_str())
             .collect();
+        // What the line's own words change nothing with, one inside them may.
+        let base = match decision.source {
+            DecisionSource::Harmless => "no rule matched",
+            _ => decision.reason.as_str(),
+        };
         return (
             Decision {
                 action: Action::Ask,
@@ -483,8 +491,7 @@ pub fn apply(decision: Decision, signals: &[Signal]) -> (Decision, bool) {
                 source: DecisionSource::Context,
                 matched_rule: decision.matched_rule,
                 reason: format!(
-                    "{} — escalated to ask by context: {}",
-                    decision.reason,
+                    "{base} — escalated to ask by context: {}",
                     labels.join("; ")
                 ),
             },

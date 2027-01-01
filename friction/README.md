@@ -81,7 +81,7 @@ breaker, but not when the line also carries a command that asks.
 ## The published advisories' lines
 
 `corpus/advisories.yaml` holds what each published advisory showed the gate let through,
-and what a guard change no advisory asked for refuses, 622 lines in 36 groups, one group
+and what a guard change no advisory asked for refuses, 732 lines in 41 groups, one group
 per advisory and one per such change, named for its class, with the verdict its fix
 gives. It runs through the same harness, in enforce and in observe mode, with `--strict`,
 on every push, pull request and night: a line off its verdict fails the job, baseline or
@@ -107,12 +107,13 @@ rollback writes and what the hook runs and sends, which no verdict shows, and wh
 agent other than Claude Code sends, a skill's file and a policy other than the starter)
 and why.
 
-On the released 0.30.1, the 598 lines of the groups before them get their verdict in both
-modes. In the two groups 0.30.2 adds, 0.30.1 lets three of the 11 lines the changes refuse
-through in enforce mode, asks about five and refuses three, and runs all 11 in observe
-mode; of the 13 lines beside them it allows `git commit -n -m wip` and `git commit -anm
-wip`, which are asked about now. On a static build of 0.30.2, all 622 lines get their
-verdict in both modes.
+On the released 0.30.3, the 688 lines of the groups before them get their verdict in both
+modes, except three deletes of `src` by a name `$(pwd)`, `$PWD` or a loop gives, which it
+holds in observe mode, where they run with a copy since 0.30.4, as the plain delete does.
+In the two groups 0.30.4 adds, 0.30.3 lets 15 of the 32 lines the changes refuse through
+in enforce mode, asks about 5 and refuses 12, and in observe mode it runs 26 of them; of
+the 12 lines beside them it allows one that is asked about now. On a static build of
+0.30.4, all 732 lines get their verdict in both modes.
 
 ## Disagreeing with the gate, or with the corpus
 

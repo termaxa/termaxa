@@ -106,10 +106,13 @@
 
 10. A security release: the advisory is a draft from the start, its affected
     range measured on the earliest releases that could carry it, and the fix
-    lands through ordinary PRs. Publish only after crates.io, the tap, Scoop
-    and the playground serve the fix and the playground answers the
-    advisory's proof of concept with deny, because the playground runs the
-    real gate in public. Where the proof of concept needs what the
+    lands through ordinary PRs. The draft says which of SECURITY.md's
+    decision rules makes it an advisory: the ordinary line a cooperative
+    agent writes that hits the reader, a preview or a copy that is wrong, or
+    the grade whose promise it breaks. Publish only after crates.io, the
+    tap, Scoop and the playground serve the fix and the playground answers
+    the advisory's proof of concept with deny, because the playground runs
+    the real gate in public. Where the proof of concept needs what the
     playground's machine does not have (files under `/mnt/c`, Claude Code's
     PowerShell tool), publish once every channel serves the fix and the
     released Linux binary refuses the advisory's lines with what they need

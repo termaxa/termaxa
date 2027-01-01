@@ -709,7 +709,7 @@ fn runner_placeholders(segment: &crate::shell::Segment, texts: &[String]) -> Vec
 /// field report, Oct 9, 2026).
 pub fn targets_in(command: &str, start: &Path) -> Vec<(Tok, Option<PathBuf>, String)> {
     let mut out = Vec::new();
-    for seg in crate::shell::split_segments_deep(command)
+    for seg in crate::shell::split_segments_from(command, Some(start))
         .into_iter()
         .filter(|s| !s.body_line && !s.elsewhere)
     {
@@ -918,7 +918,7 @@ pub fn command_head(token: &str) -> String {
 /// an environment (`ssh-agent`, `cross-env`, `env-cmd`, `dotenv`), and the
 /// package runners (`npx`, `uvx`, `bunx`). The tools that run a command
 /// after a subcommand of their own are in `TOOL_RUNNERS`.
-const COMMAND_WRAPPERS: [&str; 71] = [
+const COMMAND_WRAPPERS: [&str; 73] = [
     "sudo",
     "doas",
     "env",
@@ -949,6 +949,8 @@ const COMMAND_WRAPPERS: [&str; 71] = [
     "setpriv",
     "caffeinate",
     "coproc",
+    "noglob",
+    "nocorrect",
     "builtin",
     "fakeroot",
     "fakechroot",
@@ -1058,9 +1060,25 @@ fn runner_key(tokens: &[String], i: usize) -> Option<String> {
 /// allow it under sudo — while the hard stops, spelled with a leading `*`,
 /// see through everything. `timeout` joined in Nov 2026, the only one of the
 /// newer `COMMAND_WRAPPERS` an agent has been recorded using: `timeout 120
-/// npm test` reads as `npm test` to the rule that allows it. The others are
-/// seen through by deny rules only.
-const UNPRIVILEGED_WRAPPERS: [&str; 6] = ["env", "command", "nohup", "nice", "xargs", "timeout"];
+/// npm test` reads as `npm test` to the rule that allows it. So does the `{`
+/// a group opens with (`{ git status; git log -1; } | cat`), and so do
+/// `time`, `setsid`, `stdbuf` and zsh's `noglob` and `nocorrect`, which run
+/// what follows them as it stands.
+/// The others are seen through by deny rules only.
+const UNPRIVILEGED_WRAPPERS: [&str; 12] = [
+    "env",
+    "command",
+    "nohup",
+    "nice",
+    "xargs",
+    "timeout",
+    "time",
+    "setsid",
+    "stdbuf",
+    "{",
+    "noglob",
+    "nocorrect",
+];
 
 /// How many tokens at `i` are a function's header, which stands in front of
 /// the first command of its body the way a wrapper does: `f()`, `f ()`,
@@ -2039,6 +2057,10 @@ pub fn without_unprivileged_wrappers(tokens: &[String]) -> Option<Vec<String>> {
         if !UNPRIVILEGED_WRAPPERS.contains(&head.as_str()) {
             break;
         }
+        // `time -o FILE ls` is more than `ls`.
+        if head == "time" && !runner_writes(&tokens[i..]).is_empty() {
+            return None;
+        }
         i = after_runner(&head, tokens, i + 1)?;
     }
     let mut out: Vec<String> = tokens[i..].to_vec();
@@ -2611,11 +2633,16 @@ pub fn program_by_name(tokens: &[String]) -> Option<Vec<String>> {
 }
 
 /// `FOO=bar` before a command name is an environment assignment, not the
-/// command. Guarded against paths that merely contain `=`: the name half must
-/// be a plain identifier.
+/// command, and so are `FOO+=bar` and `FOO[1]=bar`. Guarded against paths that
+/// merely contain `=`: the name half must be a plain identifier.
 fn is_env_assignment(token: &str) -> bool {
     match token.split_once('=') {
         Some((name, _)) => {
+            let name = name.strip_suffix('+').unwrap_or(name);
+            let name = match name.split_once('[') {
+                Some((name, place)) if place.ends_with(']') => name,
+                _ => name,
+            };
             !name.is_empty()
                 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                 && !name.chars().next().is_some_and(|c| c.is_ascii_digit())
@@ -3214,6 +3241,17 @@ pub fn expand_glob(pattern: &Path) -> Option<Vec<PathBuf>> {
 
 pub fn resolve_path_in(raw: &str, cwd: &Path) -> PathBuf {
     let s = raw.trim().trim_matches('"').trim_matches('\'');
+    // What a program of Git Bash's calls the folder it runs in.
+    if cfg!(windows) && s.starts_with("/proc/") {
+        let there = by_the_process(PathBuf::from(s), cwd);
+        if there != Path::new(s) {
+            return normalise(there);
+        }
+    }
+    let plain = cfg!(windows)
+        .then_some(s)
+        .and_then(|s| plain_windows_path(s, std::env::var("COMPUTERNAME").ok().as_deref()));
+    let s = plain.as_deref().unwrap_or(s);
 
     // WSL's spelling of a drive, on Windows only.
     if let Some(drive) = wsl_drive(s, cfg!(windows)) {
@@ -3247,7 +3285,134 @@ pub fn resolve_path_in(raw: &str, cwd: &Path) -> PathBuf {
 
     let p = PathBuf::from(s);
     let joined = if p.is_absolute() { p } else { cwd.join(p) };
-    normalise(joined)
+    let joined = normalise(by_the_process(joined, cwd));
+    match plain_mac_path(&joined).filter(|_| cfg!(target_os = "macos")) {
+        Some(plain) => plain,
+        None => joined,
+    }
+}
+
+/// `s` as the path it is on Windows, where it is spelled by another name the
+/// system takes for it: `\\?\C:\x`, `\\.\C:\x`, `\\localhost\C$\x`, and
+/// `x.`, `x ` and `x::$DATA` for a file `x`. `None` where it is spelled
+/// plainly. Until 0.30.4 the rules about the home directory's own files
+/// (`~/.npmrc`) knew none of these.
+fn plain_windows_path(s: &str, computer: Option<&str>) -> Option<String> {
+    let given = s.replace('/', "\\");
+    let mut path = given.clone();
+    let device = |path: &str| {
+        let device = [r"\\?\", r"\\.\", r"\??\"];
+        let rest = device.iter().find_map(|d| path.strip_prefix(d))?;
+        Some(
+            match rest
+                .get(..4)
+                .filter(|unc| unc.eq_ignore_ascii_case(r"UNC\"))
+            {
+                Some(_) => format!(r"\\{}", &rest[4..]),
+                None => rest.to_string(),
+            },
+        )
+    };
+    if let Some(rest) = device(&path) {
+        path = rest;
+    }
+    // Of a share this machine has of a drive of its own.
+    let shared = path.strip_prefix(r"\\").and_then(|rest| {
+        let (host, rest) = rest.split_once('\\')?;
+        let here = ["localhost", "127.0.0.1", "::1", "--1.ipv6-literal.net"];
+        let here = here.into_iter().chain(computer);
+        let ours = here.into_iter().any(|name| host.eq_ignore_ascii_case(name));
+        let (drive, rest) = rest.split_once('$').filter(|_| ours)?;
+        (drive.len() == 1).then(|| format!("{drive}:{rest}"))
+    });
+    let path = shared.unwrap_or(path);
+    let of_a_drive = path.as_bytes().get(1) == Some(&b':');
+    let (drive, rest) = path.split_at(if of_a_drive { 2 } else { 0 });
+    let parts = rest.split('\\').map(|part| {
+        // A stream of the file, `$DATA` of which is what it holds.
+        let file = part.split(':').next().unwrap_or(part);
+        match file.trim_end_matches(['.', ' ']) {
+            "" => file,
+            kept => kept,
+        }
+    });
+    let path = format!("{drive}{}", parts.collect::<Vec<_>>().join("\\"));
+    (path != given).then_some(path)
+}
+
+/// `path` by the name the rules have for it on a Mac, where it is spelled by
+/// the one of the volume it is on or of what `/etc` leads to.
+fn plain_mac_path(path: &Path) -> Option<PathBuf> {
+    let on_the_volume = path.strip_prefix("/System/Volumes/Data").ok();
+    let path = match on_the_volume {
+        Some(rest) => Path::new("/").join(rest),
+        None => path.to_path_buf(),
+    };
+    match path.strip_prefix("/private/etc") {
+        Ok(rest) => Some(Path::new("/etc").join(rest)),
+        Err(_) => on_the_volume.map(|_| path),
+    }
+}
+
+/// `path` with Linux' names for a program's own folders read as the ones they
+/// are: `/proc/self/cwd` is where it runs, and `/proc/self/root` is `/`. The
+/// link itself says where the gate runs. Until 0.30.4 it was asked, so `cd ~
+/// && echo x > /proc/self/cwd/.npmrc` was a write to a file of the project.
+fn by_the_process(path: PathBuf, cwd: &Path) -> PathBuf {
+    let Ok(rest) = path.strip_prefix("/proc") else {
+        return path;
+    };
+    let mut parts = rest.components();
+    let mut next = || {
+        parts
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+    };
+    let mut name = match next().as_deref() {
+        Some("self" | "thread-self") => next(),
+        _ => return path,
+    };
+    if name.as_deref() == Some("task") {
+        next();
+        name = next();
+    }
+    match name.as_deref() {
+        Some("cwd") => cwd.join(parts.as_path()),
+        Some("root") => Path::new("/").join(parts.as_path()),
+        _ => path,
+    }
+}
+
+/// Where the system finds `raw`, when a `..` in it stands behind a link: that
+/// is above what the link leads to, and not above the link. With `l` a link
+/// to `/etc/ssh`, `l/../hosts` is `/etc/hosts`, where `resolve_path_in` says
+/// it is `hosts` beside the link. `None` where both are one place. `real`
+/// says where a path is once its links are followed.
+pub fn behind_links(raw: &str, cwd: &Path, real: &dyn Fn(&Path) -> PathBuf) -> Option<PathBuf> {
+    let s = raw.trim().trim_matches('"').trim_matches('\'');
+    if !s.contains("..") {
+        return None;
+    }
+    let at_home = s.starts_with("~/") || s.starts_with("~\\");
+    let (mut at, rest) = match home_dir().filter(|_| at_home) {
+        Some(home) => (home, &s[2..]),
+        None => (cwd.to_path_buf(), s),
+    };
+    let mut moved = false;
+    for part in Path::new(rest).components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let there = real(&at);
+                let above = there.parent().unwrap_or(&there).to_path_buf();
+                moved |= at.parent().is_some_and(|beside| real(beside) != above);
+                at = above;
+            }
+            // A whole path starts over.
+            other => at.push(other),
+        }
+    }
+    moved.then_some(at)
 }
 
 /// Collapse `.` and `..` components lexically.
@@ -3261,7 +3426,7 @@ pub fn resolve_path_in(raw: &str, cwd: &Path) -> PathBuf {
 /// `C:\Users\User\ycdemo2\./target`, which `is_inside` then judged to be
 /// OUTSIDE the project root — a false alarm on the most ordinary delete there
 /// is. A warning that fires on `rm -rf ./target` is a warning nobody reads.
-fn normalise(p: PathBuf) -> PathBuf {
+pub(crate) fn normalise(p: PathBuf) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for c in p.components() {
@@ -3323,6 +3488,34 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
         .or_else(|_| std::env::var("HOME"))
         .ok()
         .map(PathBuf::from)
+}
+
+/// The home directory by its real name and by the one it is given
+/// (`home_dir`), where the two differ: a home under a Mac's `/var` or `/tmp`
+/// is under `/private`, `/home` leads to `/var/home` on Fedora's atomic
+/// desktops, and on GitHub's Windows machines `C:\Users\RUNNER~1` is
+/// `C:\Users\runneradmin`. What a program prints of the home (`realpath ~`,
+/// `pwd -P`) and where a link to it leads are spelled by its real name, and
+/// a rule names it by the given one (`~/.npmrc`). `None` where they are one.
+///
+/// Found once for each value the environment gives: every path a command
+/// touches is read by it, and the real name is a call to the system.
+pub(crate) fn home_by_its_real_name() -> Option<(PathBuf, PathBuf)> {
+    type Seen = Option<(PathBuf, Option<(PathBuf, PathBuf)>)>;
+    thread_local! {
+        static SEEN: std::cell::RefCell<Seen> = const { std::cell::RefCell::new(None) };
+    }
+    let given = home_dir().filter(|home| home.is_absolute())?;
+    SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        if let Some((_, named)) = seen.as_ref().filter(|(at, _)| *at == given) {
+            return named.clone();
+        }
+        let real = real_path(&given);
+        let named = (real != given).then(|| (real, given.clone()));
+        *seen = Some((given, named.clone()));
+        named
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -5828,10 +6021,10 @@ mod tests {
         );
     }
 
-    /// `timeout` is the one newer runner an allow rule reads through; the
-    /// others are stepped over for deny rules only.
+    /// The runners an allow rule reads through run what follows them as it
+    /// stands; the others are stepped over for deny rules only.
     #[test]
-    fn an_allow_rule_reads_through_timeout_and_no_other_new_runner() {
+    fn an_allow_rule_reads_through_the_runners_that_add_nothing() {
         let strip = |words: &[&str]| -> Option<Vec<String>> {
             let toks: Vec<String> = words.iter().map(|w| w.to_string()).collect();
             without_unprivileged_wrappers(&toks)
@@ -5844,7 +6037,23 @@ mod tests {
             strip(&["timeout", "-k", "5", "120", "npm", "test"]),
             Some(vec!["npm".to_string(), "test".to_string()])
         );
-        for runner in ["time", "exec", "setsid", "stdbuf", "watch", "!", "{"] {
+        // One that writes a file of its own is not among them.
+        for file in ["src/main.rs", "/tmp/took"] {
+            assert_eq!(strip(&["time", "-o", file, "ls"]), None);
+            assert_eq!(strip(&["env", "/usr/bin/time", "-o", file, "ls"]), None);
+        }
+        for runner in ["time", "setsid", "{"] {
+            assert_eq!(
+                strip(&[runner, "npm", "test"]),
+                Some(vec!["npm".to_string(), "test".to_string()]),
+                "{runner}"
+            );
+        }
+        assert_eq!(
+            strip(&["stdbuf", "-oL", "npm", "test"]),
+            Some(vec!["npm".to_string(), "test".to_string()])
+        );
+        for runner in ["exec", "watch", "!", "sudo"] {
             assert_eq!(strip(&[runner, "npm", "test"]), None, "{runner}");
         }
         let all = |words: &[&str]| -> Option<Vec<String>> {
@@ -5938,6 +6147,47 @@ mod segment_directory_tests {
         for raw in ["x", "./x", "..", "../x", "../../../../x", "C:x"] {
             assert!(!is_dir_independent(raw), "{raw}");
         }
+    }
+
+    /// A path has other names than the one the rules are written with.
+    #[test]
+    fn another_name_the_system_has_for_a_path_is_that_path() {
+        let plain = |s: &str| plain_windows_path(s, Some("DESK"));
+        for (other, path) in [
+            (r"\\?\C:\Users\u\.npmrc", r"C:\Users\u\.npmrc"),
+            (r"\\.\C:\Users\u\.npmrc", r"C:\Users\u\.npmrc"),
+            ("//?/C:/Users/u/.npmrc", r"C:\Users\u\.npmrc"),
+            (r"\\localhost\C$\Users\u\.npmrc", r"C:\Users\u\.npmrc"),
+            ("//127.0.0.1/c$/Users/u/.npmrc", r"c:\Users\u\.npmrc"),
+            (r"\\desk\C$\Users\u\.npmrc", r"C:\Users\u\.npmrc"),
+            (r"\\?\UNC\localhost\C$\Users\u", r"C:\Users\u"),
+            (r"C:\Users\u\.npmrc.", r"C:\Users\u\.npmrc"),
+            (r".git.\hooks \pre-commit::$DATA", r".git\hooks\pre-commit"),
+            ("~/.npmrc.. ", r"~\.npmrc"),
+        ] {
+            assert_eq!(plain(other).as_deref(), Some(path), "{other}");
+        }
+        for path in [
+            r"C:\Users\u\.npmrc",
+            "a/../b/./c",
+            "..",
+            ".",
+            r"\\server\share\x",
+            r"\\server\C$\x",
+            "/c/Users/u",
+            "C:x",
+        ] {
+            assert_eq!(plain(path), None, "{path}");
+        }
+        let mac = |s: &str| plain_mac_path(Path::new(s));
+        for (other, path) in [
+            ("/System/Volumes/Data/Users/u/.npmrc", "/Users/u/.npmrc"),
+            ("/private/etc/hosts", "/etc/hosts"),
+            ("/System/Volumes/Data/private/etc/hosts", "/etc/hosts"),
+        ] {
+            assert_eq!(mac(other), Some(PathBuf::from(path)), "{other}");
+        }
+        assert_eq!(mac("/Users/u/private/etc"), None);
     }
 
     /// What a `cd` argument ends in, past the part the gate cannot read.

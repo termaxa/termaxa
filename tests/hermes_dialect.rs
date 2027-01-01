@@ -558,38 +558,35 @@ fn a_hermes_ask_names_its_call_and_keys_it_alone() {
         assert_eq!(v["action"], "approve", "{}", out.stdout);
         v
     };
-    let hostname = ask(
+    let first = ask(
         "terminal",
-        json!({ "command": "hostname", "workdir": workdir }),
+        json!({ "command": "some-tool", "workdir": workdir }),
     );
-    let message = hostname["message"].as_str().unwrap_or_default();
+    let message = first["message"].as_str().unwrap_or_default();
     assert!(
-        message.starts_with("[termaxa] asks: hostname — no rule matched"),
+        message.starts_with("[termaxa] asks: some-tool — no rule matched"),
         "{message}"
     );
-    let key = hostname["rule_key"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
+    let key = first["rule_key"].as_str().unwrap_or_default().to_string();
     assert!(key.starts_with("termaxa:"), "{key}");
 
     // The same call again is the same key: a standing answer covers it.
     let again = ask(
         "terminal",
-        json!({ "command": "hostname", "workdir": workdir }),
+        json!({ "command": "some-tool", "workdir": workdir }),
     );
     assert_eq!(again["rule_key"], key.as_str());
     // Any other call is another key: another command, the same command
     // where nothing says where it runs, Python.
-    let whoami = ask(
+    let other = ask(
         "terminal",
-        json!({ "command": "whoami", "workdir": workdir }),
+        json!({ "command": "other-tool", "workdir": workdir }),
     );
-    assert!(whoami["message"]
+    assert!(other["message"]
         .as_str()
         .unwrap_or_default()
-        .starts_with("[termaxa] asks: whoami — "));
-    let nowhere = ask("terminal", json!({ "command": "hostname" }));
+        .starts_with("[termaxa] asks: other-tool — "));
+    let nowhere = ask("terminal", json!({ "command": "some-tool" }));
     let code = ask(
         "execute_code",
         json!({ "code": "import os\nprint(os.getcwd())" }),
@@ -602,7 +599,7 @@ fn a_hermes_ask_names_its_call_and_keys_it_alone() {
         "{}",
         code["message"]
     );
-    let keys: std::collections::BTreeSet<String> = [&hostname, &whoami, &nowhere, &code]
+    let keys: std::collections::BTreeSet<String> = [&first, &other, &nowhere, &code]
         .iter()
         .map(|v| v["rule_key"].as_str().unwrap_or_default().to_string())
         .collect();

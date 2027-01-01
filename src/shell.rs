@@ -1,3 +1,5 @@
+use crate::flow::{self, Stands, Step};
+
 /// Shell-aware command splitting.
 ///
 /// Field report, v0.6.1: a live Claude Code session ran
@@ -35,6 +37,22 @@ pub fn split_segments(s: &str) -> Vec<Segment> {
 fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
     let mut segments = Vec::new();
     let mut cur = String::new();
+    // The line is refused as it stands (`Policy::judged_by`): its beginning
+    // is enough to say which.
+    if crate::scan::too_deep(s) {
+        let head: Vec<char> = s.chars().take(200).collect();
+        cur.extend(&head);
+        flush(
+            &mut segments,
+            &mut cur,
+            &mut Vec::new(),
+            &head,
+            Begins::new(0, None),
+            &mut Vec::new(),
+            Joiner::Sequence,
+        );
+        return segments;
+    }
     let mut cur_redirects = Vec::new();
     // Where every redirection in the current segment sits, as [start, end)
     // char indices into `chars`: operator, any file descriptor number that
@@ -46,8 +64,12 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0;
     let (mut in_single, mut in_double) = (false, false);
-    // Inside a comment, to the end of the line (see the `#` arm).
+    // Inside backticks, where the next one closes and opens nothing.
+    let mut in_ticks = false;
+    // Inside a comment, to the end of the line (see the `#` arm), and where
+    // the last one began.
     let mut in_comment = false;
+    let mut comment: Option<usize> = None;
     // Heredocs named on the current line, whose bodies start after its
     // newline (see the newline arm).
     let mut pending: Vec<PendingHeredoc> = Vec::new();
@@ -86,7 +108,7 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
             // echo x >> ${T%|}` wrote `.bashrc` through a redirect whose
             // target was cut at the `|`, allowed by `echo *`.
             '$' if !in_single && !in_comment && chars.get(i + 1) == Some(&'{') => {
-                match crate::params::brace_end(&chars, i + 1) {
+                match crate::scan::brace_end(&chars, i + 1, in_double) {
                     Some(end) => {
                         cur.extend(&chars[i..end]);
                         i = end;
@@ -95,7 +117,79 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
                     None => cur.push(c),
                 }
             }
+            // `$'it\'s'` ends at its last quote.
+            '$' if !(in_single || in_double || in_comment) && chars.get(i + 1) == Some(&'\'') => {
+                let end = crate::scan::past(&chars, i);
+                cur.extend(&chars[i..end]);
+                i = end;
+                continue;
+            }
+            // What a substitution in a string holds is read apart from the
+            // string: a quote in it closes nothing outside it.
+            '$' if in_double && !in_comment && chars.get(i + 1) == Some(&'(') => {
+                match crate::scan::substitution_end(&chars, i + 2) {
+                    Some(end) => {
+                        cur.extend(&chars[i..=end]);
+                        i = end;
+                    }
+                    None => cur.push(c),
+                }
+            }
             _ if in_single || in_double => cur.push(c),
+            // `$(cd x && pwd)` names a folder (`folders`), and is one word of
+            // the command it stands in: cut at its `&&`, what is behind it
+            // was a command that no rule names.
+            '$' if !in_comment && chars.get(i + 1) == Some(&'(') => {
+                let end = crate::scan::substitution_end(&chars, i + 2);
+                let whole = |end: &usize| crate::folders::says_where(&chars[i + 2..*end]);
+                match end.filter(whole) {
+                    Some(end) => {
+                        cur.extend(&chars[i..=end]);
+                        i = end;
+                    }
+                    None => cur.push(c),
+                }
+            }
+            // Arithmetic: a `<`, a `&&` and a `;` in it open no file and end
+            // no command. `for ((i = 0; i < 3; i++))` says it all, and what
+            // stands behind it is a command, with a `{` or a `do` in front.
+            '(' if !in_comment
+                && chars.get(i + 1) == Some(&'(')
+                && begins_arithmetic(&chars, i) =>
+            {
+                let header = cur.split_whitespace().last() == Some("for");
+                let Some(end) = crate::scan::arithmetic_end(&chars, i, header) else {
+                    cur.push(c);
+                    i += 1;
+                    continue;
+                };
+                cur.extend(&chars[i..end]);
+                i = end;
+                if header {
+                    flush(
+                        &mut segments,
+                        &mut cur,
+                        &mut cur_redirects,
+                        &chars[seg_start..i],
+                        Begins::new(seg_start, comment),
+                        &mut cur_spans,
+                        Joiner::Sequence,
+                    );
+                    seg_start = i;
+                }
+                continue;
+            }
+            // An array is one word, over as many lines as it takes.
+            '(' if !in_comment && opens_an_array(&chars, i) => {
+                match crate::scan::array_end(&chars, i) {
+                    Some(end) => {
+                        cur.extend(&chars[i..end]);
+                        i = end;
+                        continue;
+                    }
+                    None => cur.push(c),
+                }
+            }
             // A comment: a `#` that starts a word, to the end of its line.
             // bash, zsh and PowerShell read none of it; cmd.exe has no
             // comments and reads it as words. So the walk still splits it
@@ -118,8 +212,13 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
             // (`comment_as_words`).
             '#' if !in_comment && starts_comment(&chars, i) => {
                 in_comment = true;
+                comment = Some(i);
                 let ends = chars[i..].iter().position(|&c| c == '\n');
                 cur_spans.push((i, ends.map_or(chars.len(), |n| i + n)));
+                cur.push(c);
+            }
+            '`' if !in_comment => {
+                in_ticks = !in_ticks;
                 cur.push(c);
             }
             '&' if i + 1 < chars.len() && chars[i + 1] == '&' => {
@@ -128,7 +227,7 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
                     &mut cur,
                     &mut cur_redirects,
                     &chars[seg_start..i],
-                    seg_start,
+                    Begins::new(seg_start, comment),
                     &mut cur_spans,
                     Joiner::And,
                 );
@@ -148,7 +247,7 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
                     &mut cur,
                     &mut cur_redirects,
                     &chars[seg_start..i],
-                    seg_start,
+                    Begins::new(seg_start, comment),
                     &mut cur_spans,
                     Joiner::Background,
                 );
@@ -213,7 +312,8 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
                         .iter()
                         .take_while(|d| {
                             !(d.is_whitespace()
-                                || matches!(d, ';' | '|' | '&' | '(' | ')' | '<' | '>'))
+                                || matches!(d, ';' | '|' | '&' | '(' | ')' | '<' | '>')
+                                || in_ticks && **d == '`')
                         })
                         .collect();
                     let digits = word.trim_end_matches('-');
@@ -235,8 +335,8 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
                             && word.len() - digits.len() <= 1);
                     if !word.is_empty() && !is_descriptor && !prev_is_amp && !prev_is_lt {
                         cur.extend(&chars[j + 1..k]);
-                        let (target, end) = target_word(&chars, &mut cur, k, in_comment);
-                        if !target.is_empty() && !is_sink(&target) {
+                        let (target, end) = target_word(&chars, &mut cur, k, in_comment, in_ticks);
+                        if !target.is_empty() && !is_sink(&target) && !is_a_command(&target) {
                             cur_redirects.push(Overwrite { target, truncates });
                         }
                         cur_spans.push((start, end));
@@ -258,14 +358,28 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
                     cur.push(chars[j]);
                     j += 1;
                 }
+                let blanks = j > 0 && chars[j - 1].is_whitespace();
+                if chars.get(j) == Some(&'(') && blanks && !in_comment {
+                    // An expression that names the file, to PowerShell alone
+                    // (`> (Join-Path a b)`): bash runs no such line.
+                    if let Some(end) = crate::scan::past_brackets(&chars, j, '(', ')') {
+                        let target: String = chars[j..end].iter().collect();
+                        cur.push_str(&target);
+                        cur_redirects.push(Overwrite { target, truncates });
+                        cur_spans.push((start, end));
+                        i = end;
+                        continue;
+                    }
+                }
                 if chars.get(j) == Some(&'(') {
                     // process substitution: `tee >(gzip)` hands tee a pipe,
                     // not a file — hand the paren back to the walk
                     i = j;
                     continue;
                 }
-                let (target, end) = target_word(&chars, &mut cur, j, in_comment);
-                if !target.is_empty() && !prev_is_lt && !is_sink(&target) {
+                let (target, end) = target_word(&chars, &mut cur, j, in_comment, in_ticks);
+                if !target.is_empty() && !prev_is_lt && !is_sink(&target) && !is_a_command(&target)
+                {
                     cur_redirects.push(Overwrite { target, truncates });
                 }
                 // A sink or a duplication still occupies the command line;
@@ -285,7 +399,7 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
                     &mut cur,
                     &mut cur_redirects,
                     &chars[seg_start..i],
-                    seg_start,
+                    Begins::new(seg_start, comment),
                     &mut cur_spans,
                     joiner,
                 );
@@ -295,18 +409,19 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
                 seg_start = i + 1;
             }
             ';' | '\n' => {
-                if c == '\n' {
-                    in_comment = false;
-                }
                 flush(
                     &mut segments,
                     &mut cur,
                     &mut cur_redirects,
                     &chars[seg_start..i],
-                    seg_start,
+                    Begins::new(seg_start, comment),
                     &mut cur_spans,
                     Joiner::Sequence,
                 );
+                if c == '\n' {
+                    in_comment = false;
+                    comment = None;
+                }
                 seg_start = i + 1;
                 // A heredoc's body starts on the line after the one that
                 // named it and is data to the shell, which finds its end by
@@ -364,6 +479,7 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
                             read_lines(&mut segments, &chars[from..to], data_lines);
                             for seg in &mut segments[first..] {
                                 seg.prose = prose;
+                                seg.apart = from + 1;
                             }
                         }
                     }
@@ -442,9 +558,9 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
                     });
                     end
                 } else {
-                    let (target, end) = target_word(&chars, &mut cur, j, in_comment);
+                    let (target, end) = target_word(&chars, &mut cur, j, in_comment, in_ticks);
                     let reads = start == i || chars[start..i] == ['0'];
-                    if reads && !in_comment {
+                    if reads && !in_comment && !is_a_command(&target) {
                         let raw: String = chars[j..end].iter().collect();
                         let words = crate::pg::shell_tokens(&raw);
                         if let Some(word) = words.into_iter().next() {
@@ -481,7 +597,7 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
         &mut cur,
         &mut cur_redirects,
         &chars[seg_start..],
-        seg_start,
+        Begins::new(seg_start, comment),
         &mut cur_spans,
         Joiner::End,
     );
@@ -600,7 +716,7 @@ impl PendingHeredoc {
 /// Where a heredoc's word ends: at the first metacharacter outside quotes
 /// (whitespace, `|`, `&`, `;`, `(`, `)`, `<`, `>`), as in the shell. An
 /// escaped character is part of the word.
-fn heredoc_word_end(chars: &[char], mut j: usize) -> usize {
+pub(crate) fn heredoc_word_end(chars: &[char], mut j: usize) -> usize {
     let mut quote: Option<char> = None;
     while j < chars.len() {
         let d = chars[j];
@@ -628,7 +744,7 @@ fn heredoc_word_end(chars: &[char], mut j: usize) -> usize {
 /// `E"OF`, `"E\xOF"` is `E\xOF`, `E\"OF` is `E"OF`). `None` for a word that
 /// is empty, spans lines, leaves a quote open, or uses `$'…'` or `$"…"`,
 /// whose removal the walk does not model.
-fn heredoc_delimiter(raw: &str) -> Option<(String, bool)> {
+pub(crate) fn heredoc_delimiter(raw: &str) -> Option<(String, bool)> {
     let mut out = String::new();
     let mut literal = false;
     let mut quote: Option<char> = None;
@@ -681,6 +797,10 @@ fn heredoc_bodies(
     for h in heredocs {
         let start = pos;
         let mut body_end = None;
+        // A line that ends in a backslash takes the next one with it where
+        // the shell expands the body, and what stands on that one ends
+        // nothing.
+        let mut joined = false;
         while pos < chars.len() {
             let line_start = pos;
             let line_end = chars[pos..]
@@ -694,11 +814,14 @@ fn heredoc_bodies(
             } else {
                 line.as_str()
             };
-            let ends = match &h.delim {
-                Some(d) if exact => d == line,
-                Some(d) => d.trim() == line.trim(),
-                None => false,
-            };
+            let ends = !joined
+                && match &h.delim {
+                    Some(d) if exact => d == line,
+                    Some(d) => d.trim() == line.trim(),
+                    None => false,
+                };
+            let slashes = line.chars().rev().take_while(|c| *c == '\\').count();
+            joined = !h.literal && slashes % 2 == 1;
             if ends {
                 body_end = Some(line_start);
                 break;
@@ -1116,6 +1239,12 @@ pub fn without_comment(segment: &str) -> Option<String> {
     (!before.trim().is_empty()).then(|| before.to_string())
 }
 
+/// `text` without the comment it ends in: what a parenthesis or a backtick
+/// opens or closes, none does in there.
+pub(crate) fn uncommented(text: &str) -> &str {
+    comment_at(text).map_or(text, |at| &text[..at])
+}
+
 /// Where the comment a segment ends in begins, as a byte index.
 fn comment_at(segment: &str) -> Option<usize> {
     if !segment.contains('#') {
@@ -1131,7 +1260,7 @@ fn comment_at(segment: &str) -> Option<usize> {
             (_, Some(_)) => {}
             (c @ ('\'' | '"'), None) => quote = Some(c),
             ('$', None) if chars.get(i + 1) == Some(&'{') => {
-                if let Some(end) = crate::params::brace_end(&chars, i + 1) {
+                if let Some(end) = crate::scan::brace_end(&chars, i + 1, false) {
                     i = end;
                     continue;
                 }
@@ -1153,7 +1282,16 @@ fn comment_at(segment: &str) -> Option<usize> {
 pub fn own_words(segment: &str) -> Option<String> {
     let mut read = split_with(segment, false).into_iter();
     let (mut own, more) = (read.next()?, read.next());
-    strip_subshell_parens(&mut own);
+    spell_out_front(&mut own);
+    // Read alone, `ls)` closes a subshell, and `a) ls` is an arm.
+    let arm = flow::front(&own.text, 0, Stands::Arm).end < own.text.trim_end().len();
+    let stands = if arm { Stands::Arm } else { Stands::Plain };
+    strip_subshell_parens(&mut own, stands);
+    // The last one of a backtick substitution ends in the backtick that
+    // closes it: ``rm -rf /` > log``.
+    if unquoted_backticks(&own.text) % 2 == 1 && own.command.trim_end().ends_with('`') {
+        strip_closing_backtick(&mut own);
+    }
     let words = own.command.trim();
     (more.is_none() && !words.is_empty() && words != segment.trim()).then(|| words.to_string())
 }
@@ -1185,6 +1323,26 @@ fn span_start(chars: &[char], seg_start: usize, op: usize) -> usize {
     }
 }
 
+/// Whether the `((` at `i` stands where arithmetic may: at the start of a
+/// command (`((n++))`, `while ((n < 3))`), behind a `for`, or in a `$((…))`.
+fn begins_arithmetic(chars: &[char], i: usize) -> bool {
+    i.checked_sub(1).is_none_or(|k| {
+        chars[k].is_whitespace() || matches!(chars[k], '$' | ';' | '&' | '|' | '(' | '{' | '!')
+    })
+}
+
+/// Whether the `(` at `i` opens an array: `files=(`, `files+=(`, `row[2]=(`.
+fn opens_an_array(chars: &[char], i: usize) -> bool {
+    let Some(at) = i.checked_sub(1).filter(|k| chars[*k] == '=') else {
+        return false;
+    };
+    let ahead = chars[..at].iter().rev();
+    ahead
+        .copied()
+        .find(|x| *x != '+')
+        .is_some_and(|x| x.is_alphanumeric() || matches!(x, '_' | ']'))
+}
+
 /// The descriptor after `>&` or `<&`: digits, or `-` to close. Pushed to
 /// the text verbatim; returns the index after it.
 fn descriptor(chars: &[char], cur: &mut String, mut j: usize) -> usize {
@@ -1195,8 +1353,24 @@ fn descriptor(chars: &[char], cur: &mut String, mut j: usize) -> usize {
     j
 }
 
+/// Whether a substitution that this text closes begins at `j`: `$(`, `<(`,
+/// `>(` or a backtick.
+fn holds_a_command(chars: &[char], j: usize) -> bool {
+    match (chars[j], chars.get(j + 1)) {
+        ('$' | '<' | '>', Some('(')) => crate::scan::substitution_end(chars, j + 2).is_some(),
+        ('`', _) => chars[j + 1..].contains(&'`'),
+        _ => false,
+    }
+}
+
+/// Whether a redirection's target is a command's end and no file: `> >(tee
+/// log)`, `< <(git log)`.
+fn is_a_command(target: &str) -> bool {
+    target.starts_with(">(") || target.starts_with("<(")
+}
+
 /// A redirection's target: everything until unquoted whitespace or an
-/// unquoted separator, escapes honored as everywhere else in the walk.
+/// unquoted operator, escapes honored as everywhere else in the walk.
 /// Backslashes are RETAINED in the target string, as they always were for
 /// non-boundary characters. Every character is pushed to the segment text;
 /// returns the target as the shell names it, with the quotes that delimit
@@ -1208,9 +1382,21 @@ fn descriptor(chars: &[char], cur: &mut String, mut j: usize) -> usize {
 /// `".claude"/settings.json` was the name `.claude"/settings.json`, which no
 /// path rule matches. The quotes are the shell's, wherever in the word they
 /// stand; so is the `$` of `$'…'` and `$"…"`.
-fn target_word(chars: &[char], cur: &mut String, mut j: usize, literal: bool) -> (String, usize) {
+///
+/// Until v0.30.3 the next redirection was read as more of the name:
+/// `cat x>>~/.bashrc</dev/null` wrote a file called `~/.bashrc</dev/null`, as
+/// the gate read it, and ran. A `)` ends the word where it closes nothing in
+/// it: cmd takes `report(1).txt` for a name.
+fn target_word(
+    chars: &[char],
+    cur: &mut String,
+    mut j: usize,
+    literal: bool,
+    in_ticks: bool,
+) -> (String, usize) {
     let mut target = String::new();
     let mut quote: Option<char> = None;
+    let mut open = 0;
     while j < chars.len() {
         let d = chars[j];
         match quote {
@@ -1248,16 +1434,30 @@ fn target_word(chars: &[char], cur: &mut String, mut j: usize, literal: bool) ->
             // A parameter expansion is the target's, to its matching brace
             // (`split_with`): `>> ${T%|}` names one file and runs no pipe.
             None if !literal && d == '$' && chars.get(j + 1) == Some(&'{') => {
-                if let Some(end) = crate::params::brace_end(chars, j + 1) {
+                if let Some(end) = crate::scan::brace_end(chars, j + 1, false) {
                     cur.extend(&chars[j..end]);
                     target.extend(&chars[j..end]);
                     j = end;
                     continue;
                 }
             }
+            // So is a substitution, to where it closes: `> $(date +%F).log`
+            // names one file, and `< <(git log -5)` reads from a command.
+            None if !literal && d == '`' && in_ticks => break,
+            None if !literal && holds_a_command(chars, j) => {
+                let end = crate::scan::past(chars, j + usize::from(d != '`'));
+                cur.extend(&chars[j..end]);
+                target.extend(&chars[j..end]);
+                j = end;
+                continue;
+            }
             None if d.is_whitespace() => break,
-            None if matches!(d, ';' | '\n' | '|') => break,
-            None if d == '&' && !is_redirection_amp(chars, j) => break,
+            None if matches!(d, ';' | '|') => break,
+            None if literal => {}
+            None if matches!(d, '&' | '<' | '>') => break,
+            None if d == '(' => open += 1,
+            None if d == ')' && open == 0 => break,
+            None if d == ')' => open -= 1,
             None => {}
         }
         cur.push(chars[j]);
@@ -1292,7 +1492,7 @@ const POSIX_SHELLS: [&str; 4] = ["sh", "bash", "dash", "zsh"];
 /// (measured Nov 15, 2026, release by release). Now the line is also judged
 /// as each shell that can run it reads it (`Reading::others`, `respelled`,
 /// `Policy::evaluate_command`), and a deny from any reading stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Reading {
     /// As the walk reads it.
     Typed,
@@ -1319,6 +1519,14 @@ pub enum Reading {
     /// assignments not made, and the shell where it was. A variable only
     /// such an assignment sets is unset after the list it is in.
     NotTaken,
+    /// As the walk reads it where the shell takes the n-th way through the
+    /// choices on it, and with nothing that way leaves out (`flow`).
+    Way(u8),
+    /// `Way`, with the turns of its loops read one behind another: what a
+    /// loop gives its name is known in its body, and all the body makes of
+    /// it, `cd "$d"` and `b=$(basename "$f" .txt)` among it, and what one
+    /// turn leaves to the next (`names::turns_for`).
+    Turn(u8),
     /// As the walk reads it, with a pattern opened as the shell opens it
     /// under `dotglob` and `nocaseglob` (zsh's `globdots`): `*` matches a
     /// name that starts with a dot, and case does not count. Set where the
@@ -1336,6 +1544,8 @@ impl Reading {
             | Reading::Unset
             | Reading::Taken
             | Reading::NotTaken
+            | Reading::Way(_)
+            | Reading::Turn(_)
             | Reading::Loose => "bash",
             Reading::Cmd => "cmd",
             Reading::PowerShell => "PowerShell",
@@ -1356,6 +1566,8 @@ impl Reading {
             Reading::NotTaken => {
                 "the line as the shell runs it where no condition on it holds".to_string()
             }
+            Reading::Way(_) => "one of the ways the line can run".to_string(),
+            Reading::Turn(_) => "one of the turns its loop takes".to_string(),
             Reading::Loose => {
                 "the line as the shell opens its patterns with `dotglob` and `nocaseglob` set"
                     .to_string()
@@ -1411,23 +1623,50 @@ impl Reading {
         }
     }
 
-    /// Whether `line` holds a character this reading takes differently
-    /// from `Typed` at all. Every one of them involves a backslash, a
-    /// caret or a backtick, or a parenthesis that opens inside a word
-    /// (`group_as_braces`), so a line with none is read once.
+    /// Whether `line` holds anything this reading takes differently from
+    /// `Typed`: a character a shell reads otherwise (a backslash, a caret, a
+    /// backtick, `$'…'`, a parenthesis that opens inside a word,
+    /// `group_as_braces`), a form only that shell has (`%CD%`, `$pwd`), or
+    /// what gives a name or the shell's folder another value (a condition, a
+    /// loop, an expansion). A line with none of them is read once.
     fn concerns(self, line: &str) -> bool {
         match self {
             Reading::Typed => false,
             // `$'my file'` is the name between its quotes, with a backslash
             // in it or not.
             Reading::Posix => line.contains('\\') || line.contains("$'") || has_group(line),
-            Reading::Cmd => line.contains('\\') || line.contains('^'),
-            Reading::PowerShell => line.contains('\\') || line.contains('`'),
+            Reading::Cmd => line.contains(['\\', '^']) || crate::cmd::spelled(line).is_some(),
+            Reading::PowerShell => {
+                line.contains(['\\', '`']) || crate::powershell::spelled(line).is_some()
+            }
             Reading::Unset => crate::params::unset_differs(line),
-            Reading::Zsh => crate::params::zsh_differs(line),
+            Reading::Zsh => crate::params::zsh_differs(line) || crate::zsh::spelled(line).is_some(),
             Reading::Taken | Reading::NotTaken => conditions_differ(line),
+            Reading::Way(n) => usize::from(n) < ways_through(line),
+            Reading::Turn(_) => line.contains("for") || line.contains("while"),
             Reading::Loose => line.contains(['*', '?', '[']),
         }
+    }
+
+    /// Whether this reading gives the line's own words other values: what a
+    /// variable holds where every condition holds or none does, or where
+    /// zsh runs the line. What made a rule stand aside for one value
+    /// (`rm -rf $OUT` of a `dist`) is asked again of the other.
+    pub fn other_values(self) -> bool {
+        matches!(
+            self,
+            Reading::Zsh | Reading::Taken | Reading::NotTaken | Reading::Way(_) | Reading::Turn(_)
+        )
+    }
+
+    /// Whether this reading is one of the ways bash may take through the
+    /// line as typed: every command on it is one of the line's, and only
+    /// what the shell holds in front of it can differ.
+    pub fn is_a_way(self) -> bool {
+        matches!(
+            self,
+            Reading::Taken | Reading::NotTaken | Reading::Way(_) | Reading::Turn(_)
+        )
     }
 
     /// Whether this reading is the line as typed, with only its expansions
@@ -1436,38 +1675,14 @@ impl Reading {
     fn expansions_only(self) -> bool {
         matches!(
             self,
-            Reading::Unset | Reading::Zsh | Reading::Taken | Reading::NotTaken | Reading::Loose
+            Reading::Unset
+                | Reading::Zsh
+                | Reading::Taken
+                | Reading::NotTaken
+                | Reading::Way(_)
+                | Reading::Turn(_)
+                | Reading::Loose
         )
-    }
-}
-
-/// `text` without a function's header in front of its body: `f() { cd x`
-/// is `cd x`, as is `function f { cd x`.
-fn without_function_header(text: &str) -> String {
-    let t = text.trim_start();
-    let rest = t
-        .strip_prefix("function ")
-        .map(str::trim_start)
-        .unwrap_or(t);
-    let name_end = rest
-        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')))
-        .unwrap_or(rest.len());
-    if name_end == 0 {
-        return text.to_string();
-    }
-    let after = rest[name_end..].trim_start();
-    let after = after
-        .strip_prefix("()")
-        .map(str::trim_start)
-        .unwrap_or(after);
-    if !(t.starts_with("function ") || rest[name_end..].trim_start().starts_with("()")) {
-        return text.to_string();
-    }
-    match after.strip_prefix('{') {
-        Some(body) if body.starts_with(char::is_whitespace) || body.is_empty() => {
-            body.trim_start().to_string()
-        }
-        _ => text.to_string(),
     }
 }
 
@@ -1486,6 +1701,10 @@ fn conditions_differ(line: &str) -> bool {
         "read ",
         "printf -v",
         "mapfile",
+        "readarray",
+        "getopts",
+        // `set -- a`, `unset a`.
+        "set ",
     ]
     .iter()
     .any(|w| line.contains(w));
@@ -1504,6 +1723,39 @@ fn conditions_differ(line: &str) -> bool {
     .any(|w| line.contains(w));
     moves && conditions
 }
+
+/// How many ways through `line` are read on their own (`Reading::Way`): none
+/// where nothing on it decides what a name holds or where the shell is, and
+/// more than `flow::MOST_WAYS` where not all of them are.
+fn ways_through(line: &str) -> usize {
+    if !conditions_differ(line) {
+        return 0;
+    }
+    reading_as(Reading::Typed, || split_with_ways(line, None)).ways
+}
+
+/// In how many readings the loops of `line`, which starts in `start`, are
+/// read a turn behind another (`Reading::Turn`): none where it has no loop
+/// that gives a name a value, or leaves its next turn another folder or
+/// value.
+pub fn turns_through(line: &str, start: Option<&std::path::Path>) -> usize {
+    if !(line.contains("for") || line.contains("while") || line.contains("until")) {
+        return 0;
+    }
+    reading_as(Reading::Typed, || split_with_ways(line, start)).turns
+}
+
+/// Whether the loops of `line` take more turns than `reading`, a
+/// `Reading::Turn`, has read of them.
+pub fn turns_left(line: &str, start: Option<&std::path::Path>, reading: Reading) -> bool {
+    reading_as(reading, || split_with_ways(line, start)).turns_left
+}
+
+/// How many turns of one loop are read.
+pub const MOST_TURNS: usize = 16;
+
+/// How many turns of all the loops of a line are read behind their first.
+const MOST_PASSES: usize = 64;
 
 /// The reading being judged on this thread (`reading_as`).
 pub(crate) fn current_reading() -> Reading {
@@ -1554,8 +1806,23 @@ pub(crate) fn read_as_powershell() -> bool {
 pub fn other_readings(line: &str, shells: &[Reading]) -> Vec<(Reading, String)> {
     let mut out: Vec<(Reading, String)> = Vec::new();
     let mut wraps: Option<bool> = None;
+    let ways = match shells.contains(&Reading::Taken) {
+        true => ways_through(line),
+        false => 0,
+    };
+    // Where every way through the line is read on its own, all conditions at
+    // once and none of them are ways it cannot take.
+    let every_way = (1..=flow::MOST_WAYS).contains(&ways);
+    let ways = ways.min(flow::MOST_WAYS) as u8;
     for &reading in shells {
-        if !reading.concerns(line) {
+        let whole = matches!(reading, Reading::Taken | Reading::NotTaken);
+        if !reading.concerns(line) || whole && every_way {
+            continue;
+        }
+        // With its short forms written out, where it has any.
+        if reading == Reading::Zsh {
+            let read = crate::zsh::spelled(line).unwrap_or_else(|| line.to_string());
+            out.push((reading, read));
             continue;
         }
         // The same line, its expansions read another way
@@ -1582,6 +1849,8 @@ pub fn other_readings(line: &str, shells: &[Reading]) -> Vec<(Reading, String)> 
             out.push((reading, read));
         }
     }
+    // The ways through a line are bash's, as what its conditions leave is.
+    out.extend((0..ways).map(|n| (Reading::Way(n), line.to_string())));
     out
 }
 
@@ -1618,8 +1887,19 @@ pub fn respelled(line: &str, reading: Reading) -> Option<String> {
     if !reading.concerns(line) || reading.expansions_only() {
         return None;
     }
-    let read = respell(line, reading, false);
+    let read = in_own_forms(respell(line, reading, false), reading);
     (read != line).then_some(read)
+}
+
+/// `line`, which `reads_as` reads, with that shell's own forms written as
+/// bash's.
+fn in_own_forms(line: String, reads_as: Reading) -> String {
+    let spelled = match reads_as {
+        Reading::Cmd => crate::cmd::spelled(&line),
+        Reading::PowerShell => crate::powershell::spelled(&line),
+        _ => None,
+    };
+    spelled.unwrap_or(line)
 }
 
 /// A character the walk gives no meaning to wherever it stands in a word.
@@ -2179,6 +2459,35 @@ const MAX_INNER_DEPTH: usize = 8;
 /// is refused the same way (`Segment::unread`).
 const MAX_INNER_COMMANDS: usize = 100;
 
+/// What one line has been read for so far, at every depth together.
+#[derive(Default)]
+struct Read {
+    /// The commands taken out of the words of others.
+    commands: usize,
+    /// The most ways there are through it, or through one it hands to a
+    /// shell.
+    ways: usize,
+    /// In how many readings its loops are read (`turns_through`).
+    turns: usize,
+    /// How many turns of its loops are read behind their first, and whether
+    /// some are not.
+    passes: usize,
+    turns_left: bool,
+    /// Where the line starts, for the names the shell has for the folder it
+    /// is in (`folders`).
+    start: Option<std::path::PathBuf>,
+}
+
+/// A line as its commands, how many ways there are through it, in how many
+/// readings its loops are read, and whether that leaves turns out.
+#[derive(Debug, Clone, Default)]
+struct Through {
+    segments: Vec<Segment>,
+    ways: usize,
+    turns: usize,
+    turns_left: bool,
+}
+
 /// `split_segments`, and then through every POSIX shell `-c` string found,
 /// and every string `cmd /c` or `powershell -Command` is handed (#64).
 ///
@@ -2195,53 +2504,122 @@ const MAX_INNER_COMMANDS: usize = 100;
 /// whole command line use this; callers handed one segment's text and
 /// asked about that segment alone keep `split_segments`.
 pub fn split_segments_deep(s: &str) -> Vec<Segment> {
+    split_segments_from(s, None)
+}
+
+/// `split_segments_deep` of a line that starts in `start`: a path spelled
+/// with one of the shell's own names for the folder it is in (`$PWD`,
+/// `$(pwd)`, `~-`) is read as the one it is (`folders`).
+pub fn split_segments_from(s: &str, start: Option<&std::path::Path>) -> Vec<Segment> {
     // The line itself is taken as given. A string a wrapper hands to a
     // shell (`sh -c '…'`, `eval '…'`) is a command line of its own, read by
     // that shell: while another reading of the line is being judged
     // (`reading_as`), it is respelled as bash reads it before it is split.
     // `sh -c 'echo x > .cl\aude/settings.json'` writes
     // `.claude/settings.json`.
+    split_with_ways(s, start).segments
+}
+
+/// `split_segments_from`, and how many ways there are through the line, or
+/// through one it hands to a shell (`Flow::ways`).
+fn split_with_ways(s: &str, start: Option<&std::path::Path>) -> Through {
     let reading = READING.with(|r| r.get());
-    let mut out = expand_line(s, true, reading);
-    // As `split_with` checks a line, for the whole of it read through its
-    // wrappers, and with each heredoc's write followed to where it lands.
-    if out.iter().any(|seg| seg.literal_body)
-        && (!out.iter().all(quiet) || out.iter().any(lands_where_it_runs))
-    {
-        out = expand_line(s, false, reading);
+    let start = start
+        .filter(|_| crate::folders::starts_matter(s))
+        .map(Into::into);
+    // The rules, the preview and the copy each ask for the same line in the
+    // same readings, and a line that writes three files is long to read.
+    let places = (crate::delete::home_dir(), start.clone());
+    let asked = (reading, places, s.to_string());
+    if let Some(known) = SPLIT.with(|k| k.borrow().get(&asked).cloned()) {
+        return known;
     }
-    // A body kept read is data (`Segment::body_line`) unless the line writes
-    // a file that runs on its own once its `cd`s are followed: that body is
-    // code that will run, and every line of it is a command, as before.
-    if out.iter().any(|seg| seg.body_line) && out.iter().any(writes_where_it_runs) {
-        for seg in &mut out {
-            seg.body_line = false;
-        }
+    let out = split_deep_as(s, start, reading);
+    if out.segments.len() > 1 {
+        SPLIT.with(|k| {
+            let mut known = k.borrow_mut();
+            if known.len() >= MOST_SPLIT {
+                known.clear();
+            }
+            known.insert(asked, out.clone());
+        });
     }
     out
 }
 
+/// How many lines `split_segments_deep` remembers on one thread.
+const MOST_SPLIT: usize = 64;
+
+/// The home a `~` in a value stands for, and where the line starts.
+type Places = (Option<std::path::PathBuf>, Option<std::path::PathBuf>);
+type Split = std::collections::HashMap<(Reading, Places, String), Through>;
+
+thread_local! {
+    /// The lines split on this thread. A split reads the line, the two
+    /// places its names stand for, and what the disk and the environment say
+    /// of the folders it names (`folders`), none of which changes while one
+    /// call is judged.
+    static SPLIT: std::cell::RefCell<Split> = std::cell::RefCell::default();
+}
+
+fn split_deep_as(s: &str, start: Option<std::path::PathBuf>, reading: Reading) -> Through {
+    let mut through = expand_line(s, true, start.clone(), reading);
+    // As `split_with` checks a line, for the whole of it read through its
+    // wrappers, and with each heredoc's write followed to where it lands.
+    let out = &through.segments;
+    if out.iter().any(|seg| seg.literal_body)
+        && (!out.iter().all(quiet) || out.iter().any(lands_where_it_runs))
+    {
+        through = expand_line(s, false, start, reading);
+    }
+    let out = &mut through.segments;
+    // A body kept read is data (`Segment::body_line`) unless the line writes
+    // a file that runs on its own once its `cd`s are followed: that body is
+    // code that will run, and every line of it is a command, as before.
+    if out.iter().any(|seg| seg.body_line) && out.iter().any(writes_where_it_runs) {
+        for seg in out.iter_mut() {
+            seg.body_line = false;
+        }
+    }
+    out.retain(|seg| !seg.unreached);
+    through
+}
+
 /// `split_segments_deep`'s reading, with literal heredoc bodies stepped over
 /// as data where `bodies` allows it.
-fn expand_line(s: &str, bodies: bool, reading: Reading) -> Vec<Segment> {
+fn expand_line(
+    s: &str,
+    bodies: bool,
+    start: Option<std::path::PathBuf>,
+    reading: Reading,
+) -> Through {
     let segments = if bodies {
         split_segments(s)
     } else {
         split_with(s, false)
     };
     let mut out = Vec::new();
-    let mut read = 0;
+    let mut read = Read {
+        start,
+        ..Read::default()
+    };
     expand_into(
         &mut out,
         segments,
         None,
         0,
         RunDir::Start,
+        &[],
         bodies,
         &mut read,
         reading,
     );
-    out
+    Through {
+        segments: out,
+        ways: read.ways,
+        turns: read.turns,
+        turns_left: read.turns_left,
+    }
 }
 
 /// Expands `segments` into `out`, starting in `start`, and returns where the
@@ -2250,7 +2628,8 @@ fn expand_line(s: &str, bodies: bool, reading: Reading) -> Vec<Segment> {
 /// string runs in a child, so its `cd` does not. `bodies` is whether the
 /// line these segments came from let a literal heredoc's body be stepped
 /// over (`split_with`); a string read here inherits it, and keeps it only
-/// while its wrapper's output stays where the line's goes.
+/// while its wrapper's output stays where the line's goes. `known` is what
+/// the shell has assigned before the first of them.
 #[allow(clippy::too_many_arguments)]
 fn expand_into(
     out: &mut Vec<Segment>,
@@ -2258,8 +2637,9 @@ fn expand_into(
     via: Option<&str>,
     depth: usize,
     start: RunDir,
+    known: &[(String, String)],
     bodies: bool,
-    read: &mut usize,
+    read: &mut Read,
     reading: Reading,
 ) -> RunDir {
     // A variable assigned earlier in the same command line, in the clear, is
@@ -2270,7 +2650,18 @@ fn expand_into(
     // own pass starts empty) and nothing comes from the environment.
     // A name assigned twice is the later value from that point on, which
     // is what the shell would do.
-    let mut bindings: Vec<(String, String)> = Vec::new();
+    let mut bindings: Vec<(String, String)> = known.to_vec();
+    // A heredoc's body is read apart, in the shell its line has left and
+    // with nothing of its own carried on: to the shell it is text, as a
+    // comment is. Until 0.30.3 its lines stood in the list with the line's
+    // commands, so a Python program's `S='dist'` was the shell's `S` from
+    // there on, and `rm -rf "$S"` behind it was read as a delete of `dist`
+    // where the shell deletes what the line had put in `S`.
+    let (mut segments, apart) = without_texts(segments);
+    for seg in &mut segments {
+        strip_continuation(seg);
+        spell_out_front(seg);
+    }
     // The bindings in force where each open `( … )` began: an assignment
     // inside a subshell is gone when it closes.
     let mut binding_scopes: Vec<Vec<(String, String)>> = Vec::new();
@@ -2288,42 +2679,216 @@ fn expand_into(
     // a condition, in a body or after `||` or `&&` made and kept, or not
     // made at all. The line as typed leaves the shell somewhere unknown
     // after one, and the variable unread.
-    let taken = reading == Reading::Taken;
     let not_taken = reading == Reading::NotTaken;
+    // The names given a value the walk does not hold.
+    let mut unread: Vec<String> = Vec::new();
     // Where none does, what an assignment behind `&&` or `||` put in place
     // of: it stands to the end of its list, which runs on only if it was
     // made, and after the list the variable is what it was before, or unset.
     // `./build.sh && W=/srv/x; rsync -a --delete pack/ "$W/"` is `rsync -a
     // --delete pack/ "/"` when the build fails (0.30.1).
     let mut behind_a_condition: Vec<(String, Option<String>)> = Vec::new();
-    let groups = brace_groups(&segments, last_stage_own);
-    let mut group_binding_scopes: Vec<Vec<(String, String)>> = Vec::new();
-    let mut inner: Vec<Segment> = Vec::new();
-    // Whether each segment may not run at all: inside `if`/`while`/`until`/
-    // `for`/`case`/`select`, or after a stripped keyword (`then cd x`). A
-    // `cd` there may or may not have happened.
-    let mut conditional: Vec<bool> = Vec::new();
+    let mut group_scopes: Vec<GroupScope> = Vec::new();
+    // Where the list each segment is in began, for one sent to the
+    // background, which runs in a subshell as a whole; with those of the
+    // lists around the blocks, groups and subshells open there.
+    let mut list_from: Vec<(String, String)> = Vec::new();
+    let mut lists_around: Vec<Vec<(String, String)>> = Vec::new();
     let mut control_depth = 0usize;
-    // What each segment's `cd` does, read from its own words with the
-    // bindings before it applied: `D=../wt; cd $D` moves to `../wt`.
-    let mut cds: Vec<Option<CdEffect>> = Vec::new();
-    let mut parens: Vec<Parens> = Vec::new();
+    // The loops open here whose turns are read one behind another.
+    let mut loops: Vec<Loop> = Vec::new();
+    // What the line gave a name word for word (`params::texts`).
+    let mut texts: Vec<(String, String)> = Vec::new();
     let mut prev: Option<Joiner> = None;
     // Inside a backtick substitution that began in an earlier segment.
     let mut tick_open = false;
-    for mut seg in segments {
+    // Which segments are the patterns of a `case` and no commands, and
+    // where an arm may begin.
+    let (stands, or) = flow::case_patterns(&segments);
+    for i in or {
+        segments[i].joiner = Joiner::Sequence;
+    }
+    let mut groups = brace_groups(&segments, &stands, last_stage_own, reading);
+    let spans = groups.groups.iter();
+    let spans: Vec<(usize, usize, bool)> = spans.map(|g| (g.opens, g.closes, g.function)).collect();
+    let flow = flow::Flow::of(
+        &segments,
+        &stands,
+        &spans,
+        turns(&segments, &stands, &apart),
+    );
+    // Refused as it stands (`Policy::judged_by`).
+    if flow.too_deep {
+        out.extend(segments.into_iter().take(1));
+        return start;
+    }
+    read.ways = read.ways.max(flow.ways() + usize::from(flow.beyond));
+    groups.take_blocks(&segments, &flow.spans, last_stage_own, reading);
+    // The way of those through the line that is read (`Reading::Way`). Its
+    // loops (`Reading::Turn`) are read with each turn on the same way, and
+    // then with each on the next one.
+    let in_turns = match reading {
+        Reading::Typed | Reading::Turn(_) => flow.ways_in_turns(),
+        _ => Vec::new(),
+    };
+    let ways = in_turns.len();
+    let mut way = match reading {
+        Reading::Way(n) => Some(usize::from(n)),
+        Reading::Turn(n) => in_turns.get(usize::from(n) % ways.max(1)).copied(),
+        _ => None,
+    };
+    let changes = matches!(reading, Reading::Turn(n) if ways > 0 && usize::from(n) / ways % 2 == 1);
+    // The variables a line does not assign are unset on the way where every
+    // condition holds too: `if true; then cd $NOPE && echo x > .npmrc; fi`
+    // goes home as `cd $NOPE && …` does.
+    let taken = matches!(reading, Reading::Taken | Reading::Unset)
+        || matches!(reading, Reading::Turn(_)) && way.is_none();
+    let backgrounds = segments.iter().any(|s| s.joiner == Joiner::Background);
+    // Which segments hold a backtick that opens or closes one they do not
+    // close or open. The split cuts no string, so it stands outside every
+    // quote; PowerShell's escapes (``"done`n"``) stand in them.
+    let odd_ticks: Vec<bool> = segments
+        .iter()
+        .map(|s| backticks_outside(&s.text, true) % 2 == 1)
+        .collect();
+    let mut here = start;
+    // Whether a move is left out on the way that is read.
+    let mut stayed = false;
+    // A `( … )` subshell or a `$( … )` substitution split across segments:
+    // where the shell was when it opened, restored when it closes.
+    // With it the list it stands in, which goes on where it closes: behind
+    // `(cd build; make) &` the shell is where the list began, and not where
+    // the last `;` inside the parentheses left it.
+    let mut subshells: Vec<Outside> = Vec::new();
+    let mut prev_joiner: Option<Joiner> = None;
+    // The `&&`/`||` list the segment belongs to. Within a list, a segment
+    // after a `cd` runs only where that `cd` went. Once the list ends (`;`,
+    // a newline), what follows runs whether or not the list's `cd` ran, so
+    // the list's moves count only if each one is certain to have been
+    // attempted: first in the list, or after nothing but other `cd`s.
+    // Where each open `{ … }` that runs in a subshell began.
+    let mut group_dirs: Vec<Outside> = Vec::new();
+    let mut list_start = here.clone();
+    let mut list_only_cds = true;
+    let mut list_uncertain = false;
+    let mut list_exit_guarded = false;
+    // The lists around the blocks open here, which go on where each closes.
+    let mut block_lists: Vec<Outside> = Vec::new();
+    // Where the reading is of one way the line runs, a move was made or it
+    // was not, and nothing after it is in doubt.
+    let certain = taken || way.is_some();
+    let joiners: Vec<Joiner> = segments.iter().map(|s| s.joiner).collect();
+    // Which segments leave the shell, for a `cd x || exit`.
+    let leaves: Vec<bool> = match joiners.contains(&Joiner::Or) {
+        true => segments
+            .iter()
+            .zip(&stands)
+            .map(|(seg, stands)| {
+                let mut seg = seg.clone();
+                strip_subshell_parens(&mut seg, *stands);
+                strip_control_keywords(&mut seg, *stands);
+                matches!(seg.text.split_whitespace().next(), Some("exit" | "return"))
+            })
+            .collect(),
+        false => Vec::new(),
+    };
+    // What the own words of each segment read so far are, for a literal
+    // piped into a shell (`runner_lines`).
+    let mut commands: Vec<String> = vec![String::new(); segments.len()];
+    // What each of them says, for the stages of a pipeline before each one
+    // (`Segment::upstream`), and for the names read before one.
+    let mut written: Vec<String> = vec![String::new(); segments.len()];
+    // The aliases set earlier on the line, in order (`alias_definitions`).
+    let mut aliases: Vec<(String, String)> = Vec::new();
+    // Where the commands of this string stand in `out`, with what each runs
+    // out of its own words, and where its texts write: all of a harness's
+    // own when the string is its startup snapshot (`claude_snapshot`).
+    let mut own_at: Vec<usize> = Vec::new();
+    let mut drawn: Vec<usize> = Vec::new();
+    let mut texts_write: Vec<String> = Vec::new();
+    // Whether the line has a name for the folder it is in, or asks a program
+    // for one (`folders`).
+    let names_folders = segments.iter().any(|s| crate::folders::asked(&s.text));
+    // The names it has given to what it starts (`handed_to`).
+    let mut exported: Vec<String> = Vec::new();
+    // The folders it has made, where it moves (`CdStep::made`).
+    let moves_later = segments.len() > 1 && segments.iter().any(|s| cd_effect(&s.text).is_some());
+    let mut made_so_far: Vec<std::path::PathBuf> = Vec::new();
+    // Whether it gives those names values of its own, which a `cd -` follows.
+    let keeps_its_own = segments.iter().any(|s| s.text.contains("PWD="));
+    let mut at = 0;
+    while at < segments.len() {
+        let i = at;
+        // A loop that ends here takes its next turn, with what the one before
+        // it left.
+        if let Some(open) = loops.last_mut().filter(|l| l.to == i) {
+            let over = flow.broken(open.from, i, way);
+            let turn = open.left.next().filter(|_| !over);
+            read.turns_left |= turn.is_some() && read.passes == MOST_PASSES;
+            if let Some(names) = turn.filter(|_| read.passes < MOST_PASSES) {
+                read.passes += 1;
+                let known = names.iter().any(|(_, value)| value.is_some());
+                for (name, value) in names {
+                    bindings.retain(|(n, _)| *n != name);
+                    unread.retain(|n| *n != name);
+                    match value {
+                        Some(value) => bindings.push((name, value)),
+                        None => unread.push(name),
+                    }
+                }
+                let finds = (here.clone(), bindings.clone(), unread.clone());
+                if !known && open.found.as_ref() == Some(&finds) {
+                    open.left = Vec::new().into_iter();
+                    continue;
+                }
+                open.found = Some(finds);
+                if changes {
+                    let own = in_turns.iter().position(|w| Some(*w) == way).unwrap_or(0);
+                    let mut others = (1..=ways).map(|k| in_turns[(own + k) % ways]);
+                    way = others.find(|w| flow.runs(open.from + 1, *w)).or(way);
+                }
+                (prev, prev_joiner) = (Some(joiners[open.from]), Some(joiners[open.from]));
+                list_start = here.clone();
+                (list_only_cds, list_uncertain, list_exit_guarded) = (true, false, false);
+                at = open.from + 1;
+                continue;
+            }
+            way = open.way;
+            loops.pop();
+        }
+        at += 1;
+        let mut seg = segments[i].clone();
+        if names_folders {
+            crate::folders::bind(&mut bindings, &here, read.start.as_deref());
+        }
+        for (_, body) in apart.iter().filter(|(at, _)| *at == i) {
+            let from = out.len();
+            texts_write.extend(written_by(body, &bindings));
+            read_a_text(
+                out,
+                body.clone(),
+                via,
+                depth,
+                &here,
+                &bindings,
+                read,
+                reading,
+            );
+            drawn.extend(from..out.len());
+        }
         if let Some(v) = via {
             seg.via = Some(v.to_string());
         }
-        let mut pp = strip_subshell_parens(&mut seg);
+        let mut pp = strip_subshell_parens(&mut seg, stands[i]);
         // A backtick substitution the split cut at a `;` or `&&` inside it
-        // is a subshell the same way when it opens with a `cd`: it opens
-        // in that segment and closes in the next one with an odd backtick,
-        // whose closing backtick comes off the words its targets are read
-        // from, as a closing `)` does (`` x=`cd .claude && echo {} >
-        // settings.json` `` wrote to ``settings.json` ``, which no path
-        // rule names). Any other odd backtick is left alone: to PowerShell
-        // it is an escape (``"done`n"``), and nothing opens there. A
+        // is a subshell the same way when a later segment closes it, or it
+        // opens with a `cd`: it opens in that segment and closes in the
+        // next one with an odd backtick, whose closing backtick comes off
+        // the words its targets are read from, as a closing `)` does (``
+        // x=`cd .claude && echo {} > settings.json` `` wrote to
+        // ``settings.json` ``, which no path rule names). Any other odd
+        // backtick is left alone: to PowerShell it is an escape
+        // (``"done`n"``), and nothing opens there. A
         // segment read on its own (`resolve::command_targets` splits one
         // segment's text again) has lost the one that opened it; there a
         // lone backtick at the very end comes off the same words, and
@@ -2333,13 +2898,18 @@ fn expand_into(
                 strip_closing_backtick(&mut seg);
                 pp.closes += 1;
                 tick_open = false;
-            } else if seg.text.trim_end().ends_with('`') {
+            } else if [&seg.text, &seg.command]
+                .iter()
+                .any(|t| t.trim_end().ends_with('`'))
+            {
                 strip_closing_backtick(&mut seg);
-            } else if inner_commands(&seg.text)
-                .last()
-                .is_some_and(|c| !c.closed && cd_effect(&c.text).is_some())
+            } else if odd_ticks[i] && odd_ticks[i + 1..].contains(&true)
+                || inner_commands(&seg.text)
+                    .last()
+                    .is_some_and(|c| !c.closed && cd_effect(&c.text).is_some())
             {
                 pp.opens += 1;
+                pp.within += 1;
                 tick_open = true;
             }
         }
@@ -2347,13 +2917,28 @@ fn expand_into(
         if !gated {
             for (name, before) in behind_a_condition.drain(..).rev() {
                 bindings.retain(|(n, _)| n != &name);
-                bindings.push((name, before.unwrap_or_default()));
+                bindings.extend(
+                    before
+                        .or_else(|| ungiven(&written, &unread, &name))
+                        .map(|v| (name, v)),
+                );
             }
         }
-        let k = inner.len();
-        if groups.opens_subshell(k) {
-            group_binding_scopes.push(bindings.clone());
+        let k = i;
+        if backgrounds {
+            if !matches!(prev, Some(Joiner::And | Joiner::Or | Joiner::Pipe)) {
+                list_from = bindings.clone();
+            }
+            for _ in 0..pp.opens + usize::from(groups.first_of_one(k)) + flow.opens[k] {
+                lists_around.push(std::mem::replace(&mut list_from, bindings.clone()));
+            }
         }
+        group_scopes.extend(groups.opening(k).into_iter().map(|g| GroupScope {
+            before: bindings.clone(),
+            own: Vec::new(),
+            given: Vec::new(),
+            function: g.function,
+        }));
         for _ in 0..pp.opens {
             binding_scopes.push(bindings.clone());
         }
@@ -2361,38 +2946,45 @@ fn expand_into(
             bindings.retain(|(n, _)| n != &name);
             bindings.push((name, value));
         }
-        // Every control keyword in front of the command opens a level:
-        // `then if x` is a nested `if`, and its `fi` must not close the
-        // outer one.
-        let opened = seg
-            .text
-            .split_whitespace()
-            .take_while(|w| CONTROL_LEADERS.contains(w))
-            .filter(|w| matches!(*w, "if" | "while" | "until" | "for" | "case" | "select"))
-            .count();
-        control_depth += opened;
-        let first = seg.text.split_whitespace().next().unwrap_or("").to_string();
-        let (keyword_only, keyword_stripped) = strip_control_keywords(&mut seg);
-        if keyword_only {
+        control_depth += flow.opens[k];
+        let whole = seg.text.trim().to_string();
+        let (keyword_only, keyword_stripped) = strip_control_keywords(&mut seg, stands[i]);
+        // What came off its front: the word a `case` looks at and an arm's
+        // pattern can hold a command of their own.
+        let in_front = match whole.strip_suffix(seg.text.as_str()) {
+            Some(front) => front.to_string(),
+            None => whole,
+        };
+        if keyword_only || stands[i] == Stands::Pattern {
             seg.keyword = true;
         }
         // `!` in front of a command changes its status and nothing about
         // whether it runs: `! { cd .claude && …; }` runs the `cd`. Until
         // 0.29.0 it was read as a condition, as `then` is.
         let condition = keyword_stripped && seg.leaders.iter().any(|l| l != "!");
-        conditional.push(control_depth > 0 || condition);
-        // After the keyword is off (`then cd x` is a `cd`), and with the
-        // bindings made before this segment. Where every condition holds, a
-        // function's body runs too, and its header comes off.
-        let own_words = if taken {
-            without_function_header(seg.command())
-        } else {
-            seg.command().to_string()
-        };
-        cds.push(cd_effect(&with_bindings(&own_words, &bindings)));
-        if matches!(first.as_str(), "fi" | "done" | "esac") {
-            control_depth = control_depth.saturating_sub(1);
+        // Whether it may not run at all: inside `if`/`while`/`until`/`for`/
+        // `case`/`select`, or after a stripped keyword (`then cd x`). A `cd`
+        // there may or may not have happened.
+        let conditional = control_depth > 0 || condition;
+        // The command's own words, past the keyword, the group's brace, the
+        // `time` and the header of a function, which is read where its body
+        // stands when the line calls it, and with the bindings made before
+        // this segment: `then cd x` is a `cd`.
+        let own_words = seg.command()[flow::command_at(seg.command(), 0)..].to_string();
+        // What it does if it is a `cd`: `D=../wt; cd $D` moves to `../wt`.
+        let mut cd = cd_effect(&with_bindings(&own_words, &bindings));
+        if keeps_its_own && matches!(cd, Some(CdEffect::Kept(Goes::Back))) {
+            let old = bindings.iter().find(|(n, _)| n == "OLDPWD");
+            cd = match old {
+                Some((_, old)) => cd_effect(&format!("cd \"{old}\"")),
+                None => Some(CdEffect::Unknown),
+            };
         }
+        if let Some(CdEffect::To(path) | CdEffect::Pushed(path)) = &cd {
+            let at = read.start.as_ref().and_then(|start| here.places(start).0);
+            cd = crate::folders::sent(path, &own_words, &bindings, &unread, at.as_deref()).or(cd);
+        }
+        control_depth = control_depth.saturating_sub(flow.closes[k]);
         // An assignment under a condition or in a loop body (`then X=…`,
         // `do X=…`) may never run, so it does not bind (#94's rule): the
         // segments after it are read as written. Nor does one in a
@@ -2403,46 +2995,45 @@ fn expand_into(
         let last_stage = last_stage_own && !matches!(seg.joiner, Joiner::Pipe | Joiner::Background);
         let own = (prev != Some(Joiner::Pipe) || groups.first_of_one(k) || last_stage)
             && (!matches!(seg.joiner, Joiner::Pipe | Joiner::Background) || groups.closes_one(k));
+        // The command lines it runs out of a name (`lines_held`).
+        let mut held_lines = lines_held(&seg, &texts);
+        if own {
+            if !texts.is_empty() {
+                let given = crate::params::may_set(&own_words);
+                texts.retain(|(name, _)| !given.contains(name));
+            }
+            texts.extend(crate::params::texts(&own_words));
+        }
         // What the segment assigns, with the values the line assigned
         // before it (`params::assignments`): `U=$T`, `declare T=…`,
         // `read T <<< …`, an array.
-        let made = if taken {
-            true
-        } else if not_taken {
-            !condition && control_depth == 0
-        } else {
-            !condition
+        let made = match way {
+            Some(n) => flow.runs(k, n),
+            None if taken => true,
+            None if not_taken => flow.runs_anyway(k),
+            // What an `if` or a `while` asks runs, whatever it answers.
+            None => !condition || flow.runs_anyway(k) && !gated,
         };
-        let assigned = if made && own && seg.redirects.is_empty() {
-            // The text, which keeps a here-string (`read T <<< x`) the
-            // command's words leave out, and without the `{` of a group
-            // the assignment opens.
-            // The command's words, which a subshell's parentheses are off,
-            // and a here-string the text keeps after them.
-            let words = match (seg.command().contains("<<<"), seg.text.find("<<<")) {
-                (false, Some(at)) => format!("{} {}", seg.command().trim_end(), &seg.text[at..]),
-                _ => seg.command().to_string(),
+        // `local` is an error outside a function, and assigns nothing. zsh
+        // takes it there.
+        let local = own_words.starts_with("local ");
+        let nowhere = local && reading != Reading::Zsh && !groups.in_a_function(k);
+        let assigned = if made && own && !nowhere && seg.redirects.is_empty() {
+            // The command's own words, and a here-string (`read T <<< x`)
+            // the text keeps after them.
+            let words = match (own_words.contains("<<<"), seg.text.find("<<<")) {
+                (false, Some(at)) => format!("{} {}", own_words.trim_end(), &seg.text[at..]),
+                _ => own_words.clone(),
             };
-            let text_owned = if taken {
-                without_function_header(&words)
-            } else {
-                words
-            };
-            let text = text_owned.trim_start();
-            let text = text
-                .strip_prefix('{')
-                .filter(|r| r.starts_with(char::is_whitespace))
-                .unwrap_or(text);
-            // A subshell opened after a keyword (`do (T=…`), which the
-            // parentheses the line starts with leave in place.
-            let text = text.trim_start_matches(['(', ' ']);
+            let text = words.as_str();
             crate::params::assignments(text, &bindings).or_else(|| {
                 // `echo ~/.bashrc | read T`, where the `read` runs in this
                 // shell: what the stage before it prints is its input.
-                let printed = inner
-                    .last()
+                let printed = i
+                    .checked_sub(1)
+                    .map(|before| &commands[before])
                     .filter(|_| prev == Some(Joiner::Pipe))
-                    .and_then(|p: &Segment| literal_printed(p.command(), false))?;
+                    .and_then(|p| literal_printed(p, false))?;
                 let first = text.split_whitespace().next()?;
                 if !matches!(first, "read" | "mapfile" | "readarray")
                     || text.contains("<<")
@@ -2455,6 +3046,62 @@ fn expand_into(
         } else {
             None
         };
+        // What a loop gives its names in each of its turns.
+        let ends_at = flow.spans.iter().find(|(from, _)| *from == k);
+        let ends_at = ends_at.map(|(_, to)| *to).filter(|_| flow.loops(k));
+        let mut turn: Option<crate::names::Turn> = None;
+        if let (Reading::Typed | Reading::Turn(_), Some(to)) = (reading, ends_at) {
+            let place = read.start.as_deref().and_then(|start| here.places(start).0);
+            let upstream = (0..i).rev().take_while(|&k| joiners[k] == Joiner::Pipe);
+            // A stage that opens the substitution the loop is in is its
+            // first command: `x=$(printf '%s\n' a | while read d; …)`.
+            let opened = |text: &str| {
+                let cut = inner_commands(text).pop().filter(|c| !c.closed);
+                cut.map_or_else(|| text.to_string(), |c| c.text)
+            };
+            let upstream: Vec<String> = upstream.map(|k| opened(&written[k])).collect();
+            let known = (bindings.as_slice(), texts.as_slice());
+            // A loop that opens a substitution a name is given: `x=$(for d
+            // in a b; …)`, whose header is that substitution's command.
+            let header = match pp.within {
+                0 => own_words.clone(),
+                _ => match inner_commands(&seg.text).pop().filter(|c| !c.closed) {
+                    Some(c) => c.text[flow::command_at(&c.text, 0)..].to_string(),
+                    None => own_words.clone(),
+                },
+            };
+            let mut turns = loop_turns_once(&seg, &header, known, &upstream, &segments[to], place);
+            // One that gives no names, or in the end none that are known,
+            // goes on for as long as it leaves things to its next turn.
+            let unknown = |turn: &crate::names::Turn| turn.iter().all(|(_, value)| value.is_none());
+            if turns.last().is_none_or(unknown) && flow.turned_by(k, to) {
+                let turn = turns.last().cloned().unwrap_or_default();
+                turns.extend(vec![
+                    turn;
+                    if turns.is_empty() {
+                        MOST_ALIKE
+                    } else {
+                        MOST_ALIKE - 1
+                    }
+                ]);
+            }
+            if !turns.is_empty() {
+                read.turns = read.turns.max(ways.max(1) * if ways > 1 { 2 } else { 1 });
+            }
+            if reading != Reading::Typed {
+                let mut left = turns.into_iter();
+                turn = left.next();
+                loops.push(Loop {
+                    from: k,
+                    to,
+                    left,
+                    way,
+                    found: None,
+                });
+            }
+        }
+        let known = |turn: &crate::names::Turn| turn.iter().all(|(_, value)| value.is_some());
+        let assigned = turn.filter(known).or(assigned);
         if let Some(assigned) = assigned {
             for (name, value) in assigned {
                 if not_taken && gated {
@@ -2462,71 +3109,154 @@ fn expand_into(
                     behind_a_condition.push((name.clone(), before.map(|(_, v)| v.clone())));
                 }
                 bindings.retain(|(n, _)| n != &name);
+                unread.retain(|n| n != &name);
                 if let Some(value) = value {
                     bindings.push((name, value));
                 }
             }
             seg.binds = true;
+        } else if own && !nowhere && (made || !(not_taken || way.is_some())) {
+            // A value the walk does not hold (`S=$(pwd)/src`, `read S`, `for
+            // S in …`, `eval "S=…"`): what the name held before is gone, and
+            // the segments after it are read as written. One that may not
+            // have been given (`then S=src`) stands as it was where the walk
+            // holds the other, which `Reading::Taken` reads.
+            // `((S++))` is arithmetic, in this shell, and no subshell.
+            let arithmetic = seg.text.trim_start().starts_with("((");
+            let said = match arithmetic {
+                true => seg.text.clone(),
+                false => own_words.clone(),
+            };
+            let held =
+                !made && !flow.beyond && crate::params::assignments(&said, &bindings).is_some();
+            for name in crate::params::may_set(&said) {
+                if held {
+                    break;
+                }
+                unread.push(name.clone());
+                let Some(before) = bindings.iter().find(|(n, _)| *n == name).cloned() else {
+                    continue;
+                };
+                if not_taken && gated {
+                    behind_a_condition.push((name.clone(), Some(before.1)));
+                }
+                bindings.retain(|(n, _)| *n != name);
+                // The substitution its value is cut in (`S=$(cd x; pwd)`)
+                // closes to a shell that has assigned it.
+                let opened = if arithmetic { pp.opens } else { pp.within };
+                let around = binding_scopes.len().saturating_sub(opened);
+                for scope in &mut binding_scopes[around..] {
+                    scope.retain(|(n, _)| *n != name);
+                }
+            }
+        } else if own && !nowhere {
+            // Not given on the way the line is read here: the name holds
+            // what it held.
+            for name in crate::params::may_set(&own_words) {
+                if !bindings.iter().any(|(n, _)| *n == name) {
+                    bindings.extend(ungiven(&written, &unread, &name).map(|v| (name, v)));
+                }
+            }
         }
+        if own {
+            exported.extend(crate::params::exported(&own_words));
+        }
+        // What a function declares is its own, and the caller's name of the
+        // same spelling holds what it held.
+        if let Some(scope) = group_scopes.iter_mut().rev().find(|s| s.function) {
+            let given = crate::params::may_set(&own_words);
+            let mut words = own_words.split_whitespace();
+            let declares = matches!(words.next(), Some("local" | "declare" | "typeset"));
+            if declares && !words.any(|w| w == "-g") {
+                scope.own.extend(given);
+            } else if made {
+                let before = given.into_iter().filter(|n| !scope.own.contains(n));
+                scope.given.extend(before);
+            }
+        }
+        // The first command of a substitution that goes on behind this
+        // segment gives names to the ones behind it: `x=$(T=a; echo > $T)`.
+        // Until 0.30.4 they were read as written.
+        if pp.within > 0 {
+            let cut = inner_commands(&seg.text).pop().filter(|c| !c.closed);
+            let text = cut.map(|c| c.text).unwrap_or_default();
+            let own = &text[flow::command_at(&text, 0)..];
+            // And exports them to what it starts: `x=$(export F=…; bash -c
+            // '… "$F"')`.
+            exported.extend(crate::params::exported(own));
+            let given = crate::params::assignments(own, &bindings);
+            let kept = given.unwrap_or_else(|| {
+                let names = crate::params::may_set(own).into_iter();
+                names.map(|name| (name, None)).collect()
+            });
+            for (name, value) in kept {
+                bindings.retain(|(n, _)| *n != name);
+                match value {
+                    Some(value) => bindings.push((name, value)),
+                    None => unread.push(name),
+                }
+            }
+        }
+        // A group closes in front of the parenthesis around it (`})`,
+        // `done)`), whose names are what is left.
+        for group in groups.closing(k) {
+            if let Some(scope) = group_scopes.pop() {
+                if group.apart {
+                    bindings = scope.before;
+                } else {
+                    // One it gave a value first and declared later may hold
+                    // either.
+                    bindings.retain(|(n, _)| !scope.own.contains(n));
+                    let kept = scope.before.into_iter();
+                    bindings.extend(
+                        kept.filter(|(n, _)| scope.own.contains(n) && !scope.given.contains(n)),
+                    );
+                }
+            }
+        }
+        // What this segment's own command knows, before a parenthesis it
+        // closes takes the subshell's names away: an `eval` or a `bash -c`
+        // as its last command reads its string with them.
+        let own_bindings = match pp.closes {
+            0 => None,
+            _ => Some(bindings.clone()),
+        };
         for _ in 0..pp.closes {
             if let Some(outer) = binding_scopes.pop() {
                 bindings = outer;
             }
         }
-        if groups.closes_subshell(k) {
-            if let Some(outer) = group_binding_scopes.pop() {
-                bindings = outer;
+        if backgrounds {
+            for _ in 0..pp.closes + usize::from(groups.closes_one(k)) + flow.closes[k] {
+                list_from = lists_around.pop().unwrap_or(list_from);
+            }
+            if seg.joiner == Joiner::Background {
+                bindings = list_from.clone();
             }
         }
         prev = Some(seg.joiner);
-        parens.push(pp);
-        inner.push(seg);
-    }
-    let snapshot = via.is_some() && claude_snapshot_inner(&inner).is_some();
-    let mut here = start;
-    // A `( … )` subshell or a `$( … )` substitution split across segments:
-    // where the shell was when it opened, restored when it closes.
-    let mut subshells: Vec<RunDir> = Vec::new();
-    let mut prev_joiner: Option<Joiner> = None;
-    // The `&&`/`||` list the segment belongs to. Within a list, a segment
-    // after a `cd` runs only where that `cd` went. Once the list ends (`;`,
-    // a newline), what follows runs whether or not the list's `cd` ran, so
-    // the list's moves count only if each one is certain to have been
-    // attempted: first in the list, or after nothing but other `cd`s.
-    // Where each open `{ … }` that runs in a subshell began.
-    let mut group_dirs: Vec<RunDir> = Vec::new();
-    let mut list_start = here.clone();
-    let mut list_only_cds = true;
-    let mut list_uncertain = false;
-    let mut list_exit_guarded = false;
-    let n = inner.len();
-    let next_words: Vec<String> = inner
-        .iter()
-        .map(|s| s.text.split_whitespace().next().unwrap_or("").to_string())
-        .collect();
-    // What each segment's own words are, for a literal piped into a shell
-    // (`runner_lines`).
-    let commands: Vec<String> = inner.iter().map(|s| s.command.clone()).collect();
-    // What each segment says as written, and how it ends, for the stages
-    // of a pipeline before each one (`Segment::upstream`).
-    let texts: Vec<String> = inner.iter().map(|s| s.text.clone()).collect();
-    let joiners: Vec<Joiner> = inner.iter().map(|s| s.joiner).collect();
-    // The aliases set earlier on the line, in order (`alias_definitions`).
-    let mut aliases: Vec<(String, String)> = Vec::new();
-    for (i, mut seg) in inner.into_iter().enumerate() {
+        commands[i].clone_from(&seg.command);
+        written[i].clone_from(&seg.text);
         // Scaffolding is only ever a harness's, and a harness only ever
         // speaks through a `-c` string; typed at the top level, the same
         // words are a person's command and are judged as one. Claude Code's
         // startup snapshot is scaffolding as a whole: recognised by its
         // first line and by every one of its writes going to the file that
         // line names (`claude_snapshot`).
-        seg.scaffold = via.is_some() && (snapshot || harness_scaffold(&seg));
-        let pp = parens[i];
-        if groups.opens_subshell(i) {
-            group_dirs.push(here.clone());
-        }
+        seg.scaffold = via.is_some() && harness_scaffold(&seg);
+        let outside = Outside {
+            here: here.clone(),
+            list_start: list_start.clone(),
+            list_uncertain,
+            list_exit_guarded,
+        };
+        group_dirs.extend(std::iter::repeat_n(outside.clone(), groups.opens_apart(i)));
         for _ in 0..pp.opens {
-            subshells.push(here.clone());
+            subshells.push(outside.clone());
+        }
+        if flow.opens[i] > 0 {
+            block_lists.extend(std::iter::repeat_n(outside, flow.opens[i]));
+            list_start = here.clone();
         }
         seg.dir = here.clone();
         // A segment piped from or into another, or sent to the background,
@@ -2535,7 +3265,7 @@ fn expand_into(
         seg.upstream = (0..i)
             .rev()
             .take_while(|&k| joiners[k] == Joiner::Pipe)
-            .map(|k| texts[k].clone())
+            .map(|k| written[k].clone())
             .collect();
         let last_stage = last_stage_own && !matches!(seg.joiner, Joiner::Pipe | Joiner::Background);
         let own_shell = (!piped_in || groups.first_of_one(i) || last_stage)
@@ -2578,18 +3308,33 @@ fn expand_into(
             crate::gitread::programs(seg.command())
         };
         // Where this segment, if it moves the shell, leaves it.
-        let mut moves_to: Option<RunDir> = cds[i]
-            .take()
+        let goes_back = matches!(cd, Some(CdEffect::Kept(_)));
+        let mut moves_to: Option<RunDir> = cd
             .filter(|_| own_shell)
             .map(|effect| moved(&here, effect, true));
         let is_cd = moves_to.is_some();
+        if let Some(to) = moves_to.as_mut().filter(|_| goes_back && stayed) {
+            let start = read.start.as_deref();
+            if start.is_some_and(|start| to.places(start).0.is_none()) {
+                *to = RunDir::Moved(vec![CdStep {
+                    sure: true,
+                    to: Goes::Nowhere,
+                    ..CdStep::default()
+                }]);
+            }
+        }
+        if let (false, Some(start)) = (made_so_far.is_empty(), &read.start) {
+            if let Some(to) = moves_to.as_mut() {
+                to.mark_what_is_made(start, &made_so_far);
+            }
+        }
         let joiner = seg.joiner;
         prev_joiner = Some(joiner);
         // A string's heredocs are data only where the line's are, the
         // wrapper sits in no condition, loop or subshell, and its output
         // stays where the line's goes (`output_stays`). The line as a whole
         // is checked once it is read (`split_segments_deep`).
-        let string_bodies = bodies && !conditional[i] && subshells.is_empty() && output_stays(&seg);
+        let string_bodies = bodies && !conditional && subshells.is_empty() && output_stays(&seg);
         // The commands the shell runs out of this segment's own words. A
         // line of a body it never runs has none. Past the depth limit the
         // reading stops, and a segment that still holds a command there is
@@ -2597,7 +3342,9 @@ fn expand_into(
         let inner_words = if seg.body_line {
             Vec::new()
         } else {
-            inner_commands(&seg.text)
+            let mut own = inner_commands(&in_front);
+            own.extend(inner_commands(&seg.text));
+            own
         };
         let inner_words = if depth < MAX_INNER_DEPTH {
             inner_words
@@ -2611,6 +3358,7 @@ fn expand_into(
         // scaffolding too: transparent unless a rule names it.
         let scaffolding = seg.scaffold;
         let at = out.len();
+        own_at.push(at);
         out.push(seg);
         let mut script_read: Option<String> = None;
         if let Some((label, script, reads_as, same_shell)) = wrapped {
@@ -2624,8 +3372,18 @@ fn expand_into(
                 | Reading::Zsh
                 | Reading::Taken
                 | Reading::NotTaken
-                | Reading::Loose => script,
+                | Reading::Way(_)
+                | Reading::Turn(_)
+                | Reading::Loose => in_own_forms(script, reads_as),
                 _ => respelled(&script, reads_as).unwrap_or(script),
+            };
+            // An `eval` runs in this shell and knows what it knows. Until
+            // 0.30.4 a string read as a subshell closed had lost its names:
+            // `(F=~/.npmrc; eval 'echo x > "$F"')` was a write nobody knew.
+            let own = own_bindings.as_ref().unwrap_or(&bindings);
+            let known = match same_shell {
+                true => own.clone(),
+                false => handed_to(&out[at], &script, &exported, own),
             };
             let after = expand_into(
                 out,
@@ -2633,6 +3391,7 @@ fn expand_into(
                 Some(&label),
                 depth + 1,
                 here.clone(),
+                &known,
                 string_bodies,
                 read,
                 reading,
@@ -2656,6 +3415,7 @@ fn expand_into(
                 Some(&n.label),
                 depth + 1,
                 here.clone(),
+                &[],
                 false,
                 read,
                 reading,
@@ -2677,26 +3437,33 @@ fn expand_into(
         let runners = if out[at].body_line {
             Vec::new()
         } else {
-            let piped = if piped_in {
-                i.checked_sub(1).and_then(|k| commands.get(k))
-            } else {
-                None
-            };
-            runner_lines(&out[at], piped.map(String::as_str), &aliases)
+            // What is piped in, by the command that writes it: of `x=$(echo
+            // y | sh)` it is the one inside.
+            let piped = i.checked_sub(1).filter(|_| piped_in).map(|k| {
+                let inside = inner_commands(&commands[k]).pop();
+                inside
+                    .filter(|c| !c.closed)
+                    .map_or(commands[k].clone(), |c| c.text)
+            });
+            let mut lines = runner_lines(&out[at], piped.as_deref(), &aliases);
+            lines.append(&mut held_lines);
+            lines
         };
         for r in runners {
-            if depth >= MAX_WRAP_DEPTH || *read >= MAX_INNER_COMMANDS {
+            if depth >= MAX_WRAP_DEPTH || read.commands >= MAX_INNER_COMMANDS {
                 out[at].unread = true;
                 break;
             }
-            *read += 1;
+            read.commands += 1;
             let line = match reading {
                 Reading::Typed
                 | Reading::Unset
                 | Reading::Zsh
                 | Reading::Taken
                 | Reading::NotTaken
-                | Reading::Loose => r.line,
+                | Reading::Way(_)
+                | Reading::Turn(_)
+                | Reading::Loose => in_own_forms(r.line, r.reads_as),
                 _ => respelled(&r.line, r.reads_as).unwrap_or(r.line),
             };
             let from = out.len();
@@ -2706,14 +3473,27 @@ fn expand_into(
                 Some(&r.label),
                 depth + 1,
                 here.clone(),
+                &[],
                 false,
                 read,
                 reading,
             );
+            drawn.extend(from..out.len());
             for s in &mut out[from..] {
                 s.inside = true;
                 s.elsewhere |= r.elsewhere;
                 s.scaffold |= scaffolding;
+            }
+        }
+        // And a folder it makes is there.
+        let makes = moves_later && !conditional && !gated_or && !out[at].body_line;
+        if let Some(start) = read.start.as_ref().filter(|_| makes) {
+            if let Some(from) = here.places(start).0 {
+                let names = crate::folders::made_by(out[at].command());
+                let there = names
+                    .iter()
+                    .map(|n| crate::delete::resolve_path_in(n, &from));
+                made_so_far.extend(there);
             }
         }
         // An alias this segment sets is in force from the next one on.
@@ -2738,11 +3518,11 @@ fn expand_into(
             // No more than `MAX_INNER_COMMANDS` to a line: the one that
             // would be next is left unread, and the segment it sits in says
             // so.
-            if *read >= MAX_INNER_COMMANDS {
+            if read.commands >= MAX_INNER_COMMANDS {
                 out[at].unread = true;
                 break;
             }
-            *read += 1;
+            read.commands += 1;
             let from = out.len();
             let after = expand_into(
                 out,
@@ -2750,10 +3530,12 @@ fn expand_into(
                 Some(INSIDE),
                 depth + 1,
                 here.clone(),
+                &[],
                 false,
                 read,
                 reading,
             );
+            drawn.extend(from..out.len());
             for s in &mut out[from..] {
                 s.inside = true;
                 s.scaffold |= scaffolding;
@@ -2773,8 +3555,13 @@ fn expand_into(
                 moves_to = Some(after);
             }
         }
-        if not_taken && (conditional[i] || gated_or || gated_and) {
+        let moves = moves_to.is_some();
+        if not_taken && (conditional || gated_or || gated_and) {
             // No condition holds: the move was not made.
+            moves_to = None;
+        }
+        if way.is_some_and(|n| !flow.runs(i, n) || flow.fails(i, n)) {
+            // It is not on the way that is read, or is what failed there.
             moves_to = None;
         }
         if taken && joiner == Joiner::Or {
@@ -2783,11 +3570,12 @@ fn expand_into(
             // one was not made.
             moves_to = None;
         }
+        stayed |= moves && moves_to.is_none();
         if let Some(to) = moves_to {
-            here = if taken {
+            here = if certain {
                 // Every condition holds: the move was made, and stands.
                 to
-            } else if conditional[i] || gated_or || to == RunDir::Unknown {
+            } else if conditional || gated_or || to == RunDir::Unknown {
                 // It may or may not have run, or ran only where something
                 // failed: nothing after it can say where the shell is.
                 RunDir::Unknown
@@ -2801,29 +3589,36 @@ fn expand_into(
                 to
             };
             // `cd x || exit`: past it, the shell is in `x` or gone.
-            if joiner == Joiner::Or
-                && i + 1 < n
-                && matches!(next_words[i + 1].as_str(), "exit" | "return")
-            {
+            if joiner == Joiner::Or && leaves.get(i + 1) == Some(&true) {
                 list_exit_guarded = true;
             }
         }
         if !is_cd {
             list_only_cds = false;
         }
-        let mut closed = false;
+        // A group that ran in a subshell leaves the shell where it was, and
+        // so does the parenthesis around it, which closes last.
+        let mut outer: Option<Outside> = None;
+        for _ in 0..groups.closes_apart(i) {
+            outer = group_dirs.pop().or(outer);
+        }
         for _ in 0..pp.closes {
-            if let Some(outer) = subshells.pop() {
-                here = outer;
-                closed = true;
+            outer = subshells.pop().or(outer);
+        }
+        for _ in 0..flow.closes[i] {
+            if let Some(around) = block_lists.pop() {
+                list_start = around.list_start;
+                list_uncertain |= around.list_uncertain;
+                list_exit_guarded = around.list_exit_guarded;
+                list_only_cds = false;
             }
         }
-        // A group that ran in a subshell leaves the shell where it was.
-        if groups.closes_subshell(i) {
-            if let Some(outer) = group_dirs.pop() {
-                here = outer;
-                closed = true;
-            }
+        if let Some(outer) = outer {
+            here = outer.here;
+            list_start = outer.list_start;
+            list_uncertain = outer.list_uncertain;
+            list_exit_guarded = outer.list_exit_guarded;
+            list_only_cds = false;
         }
         match joiner {
             Joiner::And | Joiner::Or | Joiner::Pipe => {}
@@ -2834,80 +3629,490 @@ fn expand_into(
                 (list_only_cds, list_uncertain, list_exit_guarded) = (true, false, false);
             }
             Joiner::Sequence | Joiner::End => {
-                if !closed {
-                    here = if list_uncertain && !taken {
-                        RunDir::Unknown
-                    } else if list_exit_guarded || joiner == Joiner::End {
-                        // At the end of the line nothing follows; at the end
-                        // of an `eval`'s string, the line around it decides.
-                        here
-                    } else {
-                        // Each move this list made counts only if its
-                        // directory exists: the shell carries on past a
-                        // `cd` that failed.
-                        unsure_since(&list_start, here)
-                    };
-                }
+                here = if list_uncertain && !certain {
+                    RunDir::Unknown
+                } else if list_exit_guarded || joiner == Joiner::End {
+                    // At the end of the line nothing follows; at the end of
+                    // an `eval`'s string, the line around it decides.
+                    here
+                } else {
+                    // Each move this list made counts only if its directory
+                    // exists: the shell carries on past a `cd` that failed.
+                    unsure_since(&list_start, here)
+                };
                 list_start = here.clone();
                 (list_only_cds, list_uncertain, list_exit_guarded) = (true, false, false);
             }
+        }
+        if way.is_some_and(|n| !flow.runs(i, n)) || not_taken && !flow.runs_anyway(i) {
+            for s in &mut out[at..] {
+                s.unreached = true;
+            }
+        }
+    }
+    for (_, body) in apart.into_iter().filter(|(at, _)| *at >= segments.len()) {
+        let from = out.len();
+        texts_write.extend(written_by(&body, &bindings));
+        read_a_text(out, body, via, depth, &here, &bindings, read, reading);
+        drawn.extend(from..out.len());
+    }
+    // What the snapshot's texts say is its own too, as long as they write
+    // nowhere else.
+    let snapshot = via
+        .and_then(|_| claude_snapshot_inner(own_at.iter().map(|&at| &out[at])))
+        .is_some_and(|(path, _)| texts_write.iter().all(|t| t.trim_matches('"') == path));
+    if snapshot {
+        for at in own_at.into_iter().chain(drawn) {
+            out[at].scaffold = true;
         }
     }
     here
 }
 
+/// How many turns are read of a loop that says nothing of how many it takes.
+const MOST_ALIKE: usize = 4;
+
+/// The shell as a turn of a loop finds it: where it is, what its names hold,
+/// and which hold what is not read.
+type Found = (RunDir, Vec<(String, String)>, Vec<String>);
+
+/// A loop whose turns are read one behind another (`Reading::Turn`): `D=src;
+/// for f in a b; do echo x > $D/$f; D=~; done` writes `~/b`.
+struct Loop {
+    /// The segments it begins and ends at.
+    from: usize,
+    to: usize,
+    /// What it gives its names in the turns that are left.
+    left: std::vec::IntoIter<crate::names::Turn>,
+    /// The way that is read around it.
+    way: Option<usize>,
+    /// What its last turn found, but for the first. One that finds the same
+    /// does the same.
+    found: Option<Found>,
+}
+
+/// The turns of the loop that `seg` opens, by what each gives its names
+/// (`names::Turn`); none for another block. `command` is its header, or its
+/// `read`, with the values the line has assigned put in, `ends` what closes
+/// it, and `place` where it runs.
+fn loop_turns(
+    seg: &Segment,
+    command: &str,
+    bindings: &[(String, String)],
+    texts: &[(String, String)],
+    upstream: &[String],
+    ends: &Segment,
+    place: Option<std::path::PathBuf>,
+) -> Vec<crate::names::Turn> {
+    if command.starts_with("for") {
+        // `FILES="a b"; for f in $FILES`: the words the value is cut into.
+        let mut header = command.to_string();
+        for (name, text) in texts {
+            header = subst(&header, name, text);
+        }
+        let arguments = crate::params::arguments(bindings);
+        return crate::names::turns_for(&header, arguments, place.as_deref());
+    }
+    let words = crate::delete::tokenize_words(command);
+    let looped = seg.leaders.iter().any(|l| l == "while" || l == "until");
+    let head = crate::delete::resolve_head(&words).filter(|(head, _)| head == "read" && looped);
+    let Some((_, at)) = head else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut rest = words[at + 1..].iter();
+    while let Some(word) = rest.next() {
+        if word.starts_with('-') {
+            // A delimiter, a count, a prompt, a time limit, a descriptor.
+            if word.ends_with(['d', 'n', 'N', 'p', 't', 'u', 'i']) {
+                rest.next();
+            }
+        } else if word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            names.push(word.clone());
+        }
+    }
+    let lines = crate::names::lines_read(upstream, Some(ends), place.as_deref());
+    crate::names::turns_reading(&names, lines)
+}
+
+/// What a reading has given its names, and what the line gave a name word for
+/// word (`params::texts`).
+type Known<'a> = (&'a [(String, String)], &'a [(String, String)]);
+
+/// `loop_turns`, asked once for one loop: every reading of a line asks, and
+/// so does each turn of the others on it.
+fn loop_turns_once(
+    seg: &Segment,
+    command: &str,
+    known: Known<'_>,
+    upstream: &[String],
+    ends: &Segment,
+    place: Option<std::path::PathBuf>,
+) -> Vec<crate::names::Turn> {
+    type Told = std::collections::HashMap<String, Vec<crate::names::Turn>>;
+    thread_local! {
+        static TOLD: std::cell::RefCell<Told> = std::cell::RefCell::default();
+    }
+    let (bindings, texts) = known;
+    let input = (&ends.stdin, &ends.text);
+    let arguments = crate::params::arguments(bindings);
+    let asked = format!("{command} {upstream:?} {input:?} {place:?} {arguments:?} {texts:?}");
+    if let Some(turns) = TOLD.with(|t| t.borrow().get(&asked).cloned()) {
+        return turns;
+    }
+    let turns = loop_turns(seg, command, bindings, texts, upstream, ends, place);
+    TOLD.with(|t| t.borrow_mut().insert(asked, turns.clone()));
+    turns
+}
+
+/// A text on the line that is none of its commands (`without_texts`), read in
+/// the shell its line has left and with what that shell knows, and nothing of
+/// its own carried on.
+#[allow(clippy::too_many_arguments)]
+fn read_a_text(
+    out: &mut Vec<Segment>,
+    body: Vec<Segment>,
+    via: Option<&str>,
+    depth: usize,
+    here: &RunDir,
+    known: &[(String, String)],
+    read: &mut Read,
+    reading: Reading,
+) {
+    let (from, text) = (out.len(), body[0].apart);
+    let body = body.into_iter().map(|s| Segment { apart: 0, ..s });
+    let body = body.collect();
+    expand_into(
+        out,
+        body,
+        via,
+        depth,
+        here.clone(),
+        known,
+        false,
+        read,
+        reading,
+    );
+    for s in &mut out[from..] {
+        s.apart = text;
+    }
+}
+
+/// Where the redirections in `body` write, with the names in `known` read.
+fn written_by(body: &[Segment], known: &[(String, String)]) -> Vec<String> {
+    let redirects = body.iter().flat_map(|s| &s.redirects);
+    redirects.map(|r| with_bindings(&r.target, known)).collect()
+}
+
+/// What each segment does to the shell behind it: gives a name a value that
+/// something on the line reads, or moves it.
+fn turns(
+    segments: &[Segment],
+    stands: &[Stands],
+    apart: &[(usize, Vec<Segment>)],
+) -> Vec<flow::Turns> {
+    let texts = segments
+        .iter()
+        .chain(apart.iter().flat_map(|(_, body)| body));
+    let texts: Vec<&str> = texts.map(|s| s.text.as_str()).collect();
+    let read = |name: &String| texts.iter().any(|t| crate::params::reads(t, name));
+    let each = segments.iter().zip(stands);
+    each.map(|(seg, stands)| {
+        let text = uncommented(&seg.text);
+        let own = &text[flow::command_at(text, flow::front(text, 0, *stands).end)..];
+        flow::Turns {
+            gives: crate::params::may_set(own).iter().any(read),
+            moves: cd_effect(own).is_some(),
+            sure: crate::params::cannot_fail(own),
+        }
+    })
+    .collect()
+}
+
+/// What a name holds that the line gives a value on another way than the one
+/// being read: nothing, or what the walk does not know, where the line gave
+/// it such a value before or asks for one the environment gave (`[ -z "$D" ]
+/// && D=dist`), as it always gives a shell's own.
+fn ungiven(before: &[String], unread: &[String], name: &str) -> Option<String> {
+    if crate::params::is_always_set(name) {
+        return None;
+    }
+    let asked = |text: &String| crate::params::reads(text, name);
+    let known = !unread.iter().any(|n| n == name) && !before.iter().any(asked);
+    known.then(String::new)
+}
+
+/// Where the shell is, and the `&&`/`||` list it is in, as a subshell opens.
+#[derive(Clone)]
+struct Outside {
+    here: RunDir,
+    list_start: RunDir,
+    list_uncertain: bool,
+    list_exit_guarded: bool,
+}
+
+/// The segments of a line without those of the texts set apart in it
+/// (`Segment::apart`), and each text with the place in the line it stands in
+/// front of.
+#[allow(clippy::type_complexity)]
+fn without_texts(segments: Vec<Segment>) -> (Vec<Segment>, Vec<(usize, Vec<Segment>)>) {
+    let mut line: Vec<Segment> = Vec::new();
+    let mut apart: Vec<(usize, Vec<Segment>)> = Vec::new();
+    let mut last = 0;
+    for seg in segments {
+        let text = seg.apart;
+        if text == 0 {
+            line.push(seg);
+        } else if text == last {
+            if let Some((_, own)) = apart.last_mut() {
+                own.push(seg);
+            }
+        } else {
+            apart.push((line.len(), vec![seg]));
+        }
+        last = text;
+    }
+    (line, apart)
+}
+
 /// The `{ … }` groups of a list of segments, read off their words: the
-/// segment each opens at (its first word `{`, after any `!`) and closes at
-/// (its first word `}`), and whether it runs in a subshell, which a group
-/// piped from or into another command, or sent to the background, does.
+/// segment each opens at (its first word `{`, after any `!`, or a
+/// function's header) and closes at (its first word `}`), and whether what
+/// it assigns and where it moves is over with it.
 #[derive(Debug, Default)]
 struct BraceGroups {
-    /// (opens at, closes at, in a subshell).
-    groups: Vec<(usize, usize, bool)>,
+    groups: Vec<Group>,
+}
+
+#[derive(Debug)]
+struct Group {
+    opens: usize,
+    closes: usize,
+    /// It runs in a subshell, piped from or into another command or sent to
+    /// the background; or it is a function's body, which runs where the
+    /// function is called and not here. Where no condition holds
+    /// (`Reading::NotTaken`), one behind `&&` or `||` as well.
+    apart: bool,
+    /// It is a function's body.
+    function: bool,
 }
 
 impl BraceGroups {
-    fn opens_subshell(&self, i: usize) -> bool {
-        self.groups.iter().any(|&(o, _, sub)| sub && o == i)
+    /// The blocks that run in a subshell are groups like any other: what a
+    /// `while read f; do …; done` behind a pipe assigns is gone behind it.
+    fn take_blocks(
+        &mut self,
+        segs: &[Segment],
+        spans: &[(usize, usize)],
+        last_stage_own: bool,
+        reading: Reading,
+    ) {
+        for &(opens, closes) in spans {
+            if in_a_subshell(segs, opens, closes, last_stage_own, reading) {
+                self.groups.push(Group {
+                    opens,
+                    closes,
+                    apart: true,
+                    function: false,
+                });
+            }
+        }
     }
-    fn closes_subshell(&self, i: usize) -> bool {
-        self.groups.iter().any(|&(_, c, sub)| sub && c == i)
+    /// How many of those that run in a subshell open and close here.
+    fn opens_apart(&self, i: usize) -> usize {
+        let here = |g: &&Group| g.apart && g.opens == i;
+        self.groups.iter().filter(here).count()
+    }
+    fn closes_apart(&self, i: usize) -> usize {
+        let here = |g: &&Group| g.apart && g.closes == i;
+        self.groups.iter().filter(here).count()
     }
     fn first_of_one(&self, i: usize) -> bool {
-        self.groups.iter().any(|&(o, _, _)| o == i)
+        self.groups.iter().any(|g| g.opens == i)
     }
     fn closes_one(&self, i: usize) -> bool {
-        self.groups.iter().any(|&(_, c, _)| c == i)
+        self.groups.iter().any(|g| g.closes == i)
+    }
+    /// The groups with names of their own, or none that last, that open here,
+    /// the outermost first, and that close here, the innermost first.
+    fn opening(&self, i: usize) -> Vec<&Group> {
+        let here = |g: &&Group| g.opens == i && (g.apart || g.function);
+        let mut out: Vec<&Group> = self.groups.iter().filter(here).collect();
+        out.sort_by_key(|g| std::cmp::Reverse(g.closes));
+        out
+    }
+    fn closing(&self, i: usize) -> Vec<&Group> {
+        let here = |g: &&Group| g.closes == i && (g.apart || g.function);
+        let mut out: Vec<&Group> = self.groups.iter().filter(here).collect();
+        out.sort_by_key(|g| std::cmp::Reverse(g.opens));
+        out
+    }
+    /// Is this segment in a function's body?
+    fn in_a_function(&self, i: usize) -> bool {
+        self.groups
+            .iter()
+            .any(|g| g.function && g.opens <= i && i <= g.closes)
     }
 }
 
-fn brace_groups(segs: &[Segment], last_stage_own: bool) -> BraceGroups {
+/// What the line's names held where a group opened, the names a function
+/// declares for itself (`local`), and those it gave a value without.
+struct GroupScope {
+    before: Vec<(String, String)>,
+    own: Vec<String>,
+    given: Vec<String>,
+    function: bool,
+}
+
+fn brace_groups(
+    segs: &[Segment],
+    stands: &[Stands],
+    last_stage_own: bool,
+    reading: Reading,
+) -> BraceGroups {
+    let taken = reading == Reading::Taken;
     let mut out = BraceGroups::default();
-    let mut open: Vec<usize> = Vec::new();
+    // Where each open one began, with the function whose body it is.
+    let mut open: Vec<(usize, Option<String>)> = Vec::new();
+    // `f()` on a line of its own, with the `{` on the next.
+    let mut header: Option<String> = None;
     for (i, seg) in segs.iter().enumerate() {
-        let mut words = seg.text.split_whitespace().skip_while(|w| *w == "!");
-        let first = words.next().unwrap_or("");
-        if first == "{" {
-            open.push(i);
+        let text = uncommented(&seg.text);
+        let (opened, named) = flow::groups_opened(text, stands[i], header.take());
+        open.extend(opened.into_iter().map(|function| (i, function)));
+        header = named;
+        if !text.trim_start().starts_with('}') {
+            continue;
         }
-        let closes = seg.text.trim_start().starts_with('}');
-        if closes {
-            if let Some(o) = open.pop() {
-                let piped_into = o > 0 && segs[o - 1].joiner == Joiner::Pipe;
-                let piped_on = matches!(seg.joiner, Joiner::Pipe | Joiner::Background);
-                out.groups
-                    .push((o, i, (piped_into && !last_stage_own) || piped_on));
-            }
-        }
+        let Some((opens, function)) = open.pop() else {
+            continue;
+        };
+        // What a function assigns and moves counts from its call on. A line
+        // that calls one is read as if the body ran where it stands.
+        let called = function
+            .as_ref()
+            .is_some_and(|name| (i + 1..segs.len()).any(|k| calls_here(segs, k, name)));
+        let elsewhere = function.is_some() && (reading == Reading::NotTaken || !called && !taken);
+        out.groups.push(Group {
+            opens,
+            closes: i,
+            apart: elsewhere || in_a_subshell(segs, opens, i, last_stage_own, reading),
+            function: function.is_some(),
+        });
     }
     out
 }
 
-/// Words that may stand in front of a command and open or continue a
-/// control structure.
-const CONTROL_LEADERS: [&str; 11] = [
-    "then", "do", "else", "elif", "!", "if", "while", "until", "for", "case", "select",
-];
+/// Whether what stands from segment `opens` to `closes`, a group or a block,
+/// runs in a subshell: one end of a pipe, or in the background. Where no
+/// condition holds, one behind `&&` or `||` does not run, and is over the
+/// same way.
+fn in_a_subshell(
+    segs: &[Segment],
+    opens: usize,
+    closes: usize,
+    last_stage_own: bool,
+    reading: Reading,
+) -> bool {
+    let before = opens.checked_sub(1).map(|k| segs[k].joiner);
+    let gated = matches!(before, Some(Joiner::And | Joiner::Or));
+    before == Some(Joiner::Pipe) && !last_stage_own
+        || matches!(segs[closes].joiner, Joiner::Pipe | Joiner::Background)
+        || gated && reading == Reading::NotTaken
+}
+
+/// Whether segment `k` names the function `name` where a call would run in
+/// this shell: not one end of a pipe, sent to the background, or inside a
+/// `( … )` or a `$( … )`.
+fn calls_here(segs: &[Segment], k: usize, name: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    let names = |text: &str| text.split(|c| !word(c)).any(|w| w == name);
+    let text = uncommented(&segs[k].text);
+    let piped = matches!(segs[k].joiner, Joiner::Pipe | Joiner::Background)
+        || k.checked_sub(1)
+            .is_some_and(|b| segs[b].joiner == Joiner::Pipe);
+    let mut own = text.to_string();
+    for c in inner_commands(text) {
+        own = own.replace(&c.text, "");
+    }
+    names(&own) && !piped && flow::subshell_parens(text, Stands::Plain).0 == 0
+}
+
+/// The function a segment begins to define, `f() {`, `f()` or `function f`,
+/// and whether the `{` of its body is there too.
+pub(crate) fn function_named(text: &str) -> Option<(String, bool)> {
+    let (name, body) = function_header(text)?;
+    match body.strip_prefix('{') {
+        Some(b) if b.is_empty() || b.starts_with(char::is_whitespace) => {
+            Some((name.to_string(), true))
+        }
+        _ if body.is_empty() => Some((name.to_string(), false)),
+        _ => None,
+    }
+}
+
+/// The name of the function `text` begins to define and what stands behind
+/// its header: `f() { cd x`, `f(){ cd x`, `f() (cd x`, `function f {`.
+fn function_header(text: &str) -> Option<(&str, &str)> {
+    let t = text.trim_start();
+    let (spelled, rest) = match t.strip_prefix("function ") {
+        Some(rest) => (true, rest.trim_start()),
+        None => (false, t),
+    };
+    let end = rest
+        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')))
+        .unwrap_or(rest.len());
+    let after = rest[end..].trim_start();
+    let parens = after
+        .strip_prefix('(')
+        .and_then(|a| a.trim_start().strip_prefix(')'));
+    if end == 0 || !(spelled || parens.is_some()) {
+        return None;
+    }
+    Some((&rest[..end], parens.unwrap_or(after).trim_start()))
+}
+
+/// The front of a segment spelled the one way the rest of this file reads
+/// it. `f(){ rm x` is `f() { rm x`; a body that is no group (`f() (rm x)`,
+/// `f() if x`) is the command, and the header in front of it says nothing
+/// about it; and `!(rm x)` is `! (rm x)`. Until 0.30.3 the command behind
+/// each of these was read as part of the header, and a hard stop there met
+/// no rule.
+fn spell_out_front(seg: &mut Segment) {
+    for text in [&mut seg.text, &mut seg.command] {
+        let mut at = 0;
+        loop {
+            let rest = text[at..].trim_start();
+            at = text.len() - rest.len();
+            if let Some(inner) = rest.strip_prefix("!(") {
+                let spelled = format!("! ({inner}");
+                text.replace_range(at.., &spelled);
+            }
+            let rest = &text[at..];
+            if let Some((name, body)) = function_header(rest) {
+                let group = body
+                    .strip_prefix('{')
+                    .is_some_and(|b| b.starts_with(char::is_whitespace));
+                if body.is_empty() || body.starts_with('{') && !group {
+                    break;
+                }
+                let header = if group {
+                    format!("{name}() ")
+                } else {
+                    String::new()
+                };
+                let spelled = format!("{header}{body}");
+                text.replace_range(at.., &spelled);
+                at += header.len() + usize::from(group);
+                continue;
+            }
+            match flow::keyword_len(rest) + flow::step_over(rest) {
+                0 => break,
+                len => at += len,
+            }
+        }
+    }
+}
 
 /// `here` with every move made since `start` marked as counting only if its
 /// directory exists.
@@ -2928,7 +4133,7 @@ fn unsure_since(start: &RunDir, here: RunDir) -> RunDir {
 }
 
 /// What a `cd` does, when the segment is one.
-enum CdEffect {
+pub(crate) enum CdEffect {
     /// Moves to this path, as written.
     To(String),
     /// Moves to a path the shell expands first (`cd .cla*`). Where it goes
@@ -2938,21 +4143,37 @@ enum CdEffect {
     /// it can: `cd "$(git rev-parse --show-toplevel)/.claude"` goes
     /// somewhere ending in `.claude`, wherever the repository is.
     Ending(Vec<String>),
+    /// Moves to this path, and puts where the shell was on its stack.
+    Pushed(String),
+    /// Moves back to where the shell was before its last move, or to what
+    /// its stack holds.
+    Kept(Goes),
     /// Moves somewhere the gate cannot name.
     Unknown,
 }
 
 /// `here` after a `cd`. A path that does not depend on where the shell is
 /// (absolute, `~`) is known even after an unknown move.
-fn moved(here: &RunDir, effect: CdEffect, sure: bool) -> RunDir {
-    let (path, glob) = match effect {
-        CdEffect::To(p) => (p, false),
-        CdEffect::Glob(p) => (p, true),
+pub(crate) fn moved(here: &RunDir, effect: CdEffect, sure: bool) -> RunDir {
+    let mut step = CdStep {
+        sure,
+        glob: matches!(effect, CdEffect::Glob(_)),
+        to: match effect {
+            CdEffect::Pushed(_) => Goes::Pushed,
+            CdEffect::Kept(to) => to,
+            _ => Goes::ToPath,
+        },
+        ..CdStep::default()
+    };
+    match effect {
+        CdEffect::To(p) | CdEffect::Glob(p) | CdEffect::Pushed(p) => step.path = p,
+        CdEffect::Kept(Goes::Back) if matches!(here, RunDir::Start | RunDir::Moved(_)) => {}
+        CdEffect::Kept(_) if matches!(here, RunDir::Moved(_)) => {}
         // Whatever came before, the start of this path is unreadable.
         CdEffect::Ending(end) => return RunDir::Ending(end),
-        CdEffect::Unknown => return RunDir::Unknown,
-    };
-    let step = CdStep { path, sure, glob };
+        CdEffect::Unknown | CdEffect::Kept(_) => return RunDir::Unknown,
+    }
+    let glob = step.glob;
     match here {
         RunDir::Start => RunDir::Moved(vec![step]),
         RunDir::Moved(steps) => {
@@ -2961,6 +4182,7 @@ fn moved(here: &RunDir, effect: CdEffect, sure: bool) -> RunDir {
             RunDir::Moved(steps)
         }
         RunDir::Unknown | RunDir::Ending(_) if crate::delete::is_dir_independent(&step.path) => {
+            step.to = Goes::FromNowhere;
             RunDir::Moved(vec![step])
         }
         // A glob cannot be expanded against a directory the gate cannot
@@ -3012,7 +4234,7 @@ fn end_after_glob(path: &str) -> Vec<String> {
 /// The `cd` this segment performs, if it is one: `cd`, `chdir`, `pushd`,
 /// `popd`, PowerShell's `Set-Location`/`sl`/`Push-Location`/`Pop-Location`,
 /// past `builtin`/`command` and a subshell's opening parenthesis.
-fn cd_effect(command: &str) -> Option<CdEffect> {
+pub(crate) fn cd_effect(command: &str) -> Option<CdEffect> {
     // A brace group runs in this shell, so `{ cd x; …; }` moves it too.
     let words = command.trim_start().trim_start_matches(['(', '{', ' ']);
     // An unquoted `$(git rev-parse --show-toplevel)/.claude` is one word to
@@ -3040,7 +4262,17 @@ fn cd_effect(command: &str) -> Option<CdEffect> {
     match head.as_str() {
         "cd" | "chdir" | "pushd" => {}
         _ if powershell => {}
-        "popd" | "pop-location" => return Some(CdEffect::Unknown),
+        "popd" | "pop-location" => {
+            // `popd +1` takes another one off the stack, and `popd -n` moves
+            // nothing.
+            let own = |t: &crate::delete::Tok| {
+                !t.text.starts_with(['>', '<', '2', '&']) && !t.text.is_empty()
+            };
+            return Some(match toks[k + 1..].iter().any(own) {
+                true => CdEffect::Unknown,
+                false => CdEffect::Kept(Goes::Popped),
+            });
+        }
         _ => return None,
     }
     let args = &toks[k + 1..];
@@ -3077,15 +4309,21 @@ fn cd_effect(command: &str) -> Option<CdEffect> {
         j += 1;
     }
     match paths.as_slice() {
+        // `cd ""` goes nowhere, and home like a bare `cd` only where the name
+        // in it is read as unset.
+        [] if words.contains("\"\"") && current_reading() != Reading::Unset => {
+            Some(CdEffect::To(".".into()))
+        }
         [] if head == "cd" || head == "chdir" => Some(CdEffect::To("~".into())),
         [] => Some(CdEffect::Unknown),
         [t] => {
             let w = t.text.as_str();
-            // `cd -`, `pushd +1`: the directory stack, which the gate does
-            // not keep.
-            let stack = w == "-"
-                || ((w.starts_with('+') || w.starts_with('-'))
-                    && w[1..].chars().all(|c| c.is_ascii_digit()));
+            if w == "-" && head != "pushd" && !powershell {
+                return Some(CdEffect::Kept(Goes::Back));
+            }
+            // `pushd +1`, `cd -2`: another place in the directory stack.
+            let stack = (w.starts_with('+') || w.starts_with('-'))
+                && w[1..].chars().all(|c| c.is_ascii_digit());
             if stack {
                 return Some(CdEffect::Unknown);
             }
@@ -3109,7 +4347,10 @@ fn cd_effect(command: &str) -> Option<CdEffect> {
             // .claud{e..e}`: the shell opens the word before `cd` sees it.
             let opens = t.has_glob() || (!t.single_quoted && crate::words::is_opened(w));
             if !unreadable && !opens {
-                return Some(CdEffect::To(w.to_string()));
+                return Some(match head.as_str() {
+                    "pushd" | "push-location" => CdEffect::Pushed(w.to_string()),
+                    _ => CdEffect::To(w.to_string()),
+                });
             }
             if !unreadable {
                 return Some(CdEffect::Glob(w.to_string()));
@@ -3137,22 +4378,32 @@ fn cd_effect(command: &str) -> Option<CdEffect> {
 #[derive(Debug, Clone, Copy, Default)]
 struct Parens {
     opens: usize,
+    /// How many of `opens` are the ones inside its words: what the segment
+    /// assigns with one (`S=$(cd x; pwd)`) is assigned outside it.
+    within: usize,
     closes: usize,
 }
 
 /// How many backticks in `text` the shell reads as opening or closing a
 /// substitution: every one outside single quotes that no backslash takes.
 fn unquoted_backticks(text: &str) -> usize {
+    backticks_outside(text, false)
+}
+
+/// `unquoted_backticks`, without those in double quotes when `every` quote
+/// counts.
+fn backticks_outside(text: &str, every: bool) -> usize {
     let mut n = 0;
-    let mut single = false;
-    let mut chars = text.chars();
+    let (mut single, mut double) = (false, false);
+    let mut chars = uncommented(text).chars();
     while let Some(c) = chars.next() {
         match c {
             '\\' if !single => {
                 chars.next();
             }
-            '\'' => single = !single,
-            '`' if !single => n += 1,
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '`' if !(single || every && double) => n += 1,
             _ => {}
         }
     }
@@ -3189,14 +4440,11 @@ fn strip_closing_backtick(seg: &mut Segment) {
 /// redirect target was `settings.json)`, which no path rule names, and the
 /// write to the hook config was allowed (Oct 12, 2026). A leading `(` hid
 /// the head of `(rm -r x)` from the delete preview the same way.
-fn strip_subshell_parens(seg: &mut Segment) -> Parens {
-    let (lead, inner_open, closes) = subshell_parens(&seg.text);
+/// `stands` is how it stands to a `case` around it (`case_patterns`).
+fn strip_subshell_parens(seg: &mut Segment, stands: Stands) -> Parens {
+    let (lead, inner_open, closes) = flow::subshell_parens(&seg.text, stands);
     if lead > 0 {
-        let mut rest = seg.command.trim_start();
-        for _ in 0..lead {
-            rest = rest.strip_prefix('(').unwrap_or(rest).trim_start();
-        }
-        seg.command = rest.to_string();
+        seg.command = flow::without_lead(&seg.command, stands);
     }
     let mut left = closes;
     for r in seg.redirects.iter_mut().rev() {
@@ -3212,69 +4460,28 @@ fn strip_subshell_parens(seg: &mut Segment) -> Parens {
     }
     Parens {
         opens: lead + inner_open,
+        within: inner_open,
         closes,
     }
 }
 
-/// `(leading, unclosed, closing)`: the `(`s a segment starts with, the `(`s
-/// inside it still open at its end, and the `)`s that close something it
-/// did not open. `(cd x && rm -r y)` splits into `(cd x` and `rm -r y)`.
-/// Quotes and escapes hide parentheses, and a `case` pattern's `)` (`a)
-/// ls`) is the pattern's.
-fn subshell_parens(text: &str) -> (usize, usize, usize) {
-    let t = text.trim();
-    let lead_len = t
-        .chars()
-        .take_while(|c| *c == '(' || c.is_whitespace())
-        .count();
-    let lead = t.chars().take(lead_len).filter(|c| *c == '(').count();
-    let chars: Vec<char> = t.chars().collect();
-    let mut i = lead_len + case_pattern_len(&chars[lead_len..]);
-    let mut depth = 0usize;
-    let mut closes = 0usize;
-    let (mut single, mut double) = (false, false);
-    while i < chars.len() {
-        match chars[i] {
-            '\\' if !single => i += 1,
-            '\'' if !double => single = !single,
-            '"' if !single => double = !double,
-            '(' if !single && !double => depth += 1,
-            ')' if !single && !double => {
-                if depth > 0 {
-                    depth -= 1;
-                } else {
-                    closes += 1;
-                }
-            }
-            _ => {}
+/// A `\` at the end of a line joins the next one to it. The two are taken
+/// out by every shell that reads the line, so a command behind `&& \` is
+/// that command to the rules: `git fetch && \` and `git add -A` below it was
+/// a command no rule names.
+fn strip_continuation(seg: &mut Segment) {
+    for text in [&mut seg.text, &mut seg.command] {
+        loop {
+            let from = text.trim_start();
+            let Some(rest) = from
+                .strip_prefix("\\\n")
+                .or_else(|| from.strip_prefix("\\\r\n"))
+            else {
+                break;
+            };
+            *text = rest.trim_start().to_string();
         }
-        i += 1;
     }
-    (lead, depth, closes)
-}
-
-/// How many characters at the start of `chars` are a `case` header's or
-/// arm's pattern, up to and including its `)`: `case $x in a)` or `a|b)`.
-/// Zero when there is none.
-fn case_pattern_len(chars: &[char]) -> usize {
-    let text: String = chars.iter().collect();
-    let first = text.split_whitespace().next().unwrap_or("");
-    let upto = |from: usize| -> usize {
-        text[from..]
-            .find(')')
-            .map(|k| text[..from + k + 1].chars().count())
-            .unwrap_or(0)
-    };
-    if first == "case" {
-        return match text.find(" in ") {
-            Some(k) => upto(k + 4),
-            None => 0,
-        };
-    }
-    if first.ends_with(')') && !first.contains('(') && text.split_whitespace().nth(1).is_some() {
-        return first.chars().count() + (text.len() - text.trim_start().len());
-    }
-    0
 }
 
 /// `NAME=value` or `export NAME=value` and nothing else: the name a shell
@@ -3334,82 +4541,34 @@ fn simple_assignment(seg: &Segment) -> Option<(String, String)> {
 /// command that follows is what gets judged, and returns false. A `for`
 /// header's word list is data, not commands: `for f in a b c` runs nothing
 /// until its `do`, which is its own segment.
-fn strip_control_keywords(seg: &mut Segment) -> (bool, bool) {
-    const HEADERS: [&str; 3] = ["for", "case", "select"];
-    const LEADING: [&str; 8] = ["do", "then", "else", "elif", "if", "while", "until", "!"];
+fn strip_control_keywords(seg: &mut Segment, stands: Stands) -> (bool, bool) {
     const ALONE: [&str; 6] = ["done", "fi", "esac", "}", ";;", "do"];
-    let text = seg.text.trim().to_string();
-    let text = text.as_str();
-    let first = text.split_whitespace().next().unwrap_or("");
-    if first.is_empty() {
-        return (false, false);
+    let front = flow::front(&seg.text, 0, stands);
+    if front.steps.is_empty() {
+        // Alone, or with nothing but where the block reads and writes:
+        // `done < <(git log)`, `} > out.txt`, `fi)`.
+        let text = seg.text.trim();
+        return (
+            ALONE.contains(&text) || ALONE.contains(&seg.command.trim()),
+            false,
+        );
     }
-    if HEADERS.contains(&first) {
-        // `for x in …` / `select x in …`: the whole segment is the header
-        // (its words are data). A `case` header is only `case WORD in`;
-        // `case x in a) rm -rf /` carries a body after the pattern, and
-        // that body is judged (found by the first test of this function).
-        if first != "case" || text.ends_with(" in") {
-            return (true, false);
-        }
-        if let Some(close) = text.find(')') {
-            let body = text[close + 1..].trim().to_string();
-            if body.is_empty() {
-                return (true, false);
-            }
-            seg.command = seg
-                .command
-                .find(')')
-                .map(|i| seg.command[i + 1..].trim().to_string())
-                .unwrap_or_else(|| body.clone());
-            seg.text = body;
-            return (false, true);
-        }
+    seg.leaders
+        .extend(front.steps.iter().filter_map(|step| match step {
+            Step::Word("for" | "select" | "case") | Step::Arm(_) => None,
+            Step::Word(word) => Some(word.to_string()),
+        }));
+    let behind = seg.text[front.end..].trim();
+    if behind.is_empty() {
         return (true, false);
     }
-    // A `case` arm's pattern (`a)`, `*)`, `--force|-f)`) before its command.
-    if first.ends_with(')') && !first.contains('(') && text.split_whitespace().nth(1).is_some() {
-        let body = text[first.len()..].trim().to_string();
-        seg.command = seg
-            .command
-            .trim()
-            .strip_prefix(first)
-            .map(|c| c.trim_start().to_string())
-            .unwrap_or_else(|| body.clone());
-        seg.text = body;
-        let (only, _) = strip_control_keywords(seg);
-        return (only, true);
-    }
-    if ALONE.contains(&first) && text.split_whitespace().nth(1).is_none() {
-        return (true, false);
-    }
-    let mut rest = text;
-    let mut stripped = false;
-    loop {
-        let head = rest.split_whitespace().next().unwrap_or("");
-        if LEADING.contains(&head) {
-            rest = rest[head.len()..].trim_start();
-            stripped = true;
-            seg.leaders.push(head.to_string());
-            if rest.is_empty() {
-                return (true, false);
-            }
-        } else {
-            break;
-        }
-    }
-    if stripped {
-        let prefix = text[..text.len() - rest.len()].to_string();
-        let rest = rest.to_string();
-        // `command` is `text` without its redirections; the keyword sat at
-        // the front of both, so the same prefix comes off it.
-        seg.command = match seg.command.trim().strip_prefix(prefix.trim_end()) {
-            Some(c) => c.trim_start().to_string(),
-            None => rest.clone(),
-        };
-        seg.text = rest;
-    }
-    (false, stripped)
+    // `command` is `text` without its redirections; the keywords and the
+    // patterns stand at the front of both. The words of a header (`for x in
+    // …`, `case x in`) are data.
+    let at = flow::front(&seg.command, 0, stands).end;
+    seg.command = seg.command[at..].trim().to_string();
+    seg.text = behind.to_string();
+    (front.is_header(), true)
 }
 
 /// The segment's text and redirect targets with its expansions read
@@ -3418,7 +4577,7 @@ fn strip_control_keywords(seg: &mut Segment) -> (bool, bool) {
 /// nothing assigned read as the reading takes it. What an expansion assigns
 /// (`${X:=w}`) is returned, to bind for the segments after it.
 fn substitute_bindings(seg: &mut Segment, bindings: &[(String, String)]) -> Vec<(String, String)> {
-    if !seg.text.contains('$') {
+    if !seg.text.contains(['$', '~', '`']) {
         return Vec::new();
     }
     let e = crate::params::expand(&seg.text, bindings);
@@ -3428,12 +4587,12 @@ fn substitute_bindings(seg: &mut Segment, bindings: &[(String, String)]) -> Vec<
     }
     // The command's words too, which a command's own operands are read
     // from (`resolve::command_targets`): `mv ${HOME:-/x}/.npmrc /tmp/x`
-    // moves the home's file, whether the line is one command or more.
-    if seg.command.contains('$') {
-        seg.command = crate::params::expand(&seg.command, bindings).text;
-    }
+    // moves the home's file, whether the line is one command or more. What a
+    // substitution in them prints is one of them, where that is known; the
+    // text keeps it as written, for the rules and for what runs in it.
+    seg.command = crate::params::expand_printed(&seg.command, bindings).text;
     for r in &mut seg.redirects {
-        let t = crate::params::expand(&r.target, bindings);
+        let t = crate::params::expand_path(&r.target, bindings);
         r.target = t.text;
         if seg.uncomputed.is_none() {
             seg.uncomputed = t.uncomputed;
@@ -3508,8 +4667,10 @@ pub(crate) fn subst(text: &str, name: &str, value: &str) -> String {
 /// snapshot still fires — and, with nothing named, allowed under the reason
 /// `claude_snapshot` returns. A write anywhere else, or a first line that
 /// is not that binding, and the string is not a snapshot: judged as before.
-fn claude_snapshot_inner(inner: &[Segment]) -> Option<(String, usize)> {
-    let first = inner.first()?;
+fn claude_snapshot_inner<'a>(
+    inner: impl Iterator<Item = &'a Segment> + Clone,
+) -> Option<(String, usize)> {
+    let first = inner.clone().next()?;
     if !first.binds {
         return None;
     }
@@ -3517,14 +4678,14 @@ fn claude_snapshot_inner(inner: &[Segment]) -> Option<(String, usize)> {
     if name != "SNAPSHOT_FILE" || !is_claude_snapshot(&path) {
         return None;
     }
-    for seg in inner {
+    for seg in inner.clone() {
         for r in &seg.redirects {
             if r.target.trim_matches('"') != path {
                 return None;
             }
         }
     }
-    Some((path, inner.len()))
+    Some((path, inner.count()))
 }
 
 /// The snapshot, seen from a deep split: the segments inside the first
@@ -3545,7 +4706,7 @@ pub fn claude_snapshot(segs: &[Segment]) -> Option<(String, usize)> {
         .filter(|s| s.via.as_deref() == Some(label.as_str()))
         .cloned()
         .collect();
-    claude_snapshot_inner(&inner)
+    claude_snapshot_inner(inner.iter())
 }
 
 /// The pieces Claude Code puts around every Bash tool call, as it sends
@@ -3674,6 +4835,46 @@ pub fn context_text(command: &str) -> String {
     // returning the raw line here would hand `declare -f` and `unset -f`
     // back to the flag scan the reading just took them out of.
     kept.join("; ")
+}
+
+/// What the shell of a `-c` string has from the command that starts it: of
+/// `bindings` the names in `exported`, those given in front of it (`F=x bash
+/// -c …`, `env F=x …`), and its arguments: in `bash -c '…' name x`, `$1` is
+/// `x`. `script` is the string.
+fn handed_to(
+    seg: &Segment,
+    script: &str,
+    exported: &[String],
+    bindings: &[(String, String)],
+) -> Vec<(String, String)> {
+    let every = exported.iter().any(|n| n == "*");
+    let given = bindings
+        .iter()
+        .filter(|(n, _)| every || exported.contains(n));
+    let mut out: Vec<(String, String)> = given.cloned().collect();
+    let words = crate::delete::tokenize_public(seg.command());
+    let Some(at) = words.iter().position(|w| w == script) else {
+        return out;
+    };
+    let hold = |v: &str| crate::params::holdable(v, bindings);
+    for word in &words[..at] {
+        if let Some((name, value)) = word.split_once('=') {
+            let named = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if named && !name.is_empty() && hold(value) {
+                out.retain(|(n, _)| n != name);
+                out.push((name.to_string(), value.to_string()));
+            }
+        }
+    }
+    if let Some((name, arguments)) = words[at + 1..].split_first() {
+        if hold(name) {
+            out.push(("0".to_string(), name.clone()));
+        }
+        if arguments.iter().all(|a| hold(a)) {
+            out.push(("@".to_string(), crate::params::array_value(arguments)));
+        }
+    }
+    out
 }
 
 /// The shell and the string, when this segment is a POSIX shell running a
@@ -3991,6 +5192,57 @@ struct RunnerLine {
     reads_as: Reading,
 }
 
+/// The command lines a segment runs out of what a name holds word for word:
+/// `CMD='rm -rf x'; $CMD`, `eval "$CMD"`, `bash -c "$CMD"`.
+fn lines_held(seg: &Segment, texts: &[(String, String)]) -> Vec<RunnerLine> {
+    let mut out = Vec::new();
+    if texts.is_empty() || !read_as_bash() {
+        return out;
+    }
+    let words = crate::scan::words(seg.command());
+    let held = |w: &String| -> Option<&(String, String)> {
+        let w = w.trim_matches('"').strip_prefix('$')?;
+        let name = match w.strip_prefix('{') {
+            Some(inner) => inner.strip_suffix('}')?,
+            None => w,
+        };
+        texts.iter().rev().find(|(n, _)| n == name)
+    };
+    let mut add = |name: &str, line: String| {
+        out.push(RunnerLine {
+            label: format!("what `${name}` holds"),
+            line,
+            elsewhere: false,
+            reads_as: Reading::Posix,
+        });
+    };
+    let plain: Vec<String> = words.iter().map(|w| w.replace(['"', '\''], "")).collect();
+    let chain = crate::delete::runner_chain(&plain);
+    let Some((head, at)) = chain.last() else {
+        return out;
+    };
+    let rest = &words[(at + 1).min(words.len())..];
+    if let Some((name, text)) = words.get(*at).and_then(held) {
+        add(name, format!("{text} {}", rest.join(" ")));
+    } else if head == "eval" || chain.iter().any(|(name, _)| name == "eval") {
+        if let Some((name, _)) = words.iter().find_map(held) {
+            let said = |w: &String| held(w).map_or(w.clone(), |(_, text)| text.clone());
+            let from = words.iter().position(|w| w == "eval").map_or(0, |n| n + 1);
+            add(
+                name,
+                words[from..].iter().map(said).collect::<Vec<_>>().join(" "),
+            );
+        }
+    } else if POSIX_SHELLS.contains(&head.as_str()) {
+        let option = |w: &String| w.starts_with('-') && !w.starts_with("--") && w.contains('c');
+        let script = rest.iter().position(option).and_then(|n| rest.get(n + 1));
+        if let Some((name, text)) = script.and_then(held) {
+            add(name, text.clone());
+        }
+    }
+    out
+}
+
 /// How a reason names the line a segment makes when its literal `$(echo
 /// …)` and `$(printf …)` are read as what they print.
 const SPELLED: &str = "the line as its substitutions print it";
@@ -4297,6 +5549,16 @@ fn runner_lines(
                 }
             }
             _ => {}
+        }
+    }
+    // A script that is what another command prints: `bash <(echo '…')`,
+    // `source <(printf …)`, `bash < <(echo '…')`.
+    if let Some(shell) = reads_a_substitution(&words, &chain).filter(|_| in_bash) {
+        let printed = inner_commands(&seg.text)
+            .first()
+            .and_then(|c| literal_printed(&c.text, false));
+        if let Some(text) = printed {
+            add(format!("the input of {shell}"), text, false, Reading::Posix);
         }
     }
     if let Some((shell, reads_as)) = stdin_shell(&words, &chain) {
@@ -5181,6 +6443,22 @@ fn screen_lines(rest: &[String]) -> Vec<String> {
     typed_lines(&text)
 }
 
+/// The shell this segment's command is, when the script it is given is a
+/// process substitution (`bash <(…)`, `. <(…)`) or its input is one (`bash <
+/// <(…)`).
+fn reads_a_substitution(words: &[String], chain: &[(String, usize)]) -> Option<String> {
+    let (head, at) = chain.last()?;
+    let shell = POSIX_SHELLS.contains(&head.as_str());
+    if !shell && !matches!(head.as_str(), "source" | ".") {
+        return None;
+    }
+    let script = words[at + 1..].iter().find(|t| !t.starts_with('-'));
+    match script {
+        Some(t) => t.starts_with("<(").then(|| head.clone()),
+        None => shell.then(|| head.clone()),
+    }
+}
+
 /// The shell this segment's command is, when it reads its commands from its
 /// input: `sh`, `bash -s`, `zsh -` with no `-c` and no script file,
 /// `powershell -Command -` (or `-File -`, or a lone `-`), and `cmd` with no
@@ -5189,7 +6467,15 @@ fn screen_lines(rest: &[String]) -> Vec<String> {
 fn stdin_shell(words: &[String], chain: &[(String, usize)]) -> Option<(String, Reading)> {
     let (head, at) = chain.last()?;
     let args = &words[at + 1..];
+    let input = |t: &String| matches!(t.as_str(), "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0");
     match head.as_str() {
+        "source" | "." => args
+            .first()
+            .is_some_and(input)
+            .then(|| (head.clone(), Reading::Posix)),
+        h if POSIX_SHELLS.contains(&h) && args.first().is_some_and(input) => {
+            Some((head.clone(), Reading::Posix))
+        }
         h if POSIX_SHELLS.contains(&h) || h == "ksh" => {
             let mut i = 0;
             while let Some(t) = args.get(i) {
@@ -5273,7 +6559,7 @@ fn literal_output(inner: &str) -> Option<String> {
 /// What `echo` or `printf` prints, when every word after it is a literal:
 /// nothing the shell expands (`$`, a backtick) or opens (`*`, `?`, `[`),
 /// unless single quotes keep it. `None` for anything else.
-fn literal_output_of(toks: &[crate::delete::Tok]) -> Option<String> {
+pub(crate) fn literal_output_of(toks: &[crate::delete::Tok]) -> Option<String> {
     let (first, rest) = toks.split_first()?;
     let literal = |t: &crate::delete::Tok| {
         t.single_quoted || !(t.text.contains(['$', '`', '[']) || t.has_glob())
@@ -5438,28 +6724,7 @@ pub(crate) fn fold_substitutions_with(
             }
             '$' if !single && chars.get(i + 1) == Some(&'(') && chars.get(i + 2) != Some(&'(') => {
                 let start = i + 2;
-                let mut depth = 1usize;
-                let (mut in_single, mut in_double) = (false, false);
-                let mut j = start;
-                while j < chars.len() {
-                    match chars[j] {
-                        '\\' if !in_single => j += 1,
-                        '\'' if !in_double => in_single = !in_single,
-                        '"' if !in_single => in_double = !in_double,
-                        '(' if !in_single && !in_double => depth += 1,
-                        ')' if !in_single && !in_double => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    j += 1;
-                }
-                if j >= chars.len() {
-                    return None;
-                }
+                let j = crate::scan::substitution_end(&chars, start)?;
                 let inner: String = chars[start..j].iter().collect();
                 out.push_str(&printed(&inner, double)?);
                 folded = true;
@@ -5625,7 +6890,7 @@ fn unquoted(text: &str) -> String {
 /// `Deref<Target = str>` keeps every caller that only wants the text
 /// unchanged; the field is private so the text cannot drift from the
 /// redirects computed for it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Segment {
     text: String,
     /// The text with every redirection left out — operator, descriptor and
@@ -5729,6 +6994,18 @@ pub struct Segment {
     /// until then a Rust comment's line `at 1 nothing is added.` was
     /// refused on the floor as `at`).
     pub prose: bool,
+    /// Which text set apart from the line's own commands this segment was
+    /// read out of, by where that text begins; 0 for a segment of the line
+    /// itself. A heredoc's body is text to the shell that reads the line, or
+    /// a program another one runs, and what stands behind a `;` in a comment
+    /// (`# cd old; cd ..`) runs nowhere but in cmd.exe, which has none: a
+    /// rule is asked of it, and what it assigns, moves or opens is over with
+    /// it (`expand_into`).
+    pub apart: usize,
+    /// Whether this segment does not run on the way that is read
+    /// (`Reading::Way`), or where no condition holds (`Reading::NotTaken`);
+    /// such a reading leaves it out.
+    unreached: bool,
     /// True when this segment was read out of another segment's words: the
     /// first command of a command substitution (`$( … )`, backticks) or of
     /// a process substitution (`<( … )`, `>( … )`), and whatever a wrapper
@@ -5811,7 +7088,7 @@ pub struct Segment {
 }
 
 /// What a segment reads on its standard input, as the line gives it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Stdin {
     /// The body of a heredoc, or a here-string.
     Text(String),
@@ -5820,7 +7097,7 @@ pub enum Stdin {
 }
 
 /// The operator between two segments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Joiner {
     /// `&&`: the next segment runs only if this one succeeded.
     And,
@@ -5837,7 +7114,7 @@ pub(crate) enum Joiner {
 }
 
 /// Where a segment runs, as `Segment::dir` records it.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Hash)]
 pub enum RunDir {
     /// The directory the command line starts in.
     #[default]
@@ -5850,14 +7127,14 @@ pub enum RunDir {
     /// after it has a known end too, and a path rule written to match at
     /// any depth (`*/.claude/settings*.json`) can match that end.
     Ending(Vec<String>),
-    /// A `cd` the gate cannot follow came first: `cd "$X"`, `cd -`, `popd`,
+    /// A `cd` the gate cannot follow came first: `cd "$X"`, a bare `popd`,
     /// a `cd` under `if` or after `||`. A relative path after it names
     /// nothing the gate can know.
     Unknown,
 }
 
 /// One `cd`, as written.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Hash)]
 pub struct CdStep {
     pub path: String,
     /// False when the shell carries on whether or not the `cd` succeeded
@@ -5869,6 +7146,135 @@ pub struct CdStep {
     /// expands a target (`delete::expand_glob`), and counts only when
     /// exactly one directory matches.
     pub glob: bool,
+    /// Which directory it is, where the shell kept it.
+    pub to: Goes,
+    /// The line has made it by then: it is there, if not yet.
+    pub made: bool,
+}
+
+/// Where a step goes: to the path it says, or to a directory the shell kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum Goes {
+    #[default]
+    ToPath,
+    /// `ToPath`, from a directory the gate does not know: `cd -` after it
+    /// goes back there.
+    FromNowhere,
+    /// `pushd x`, which `popd` takes back.
+    Pushed,
+    /// `cd -`: where the shell was before its last move.
+    Back,
+    /// `popd`.
+    Popped,
+    /// Either of them behind a move that is not made on the way through the
+    /// line that is read, which leaves it nothing to go back to.
+    Nowhere,
+}
+
+impl CdStep {
+    /// Where the step's own path leads from `here`, if that is known.
+    fn from(&self, here: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+        let whole = crate::delete::is_dir_independent(&self.path);
+        let nowhere = std::path::Path::new("/");
+        let here = here.or(whole.then_some(nowhere))?;
+        let written = || crate::delete::resolve_path_in(&self.path, here);
+        if !self.glob {
+            return Some(written());
+        }
+        match crate::words::directory(&self.path, here) {
+            crate::words::Goes::To(one) => Some(one),
+            // A bracket or a brace that matches nothing is the word as
+            // written, and `cd app/[id]` goes to the directory of that name.
+            crate::words::Goes::AsWritten if !self.path.contains(['*', '?']) => Some(written()),
+            // Several, a file, or a `*` that matches nothing yet: the
+            // shell's choice is not known.
+            _ => None,
+        }
+    }
+}
+
+impl RunDir {
+    /// Marks the last move as one into a folder the line has made, where that
+    /// is among `made`.
+    fn mark_what_is_made(&mut self, start: &std::path::Path, made: &[std::path::PathBuf]) {
+        let RunDir::Moved(steps) = self else {
+            return;
+        };
+        let Some(last) = steps.pop() else {
+            return;
+        };
+        let before = RunDir::Moved(std::mem::take(steps)).places(start).0;
+        let there = last.from(before.as_deref());
+        let made = there.is_some_and(|there| made.iter().any(|m| m.starts_with(&there)));
+        *self = match std::mem::take(self) {
+            RunDir::Moved(mut steps) => {
+                steps.push(CdStep { made, ..last });
+                RunDir::Moved(steps)
+            }
+            other => other,
+        };
+    }
+
+    /// Whether where this is hangs on what the gate cannot read when the line
+    /// starts in `start`: a word (`cd "$X"`), or a folder an earlier line
+    /// left (`cd -`). Not one that is unknown for a `cd` that may have failed.
+    pub(crate) fn is_unread(&self, start: &std::path::Path) -> bool {
+        let RunDir::Moved(steps) = self else {
+            return *self != RunDir::Start;
+        };
+        let since = steps
+            .iter()
+            .rposition(|step| crate::delete::is_dir_independent(&step.path))
+            .map_or(0, |anew| anew + 1);
+        (since..steps.len()).any(|k| {
+            matches!(steps[k].to, Goes::Back | Goes::Popped)
+                && RunDir::Moved(steps[..=k].to_vec())
+                    .places(start)
+                    .0
+                    .is_none()
+        })
+    }
+
+    /// Where the shell is, and where it was before its last move, when the
+    /// line starts in `start`; `None` for one the gate does not know.
+    pub(crate) fn places(
+        &self,
+        start: &std::path::Path,
+    ) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+        let mut here = Some(start.to_path_buf());
+        // Where the shell was before the line is not known. Bash 4 and later
+        // take `OLDPWD` from the environment, bash 3.2, the one macOS has,
+        // leaves it unset, so `cd -` fails and the shell stays, and zsh, which
+        // Claude Code runs a command in on a Mac, starts with it the folder it
+        // is in. Until 0.30.4 the gate took the environment's, so under zsh
+        // `cd - && rm -rf src` was judged as a delete in another folder.
+        let mut before: Option<std::path::PathBuf> = None;
+        let mut pushed: Vec<Option<std::path::PathBuf>> = Vec::new();
+        let steps = match self {
+            RunDir::Start => return (here, before),
+            RunDir::Unknown | RunDir::Ending(_) => return (None, None),
+            RunDir::Moved(steps) => steps,
+        };
+        for step in steps {
+            let from = here.take();
+            let next = match step.to {
+                Goes::ToPath | Goes::FromNowhere => step.from(from.as_deref()),
+                Goes::Pushed => {
+                    pushed.push(from.clone());
+                    step.from(from.as_deref())
+                }
+                Goes::Back => before.take(),
+                Goes::Popped => pushed.pop().flatten(),
+                Goes::Nowhere => None,
+            };
+            // `mkdir x; cd x; …` or a typo: whether the shell is in `x` or
+            // still here depends on what ran first. A step that says a whole
+            // path is known again, whatever came before it.
+            here = next.filter(|next| step.sure || step.made || next.is_dir());
+            before = from.filter(|_| step.to != Goes::FromNowhere && here.is_some());
+        }
+        (here, before)
+    }
 }
 
 impl Segment {
@@ -5881,38 +7287,7 @@ impl Segment {
     /// or `None` when a `cd` before it cannot be followed, in full or in
     /// part (`run_dir_end` has the part).
     pub fn run_dir(&self, start: &std::path::Path) -> Option<std::path::PathBuf> {
-        match &self.dir {
-            RunDir::Start => Some(start.to_path_buf()),
-            RunDir::Unknown | RunDir::Ending(_) => None,
-            RunDir::Moved(steps) => {
-                let mut dir = start.to_path_buf();
-                for step in steps {
-                    let next = if step.glob {
-                        match crate::words::directory(&step.path, &dir) {
-                            crate::words::Goes::To(one) => one,
-                            // A bracket or a brace that matches nothing is
-                            // the word as written, and `cd app/[id]` goes
-                            // to the directory of that name.
-                            crate::words::Goes::AsWritten if !step.path.contains(['*', '?']) => {
-                                crate::delete::resolve_path_in(&step.path, &dir)
-                            }
-                            // Several, a file, or a `*` that matches
-                            // nothing yet: the shell's choice is not known.
-                            _ => return None,
-                        }
-                    } else {
-                        crate::delete::resolve_path_in(&step.path, &dir)
-                    };
-                    if !step.sure && !next.is_dir() {
-                        // `mkdir x; cd x; …` or a typo: whether the shell is
-                        // in `x` or still here depends on what ran first.
-                        return None;
-                    }
-                    dir = next;
-                }
-                Some(dir)
-            }
-        }
+        self.dir.places(start).0
     }
 
     /// What is known of the end of the directory this segment runs in, when
@@ -5933,7 +7308,9 @@ impl Segment {
             RunDir::Moved(steps) => {
                 let mut end: Option<Vec<String>> = start_end.map(<[String]>::to_vec);
                 for step in steps {
-                    if step.glob {
+                    if matches!(step.to, Goes::Back | Goes::Popped | Goes::Nowhere) {
+                        end = Some(Vec::new());
+                    } else if step.glob {
                         end = Some(end_after_glob(&step.path));
                     } else if crate::delete::is_dir_independent(&step.path) {
                         // An absolute step would make the directory known,
@@ -5982,7 +7359,7 @@ impl PartialEq<&str> for Segment {
 }
 
 /// A file this command will write over, and how.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Overwrite {
     /// The path as written, before resolution.
     pub target: String,
@@ -6018,12 +7395,76 @@ fn is_redirection_amp(chars: &[char], i: usize) -> bool {
     prev_is_redirect || next_is_redirect
 }
 
+/// Where a segment begins in the line, and where the comment does that it
+/// begins in.
+struct Begins {
+    at: usize,
+    comment: Option<usize>,
+}
+
+impl Begins {
+    fn new(at: usize, comment: Option<usize>) -> Self {
+        Begins {
+            at,
+            comment: comment.filter(|&began| at > began),
+        }
+    }
+}
+
+/// The command behind an array that stands in front of it, `make` of
+/// `files=(a b) make`: the words of an array are not the command's. `None`
+/// where none does.
+fn behind_arrays(command: &str) -> Option<String> {
+    if !command.contains("=(") {
+        return None;
+    }
+    let c: Vec<char> = command.chars().collect();
+    let blanks = |mut i: usize| {
+        while c.get(i).is_some_and(|x| x.is_whitespace()) {
+            i += 1;
+        }
+        i
+    };
+    let mut others = String::new();
+    let mut arrays = false;
+    let mut at = blanks(0);
+    loop {
+        let word: String = c[at..].iter().take_while(|x| **x != '(').collect();
+        let value = word.find('=').map(|n| at + word[..n].chars().count() + 1);
+        let named = value.is_some_and(|value| {
+            let name = c[at..value - 1].iter();
+            c[at].is_alphabetic() | (c[at] == '_')
+                && name
+                    .clone()
+                    .all(|x| x.is_ascii_alphanumeric() || matches!(x, '_' | '+'))
+        });
+        let Some(value) = value.filter(|_| named) else {
+            break;
+        };
+        let end = if c.get(value) == Some(&'(') {
+            arrays = true;
+            crate::scan::array_end(&c, value)?
+        } else {
+            let end = crate::scan::end_of_word(&c, value);
+            others.extend(&c[at..end]);
+            others.push(' ');
+            end
+        };
+        at = blanks(end);
+        if at == c.len() {
+            return None;
+        }
+    }
+    let rest: String = c[at..].iter().collect();
+    arrays.then(|| (others + &rest).trim().to_string())
+}
+
 fn flush(
     segments: &mut Vec<Segment>,
     cur: &mut String,
     redirects: &mut Vec<Overwrite>,
     source: &[char],
-    seg_start: usize,
+    begins: Begins,
     spans: &mut Vec<(usize, usize)>,
     joiner: Joiner,
 ) {
@@ -6036,14 +7477,15 @@ fn flush(
             .iter()
             .enumerate()
             .filter(|(k, _)| {
-                let at = seg_start + k;
+                let at = begins.at + k;
                 !spans.iter().any(|&(a, b)| a <= at && at < b)
             })
             .map(|(_, c)| *c)
             .collect();
+        let command = behind_arrays(&command).unwrap_or_else(|| command.trim().to_string());
         segments.push(Segment {
             text: t.to_string(),
-            command: command.trim().to_string(),
+            command,
             redirects: std::mem::take(redirects),
             via: None,
             wraps: false,
@@ -6052,9 +7494,15 @@ fn flush(
             // A segment that starts with a comment is all comment: the `#`
             // starts a word, and the comment runs to the end of the line.
             keyword: t.starts_with('#'),
+            unreached: false,
             literal_body: false,
             body_line: false,
             prose: false,
+            apart: match begins.comment {
+                Some(began) => began + 1,
+                None if t.starts_with('#') => begins.at + 1,
+                None => 0,
+            },
             inside: false,
             elsewhere: false,
             unread: false,
@@ -6079,16 +7527,25 @@ fn flush(
 /// another command makes (`names::fed_segments`): read as a runner's line
 /// is (`runner_lines`), where `parent` runs, and each one `inside`, so that
 /// only a deny is taken from it. `label` is how a reason names it.
-pub(crate) fn segments_run_by(parent: &Segment, line: &str, label: &str) -> Vec<Segment> {
+pub(crate) fn segments_run_by(
+    parent: &Segment,
+    line: &str,
+    label: &str,
+    start: Option<&std::path::Path>,
+) -> Vec<Segment> {
     let reading = READING.with(|r| r.get());
     let mut out: Vec<Segment> = Vec::new();
-    let mut read = 0usize;
+    let mut read = Read {
+        start: start.map(Into::into),
+        ..Read::default()
+    };
     expand_into(
         &mut out,
         split_with(line, false),
         Some(label),
         1,
         parent.dir.clone(),
+        &[],
         false,
         &mut read,
         reading,
@@ -6166,35 +7623,24 @@ fn inner_commands(s: &str) -> Vec<InnerCommand> {
                 });
                 i = j + 1;
             }
+            '$' if !single && crate::scan::arithmetic_end(&chars, i + 1, false).is_some() => {
+                // It runs what is in it, and is no command itself.
+                let end = crate::scan::arithmetic_end(&chars, i + 1, false).unwrap_or(i + 3);
+                let held: String = chars[i + 3..end - 2].iter().collect();
+                out.extend(inner_commands(&held));
+                i = end;
+            }
             '$' | '<' | '>'
                 if !single && (c == '$' || !double) && chars.get(i + 1) == Some(&'(') =>
             {
                 let start = i + 2;
-                let mut depth = 1usize;
-                let (mut in_single, mut in_double) = (false, false);
-                let mut j = start;
-                while j < chars.len() {
-                    match chars[j] {
-                        '\\' if !in_single => j += 1,
-                        '\'' if !in_double => in_single = !in_single,
-                        '"' if !in_single => in_double = !in_double,
-                        '(' if !in_single && !in_double => depth += 1,
-                        ')' if !in_single && !in_double => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    j += 1;
-                }
-                let end = j.min(chars.len());
+                let closes = crate::scan::substitution_end(&chars, start);
+                let end = closes.unwrap_or(chars.len());
                 out.push(InnerCommand {
                     text: chars[start..end].iter().collect(),
-                    closed: j < chars.len(),
+                    closed: closes.is_some(),
                 });
-                i = j + 1;
+                i = end + 1;
             }
             _ => i += 1,
         }
@@ -6235,12 +7681,16 @@ pub fn commands_inside(command: &str) -> Vec<String> {
 pub fn substitutions(s: &str) -> Vec<String> {
     let chars: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
-    let mut in_single = false;
+    let (mut in_single, mut in_double) = (false, false);
     let mut i = 0;
     while i < chars.len() {
         match chars[i] {
-            '\'' => {
+            '\'' if !in_double => {
                 in_single = !in_single;
+                i += 1;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
                 i += 1;
             }
             '`' if !in_single => {
@@ -6254,25 +7704,15 @@ pub fn substitutions(s: &str) -> Vec<String> {
             }
             '$' if !in_single && chars.get(i + 1) == Some(&'(') => {
                 let start = i + 2;
-                let mut depth = 1;
-                let mut j = start;
-                let mut inner_single = false;
-                while j < chars.len() {
-                    match chars[j] {
-                        '\'' => inner_single = !inner_single,
-                        '(' if !inner_single => depth += 1,
-                        ')' if !inner_single => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    j += 1;
+                if let Some(end) = crate::scan::arithmetic_end(&chars, i + 1, false) {
+                    let held: String = chars[start + 1..end - 2].iter().collect();
+                    out.extend(substitutions(&held));
+                    i = end;
+                    continue;
                 }
-                out.push(chars[start..j.min(chars.len())].iter().collect());
-                i = j + 1;
+                let end = crate::scan::substitution_end(&chars, start).unwrap_or(chars.len());
+                out.push(chars[start..end].iter().collect());
+                i = end + 1;
             }
             _ => i += 1,
         }
@@ -6287,16 +7727,35 @@ pub fn substitutions(s: &str) -> Vec<String> {
 /// substitution it escalated every commit to an ask (replay of Sep 20,
 /// 2026).
 pub fn is_literal_heredoc(inner: &str) -> bool {
-    let t = inner.trim_start();
-    let Some(rest) = t.strip_prefix("cat") else {
+    let c: Vec<char> = inner.chars().collect();
+    let past_blanks = |mut i: usize| {
+        while matches!(c.get(i), Some(' ' | '\t')) {
+            i += 1;
+        }
+        i
+    };
+    let start = c.iter().take_while(|x| x.is_whitespace()).count();
+    if c.get(start..start + 3) != Some(&['c', 'a', 't']) {
+        return false;
+    }
+    let i = past_blanks(start + 3);
+    if c.get(i..i + 2) != Some(&['<', '<']) {
+        return false;
+    }
+    let tabs = c.get(i + 2) == Some(&'-');
+    let i = past_blanks(i + 2 + usize::from(tabs));
+    let end = heredoc_word_end(&c, i);
+    let word: String = c[i..end].iter().collect();
+    let Some((delimiter, true)) = heredoc_delimiter(&word) else {
         return false;
     };
-    let rest = rest.trim_start();
-    let Some(rest) = rest.strip_prefix("<<") else {
+    // Nothing on its line but the heredoc, and nothing behind its body.
+    let i = past_blanks(end);
+    if c.get(i).is_some_and(|x| *x != '\n') {
         return false;
-    };
-    let rest = rest.trim_start_matches('-').trim_start();
-    rest.starts_with('\'') || rest.starts_with('"')
+    }
+    let behind = crate::scan::past_heredoc(&c, i + 1, &delimiter, tabs, true);
+    c[behind.min(c.len())..].iter().all(|x| x.is_whitespace())
 }
 
 pub fn has_substitution(s: &str) -> bool {
@@ -6875,6 +8334,243 @@ mod tests {
             .map(|s| &**s)
             .collect();
         assert_eq!(inner, ["git status"]);
+    }
+
+    /// What a line feeds a program is that program's text, and nothing of the
+    /// line's own shell: not its variables, not its directory, not the
+    /// conditions and groups it opens. Through 0.30.2 the lines of a heredoc
+    /// were read in with the line's, so `S='dist'` in a Python program made
+    /// the `rm -rf $S` behind it a delete of `dist` where the shell deletes
+    /// what the line itself put in `S`, and `cd src` there moved the gate to
+    /// a directory the shell never went to (measured Dec 27, 2026).
+    #[test]
+    fn what_a_heredoc_says_is_not_the_lines() {
+        let after = |line: &str, reading: Reading| {
+            let segs = reading_as(reading, || split_segments_deep(line));
+            let last = segs.into_iter().last().expect("a command behind it");
+            (last.text.clone(), last.dir.clone(), last.keyword)
+        };
+        let programs = [
+            "python3 -",
+            "cat > x.py",
+            "tee x > /dev/null",
+            "node",
+            "bash",
+            "bash -s",
+            "ssh host",
+            "git commit -F -",
+            "psql",
+        ];
+        let says = [
+            "S=dist",
+            "S='dist'",
+            "export S=dist",
+            "S=(dist)",
+            "unset S",
+            "read S",
+            "S=$(pwd)",
+            "for S in dist; do",
+            "set -- dist",
+            "cd src",
+            "(cd src",
+            "{ cd src",
+            "pushd src",
+            "if true; then",
+            "case x in",
+            "f() {",
+            "true &&",
+        ];
+        for reading in [
+            Reading::Typed,
+            Reading::Unset,
+            Reading::Zsh,
+            Reading::Taken,
+            Reading::NotTaken,
+        ] {
+            let plain = after("S=~; true\nrm -rf $S", reading);
+            assert_eq!(plain, ("rm -rf ~".to_string(), RunDir::Start, false));
+            for program in programs {
+                for said in says {
+                    for word in ["EOF", "'EOF'"] {
+                        let line = format!("S=~; {program} <<{word}\n{said}\nEOF\nrm -rf $S");
+                        assert_eq!(after(&line, reading), plain, "{reading:?}: {line}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A name holds what the line last gave it, or nothing the gate knows.
+    /// Through 0.30.2 one kept its value past an assignment the gate does
+    /// not compute, so `S=dist; S=$(pwd)/src; rm -rf "$S"` was read as a
+    /// delete of `dist`, and `S=dist; for S in src; do rm -rf $S; done` ran
+    /// without a question.
+    #[test]
+    fn a_name_is_forgotten_where_its_new_value_is_not_read() {
+        let last = |line: &str| {
+            let segs = split_segments_deep(line);
+            segs.last().expect("a command").text.clone()
+        };
+        // One given beside another, by a name for nothing that is known.
+        for given in ["S=$(a \"b c\" 'd)') T=$(pwd)", "T=$(pwd) S=$(pwd)"] {
+            let line = format!("S=dist\n{given}\nrm -rf $S");
+            assert_eq!(last(&line), "rm -rf ${S}", "{given}");
+        }
+        // And one whose value is on the line.
+        for given in [
+            "T=1 S=2",
+            "S=1 S=2",
+            "T=2 S=$T",
+            "S=2 T=$(pwd)",
+            "for S in 2; do true; done",
+            "for S in 2\ndo\ntrue\ndone",
+            "S=$(echo 2)",
+            "S=`printf %s 2`",
+            "S=$(basename a/2)",
+        ] {
+            let line = format!("S=dist\n{given}\nrm -rf $S");
+            assert_eq!(last(&line), "rm -rf 2", "{given}");
+        }
+        // What stands behind a substitution in it is known all the same.
+        for given in ["S=$(pwd)/src", "S=\"$(pwd)/src\"", "S=`pwd`/src"] {
+            let line = format!("S=dist\n{given}\nrm -rf $S");
+            assert_eq!(last(&line), "rm -rf ${S}/src", "{given}");
+        }
+        for given in [
+            "S=$(cd src; pwd)",
+            "S=$(cd src && ls | head -1)",
+            "S='my src'",
+            "S=\"my src\"",
+            "S=src/*",
+            "S=$(cat list) 2>/dev/null",
+            "time S=$(pwd)",
+            "{ S=$(pwd); }",
+            "export S=\"$(pwd)\"",
+            "export \"S=$(pwd)\"",
+            "declare -r S=$(pwd)",
+            "typeset T=1 S=$(pwd)",
+            "read S",
+            "read -r S < list",
+            "IFS= read -r T S",
+            "command read S",
+            "while read -r S; do true; done < list",
+            "until read S; do true; done",
+            "if S=$(pwd); then true; fi",
+            "[ -d src ] && S=$(pwd)",
+            "[ -d src ] || S=$(pwd)",
+            "for S in a b; do true; done",
+            "for S in a b\ndo\ntrue\ndone",
+            "for S in *; do true; done",
+            "for S in $(ls); do true; done",
+            "if true; then for S in a b; do true; done; fi",
+            "select S in a b; do true; done",
+            "case x in x) S=$(pwd);; esac",
+            "mapfile -t S < list",
+            "readarray S < list",
+            "printf -v S %s \"$(pwd)\"",
+            "getopts a: S",
+            "let S=1",
+            "((S++))",
+            "eval 'S=src'",
+            "eval \"S=$(pwd)\"",
+            "eval S=src",
+            "f() { S=$(pwd); }; f",
+            "f() { true; S=$(pwd); }; f",
+            "f() {\n  S=$(pwd)\n}\nf",
+        ] {
+            let line = format!("S=dist\n{given}\nrm -rf $S");
+            assert_eq!(last(&line), "rm -rf $S", "{given}");
+        }
+        // What gives the name nothing in this shell leaves it.
+        for given in [
+            "T=$(pwd)",
+            "T=$(S=src; pwd)",
+            "S=src true",
+            "S=$(pwd) make",
+            "(S=$(pwd))",
+            "(read S)",
+            "S=$(pwd) | cat",
+            "S=$(pwd) &",
+            "echo S=src",
+            "echo x | read S",
+            "local S=$(pwd)",
+            "f() { S=$(pwd); }",
+            "f() {\n  S=$(pwd)\n}",
+            "f() { local S; S=$(pwd); }",
+            "f() ( S=$(pwd) ); f",
+            "python3 -c 'S=1'",
+            "export T=$S",
+            "eval \"echo $S\"",
+            "for T in $S; do true; done",
+            "printf '%s' S",
+            "unset T",
+        ] {
+            let line = format!("S=dist\n{given}\nrm -rf $S");
+            assert_eq!(last(&line), "rm -rf dist", "{given}");
+        }
+    }
+
+    /// Held to bash itself: whatever stands between an assignment and what
+    /// reads it, one reading of the line has what bash has there, or one
+    /// says it does not know.
+    #[cfg(unix)]
+    #[test]
+    fn the_variables_behind_a_line_are_the_shells() {
+        let Some(bash) = bash_for_tests() else {
+            return;
+        };
+        let empty = crate::testutil::TempTree::new("vars-behind-a-line");
+        let assigns = [
+            "S=new",
+            "S='new'",
+            "S=$(echo new)",
+            "S=`echo new`",
+            "export S=new",
+            "export S=$(echo new)",
+            "read S <<< new",
+            "eval S=new",
+            "printf -v S new",
+            "for S in new; do true; done",
+            "local S=new 2>/dev/null",
+            "T=x S=new",
+            "S=new true",
+            "unset S",
+        ];
+        let mut wrong = Vec::new();
+        for place in crate::places::PLACES {
+            for assign in assigns {
+                let between = place.replace('@', assign);
+                let line = format!("S=old\n{between}\n");
+                let ran = std::process::Command::new(bash)
+                    .args(["-c", &format!("{line}printf '<%s>' \"$S\" >&2")])
+                    .current_dir(empty.path())
+                    .env_remove("S")
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .expect("bash runs");
+                let said = String::from_utf8_lossy(&ran.stderr).into_owned();
+                // A line bash does not take has no answer.
+                let Some(theirs) = said.rsplit_once('<').and_then(|(_, v)| v.strip_suffix('>'))
+                else {
+                    continue;
+                };
+                let ours: Vec<String> = [Reading::Typed, Reading::Taken, Reading::NotTaken]
+                    .into_iter()
+                    .map(|reading| {
+                        let line = format!("{line}echo $S");
+                        let segs = reading_as(reading, || split_segments_deep(&line));
+                        let last = segs.last().expect("a command").text.clone();
+                        last.trim_start_matches("echo").trim().to_string()
+                    })
+                    .collect();
+                if !ours.iter().any(|o| o == "$S" || o == theirs) {
+                    wrong.push(format!(
+                        "{between:?}: bash has {theirs:?}, read as {ours:?}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// What `substitutions` sees: each `$(…)` with its parentheses balanced,
@@ -9111,7 +10807,9 @@ mod tests {
             RunDir::Moved(vec![CdStep {
                 path: "sub".to_string(),
                 sure: false,
-                glob: false
+                glob: false,
+                to: Goes::ToPath,
+                made: false,
             }]),
             "{segs:?}"
         );
@@ -9132,6 +10830,8 @@ mod tests {
             path: ".claude".to_string(),
             sure: true,
             glob: false,
+            to: Goes::ToPath,
+            made: false,
         }]);
         for line in [
             "x=$(cd .claude && echo {} > settings.json); ls",
@@ -9280,6 +10980,16 @@ mod segment_directory_tests {
             path: path.into(),
             sure: true,
             glob: false,
+            to: Goes::ToPath,
+            made: false,
+        }
+    }
+
+    /// `sure`, from a directory nothing is known of.
+    fn anew(path: &str) -> CdStep {
+        CdStep {
+            to: Goes::FromNowhere,
+            ..sure(path)
         }
     }
 
@@ -9288,6 +10998,8 @@ mod segment_directory_tests {
             path: path.into(),
             sure: false,
             glob: false,
+            to: Goes::ToPath,
+            made: false,
         }
     }
 
@@ -9303,6 +11015,80 @@ mod segment_directory_tests {
         // The segment before the `cd` is where the line started.
         assert_eq!(dir_of("ls && cd a && rm x", "ls"), RunDir::Start);
         assert_eq!(dir_of("cd a && rm x", "cd"), RunDir::Start);
+    }
+
+    /// Held to bash itself, as `the_variables_behind_a_line_are_the_shells`
+    /// is: where a line leaves the shell, one reading of it says so, or one
+    /// says it does not know.
+    #[cfg(unix)]
+    #[test]
+    fn the_directory_behind_a_line_is_the_shells() {
+        let Some(bash) = bash_for_tests() else {
+            return;
+        };
+        let tree = crate::testutil::TempTree::new("dir-behind-a-line");
+        tree.dir("a/sub/sub/sub");
+        let start = tree.path().join("a").canonicalize().expect("it is there");
+        let moves = [
+            "cd sub",
+            "cd ..",
+            "cd sub 2>/dev/null",
+            "cd nowhere 2>/dev/null",
+            "cd sub && cd sub",
+            "cd sub; cd ..",
+            "cd \"$(pwd)/sub\"",
+            "pushd sub > /dev/null",
+            "eval 'cd sub'",
+            "command cd sub",
+            "true cd sub",
+            // Back to where it was, and off the stack.
+            "cd - > /dev/null",
+            "cd sub; cd - > /dev/null",
+            "cd sub && cd sub && cd - > /dev/null",
+            "cd sub; cd nowhere 2>/dev/null; cd - > /dev/null",
+            "cd ..; cd a/sub; cd - > /dev/null; cd - > /dev/null",
+            "pushd sub > /dev/null; popd > /dev/null",
+            "pushd sub > /dev/null; cd ..; popd > /dev/null",
+            "popd > /dev/null 2>&1",
+            "eval 'cd sub; cd -' > /dev/null",
+            "(cd sub; cd -) > /dev/null; cd - > /dev/null 2>&1",
+        ];
+        let mut wrong = Vec::new();
+        for place in crate::places::PLACES {
+            for cd in moves {
+                let between = place.replace('@', cd);
+                let line = format!("true\n{between}\n");
+                let ran = std::process::Command::new(bash)
+                    .args(["-c", &format!("{line}printf '<%s>' \"$PWD\" >&2")])
+                    .current_dir(&start)
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .expect("bash runs");
+                let said = String::from_utf8_lossy(&ran.stderr).into_owned();
+                let Some(theirs) = said.rsplit_once('<').and_then(|(_, v)| v.strip_suffix('>'))
+                else {
+                    continue;
+                };
+                let theirs = std::path::Path::new(theirs).canonicalize().ok();
+                let ours: Vec<Option<std::path::PathBuf>> =
+                    [Reading::Typed, Reading::Taken, Reading::NotTaken]
+                        .into_iter()
+                        .map(|reading| {
+                            let line = format!("{line}rm x");
+                            let segs = reading_as(reading, || split_segments_deep(&line));
+                            let dir = segs.last().expect("a command").run_dir(&start)?;
+                            // Where the gate says it is, or nowhere it knows.
+                            dir.canonicalize().ok().or(Some(dir))
+                        })
+                        .collect();
+                if !ours.iter().any(|o| o.is_none() || *o == theirs) {
+                    wrong.push(format!(
+                        "{between:?}: bash is in {theirs:?}, read as {ours:?}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
@@ -9356,7 +11142,6 @@ mod segment_directory_tests {
         for c in [
             "cd \"$X\" && rm y",
             "cd $X && rm y",
-            "cd - && rm y",
             "cd a b && rm y",
             "cd $(git rev-parse --show-toplevel) && rm y",
             "popd && rm y",
@@ -9389,7 +11174,7 @@ mod segment_directory_tests {
         // An absolute `cd` after an unknown one is known again.
         assert_eq!(
             dir_of("cd \"$X\" && cd /srv/app && rm y", "rm"),
-            RunDir::Moved(vec![sure("/srv/app")])
+            RunDir::Moved(vec![anew("/srv/app")])
         );
     }
 
@@ -9433,10 +11218,25 @@ mod segment_directory_tests {
         for c in [
             "cd \"$X\" && cd .claude && rm y",
             "cd \"$(git rev-parse --show-toplevel)\" && cd .claude && rm y",
-            "cd - && cd a && cd ../.claude && rm y",
         ] {
             assert_eq!(dir_of(c, "rm"), ending(&[".claude"]), "{c}");
         }
+        // Back to where an earlier line was, which the gate may be told.
+        let went_back = || CdStep {
+            to: Goes::Back,
+            sure: true,
+            ..CdStep::default()
+        };
+        assert_eq!(
+            dir_of("cd - && cd a && cd ../.claude && rm y", "rm"),
+            RunDir::Moved(vec![went_back(), sure("a"), sure("../.claude")])
+        );
+        let segments = split_segments_deep("cd - && cd a && cd ../.claude && rm y");
+        let last = segments.last().expect("four commands");
+        // Where the shell was before the line is not known, whatever the
+        // environment's `OLDPWD` says (`RunDir::places`).
+        assert_eq!(last.run_dir(std::path::Path::new("/srv")), None);
+        assert_eq!(last.run_dir_end(None), Some(vec![".claude".to_string()]));
         // A glob after a directory nothing or only the end is known of
         // cannot be expanded; what follows the glob is still the end.
         for c in [
@@ -9450,7 +11250,7 @@ mod segment_directory_tests {
         // before.
         for c in [
             "cd \"$(pwd)\" && rm y",
-            "cd \"$(echo .claude)\" && rm y",
+            "cd \"$(cat name)\" && rm y",
             "cd \"$X\" && rm y",
             "cd \"$(pwd)/.cla*\" && rm y",
             "cd \"$(pwd)/.claude/..\" && rm y",
@@ -9468,7 +11268,12 @@ mod segment_directory_tests {
         // An absolute `cd` after it is known again.
         assert_eq!(
             dir_of("cd \"$(pwd)/.claude\" && cd /srv/app && rm y", "rm"),
-            RunDir::Moved(vec![sure("/srv/app")])
+            RunDir::Moved(vec![anew("/srv/app")])
+        );
+        // And so is one whose substitution prints what it says.
+        assert_eq!(
+            dir_of("cd \"$(echo .claude)\" && rm y", "rm"),
+            RunDir::Moved(vec![sure(".claude")])
         );
         // Before it, the line's own moves are not part of the end: the
         // unreadable start replaces them.
@@ -9498,6 +11303,8 @@ mod segment_directory_tests {
             path: path.into(),
             sure: true,
             glob: true,
+            to: Goes::ToPath,
+            made: false,
         };
         assert_eq!(
             dir_of("cd .cla* && rm y", "rm"),
@@ -9565,18 +11372,24 @@ mod segment_directory_tests {
             "cd -P a && rm y",
             "cd -- a && rm y",
             "chdir a && rm y",
-            "pushd a && rm y",
             "cd \"a\" && rm y",
             "Set-Location a && rm y",
             "Set-Location -Path a && rm y",
             "sl a && rm y",
-            "Push-Location -LiteralPath a && rm y",
             "cd /d a && rm y",
             "time cd a && rm y",
             "X=1 cd a && rm y",
             "\\cd a && rm y",
         ] {
             assert_eq!(dir_of(c, "rm"), x, "{c}");
+        }
+        // And puts where it was on the stack.
+        for c in ["pushd a && rm y", "Push-Location -LiteralPath a && rm y"] {
+            let pushed = CdStep {
+                to: Goes::Pushed,
+                ..sure("a")
+            };
+            assert_eq!(dir_of(c, "rm"), RunDir::Moved(vec![pushed]), "{c}");
         }
         // `cd a || true`: the shell carries on in `a` if it exists, and
         // where it was if not.
@@ -10127,7 +11940,7 @@ mod reading_tests {
                 Cmd,
                 Some(r"echo x # > .claude\s.json"),
             ),
-            (r"echo a\& del x", Cmd, Some(r"echo a'\'& del x")),
+            (r"echo a\& del x", Cmd, Some(r"echo a'\'; del x")),
             (r#"echo "a\" > x"#, Cmd, Some(r#"echo "a\\" > x"#)),
             (r"del build\out.txt", Cmd, None),
             // PowerShell: a backtick outside single quotes goes; a letter

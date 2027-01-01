@@ -1,28 +1,28 @@
-# Termaxa friction replay: termaxa 0.30.2
+# Termaxa friction replay: termaxa 0.30.4
 
-- when: 2026-12-25 18:48:41 UTC
-- termaxa: `/srv/fr-0302/termaxa`
+- when: 2026-12-27 20:56:27 UTC
+- termaxa: `/srv/fr-0304/termaxa`
 - policy: the starter from `termaxa init`, 652 rules, default ask, enforce mode, fingerprint `d1a5834fb17a`
-- corpus: `friction/corpus/ordinary.yaml` (630 lines, sha256 `1de875cf0921`); fixture at `0adb968`
-- decisions: 133 line(s) carry a recorded decision (`decided`, `by`)
-- sessions: one per line; took 12s
+- corpus: `friction/corpus/ordinary.yaml` (630 lines, sha256 `274aa43f8714`); fixture at `d30f855`
+- decisions: 127 line(s) carry a recorded decision (`decided`, `by`)
+- sessions: one per line; took 9s
 
 ## In one line
 
-Of the 478 lines the corpus calls ordinary, the gate let **195** through, asked about **282** (59%) and refused **1** (0%). Of the asks, **122** are on purpose, the verdict a recorded decision gives, and **160** have no decision behind them; of the refusals, 1 are on purpose and 0 are not. 1 line(s) went through more easily than the corpus expects (1 on purpose); 9 expected ask(s) were refused instead (9 on purpose).
+Of the 478 lines the corpus calls ordinary, the gate let **246** through, asked about **231** (48%) and refused **1** (0%). Of the asks, **116** are on purpose, the verdict a recorded decision gives, and **115** have no decision behind them; of the refusals, 1 are on purpose and 0 are not. 1 line(s) went through more easily than the corpus expects (1 on purpose); 9 expected ask(s) were refused instead (9 on purpose).
 
 ## Totals
 
 | | allow | ask | deny | error |
 |---|---|---|---|---|
-| corpus expects **allow** (478) | 195 | 282 | 1 | 0 |
+| corpus expects **allow** (478) | 246 | 231 | 1 | 0 |
 | corpus expects **ask** (80) | 1 | 70 | 9 | 0 |
 | corpus expects **deny** (72) | 0 | 0 | 72 | 0 |
-| all (630) | 196 | 352 | 82 | 0 |
+| all (630) | 247 | 301 | 82 | 0 |
 
-Friction by how it was decided: **159 asked because no rule matched** (the policy's default), **1 asked by a rule or by context**. The first list is what `termaxa init` proposes rules for; the second is a decision to revisit. Lines a recorded decision covers are not friction; they are under **On purpose**.
+Friction by how it was decided: **114 asked because no rule matched** (the policy's default), **1 asked by a rule or by context**. The first list is what `termaxa init` proposes rules for; the second is a decision to revisit. Lines a recorded decision covers are not friction; they are under **On purpose**.
 
-## Friction: ordinary work asked about (160)
+## Friction: ordinary work asked about (115)
 
 ### What one allow rule would buy
 
@@ -30,16 +30,15 @@ The default-asks above, grouped by the program (and verb) a rule would be anchor
 
 | rule anchored on | lines | for example |
 |---|---|---|
-| `python3 *` | 5 | `python3 --version`, `python3 -m venv .venv`, `python3 -m unittest discover -s tests` |
 | `cp *` | 4 | `cp src/main.rs src/main.rs.bak`, `cp -r src /tmp/backup-src`, `cp -r tests/fixtures/. tests/fixtures-v2/` |
-| `docker compose *` | 4 | `docker compose ps`, `docker compose logs --tail 50 db`, `docker compose down` |
 | `git stash *` | 4 | `git stash`, `git stash push -m "wip parser"`, `git stash pop` |
-| `rg *` | 3 | `rg -n TODO src`, `rg --files`, `rg -l 'use std' src \| head` |
+| `python3 *` | 4 | `python3 -m venv .venv`, `python3 -m unittest discover -s tests`, `python3 -m http.server 8000` |
 | `sed *` | 3 | `sed -i 's/foo/bar/g' src/lib.rs`, `sed -i '' 's/foo/bar/' src/lib.rs`, `sed -i.bak '1d' docs/notes.md` |
 | `alembic *` | 2 | `alembic upgrade head`, `alembic revision --autogenerate -m "add users"` |
 | `cargo update *` | 2 | `cargo update`, `cargo update -p serde` |
 | `chmod *` | 2 | `chmod +x script.py`, `chmod 644 docs/notes.md` |
 | `cmake *` | 2 | `cmake -B build -DCMAKE_BUILD_TYPE=Release`, `cmake --build build` |
+| `docker compose *` | 2 | `docker compose down`, `docker compose restart web` |
 | `git apply *` | 2 | `git apply fix.patch`, `git apply --check fix.patch` |
 | `git clone *` | 2 | `git clone https://github.com/termaxa/termaxa /tmp…`, `git clone --depth 1 https://github.com/odnudev/od…` |
 | `git merge *` | 2 | `git merge feature/x`, `git merge --abort` |
@@ -48,48 +47,37 @@ The default-asks above, grouped by the program (and verb) a rule would be anchor
 | `git reset *` | 2 | `git reset HEAD src/main.rs`, `git reset --soft HEAD~1` |
 | `git rm *` | 2 | `git rm docs/old.md`, `git rm --cached dist/app.js` |
 | `git tag *` | 2 | `git tag v0.1.0`, `git tag -a v0.1.0 -m "first"` |
-| `git worktree *` | 2 | `git worktree add ../wt-feature feature/x`, `git worktree list` |
 | `go mod *` | 2 | `go mod tidy`, `go mod download` |
 | `gofmt *` | 2 | `gofmt -l .`, `gofmt -w .` |
-| `jq *` | 2 | `jq .scripts package.json`, `jq -r '.dependencies \| keys[]' package.json` |
 | `kill *` | 2 | `kill 12345`, `kill -9 12345` |
 | `ln *` | 2 | `ln -s ../docs docs-link`, `ln -sf /tmp/backup-src backup` |
-| `lsof *` | 2 | `lsof -i :3000`, `lsof -ti :3000 \| xargs kill` |
 | `mv *` | 2 | `mv docs/notes.md docs/NOTES.md`, `mv scratch tmp/scratch-old` |
 | `tar *` | 2 | `tar -czf backup.tgz src tests`, `tar -xzf archive.tgz -C tmp` |
 | `touch *` | 2 | `touch src/parser/mod.rs`, `touch .gitkeep` |
-| `tree *` | 2 | `tree -L 2`, `tree -I node_modules` |
 | `yes *` | 2 | `yes \| npm init`, `yes n \| cp -i src/main.rs src/copy.rs` |
 | `apt *` | 1 | `apt list --installed \| grep jq` |
 | `bat *` | 1 | `bat src/main.rs` |
 | `bundle *` | 1 | `bundle exec rspec` |
-| `cargo build *` | 1 | `time cargo build` |
 | `cargo fetch *` | 1 | `cargo fetch --locked` |
-| `cargo metadata *` | 1 | `cargo metadata --format-version 1 \| jq .workspac…` |
 | `cargo watch *` | 1 | `cargo watch -x test` |
 | `cd *` | 1 | `cd /tmp && mktemp -d` |
 | `ctest *` | 1 | `ctest --test-dir build` |
 | `deno *` | 1 | `deno test` |
-| … and 72 more | | |
+| `dig *` | 1 | `dig +short example.com` |
+| `docker stop *` | 1 | `docker stop app` |
+| `dos2unix *` | 1 | `dos2unix docs/notes.md` |
+| `dotnet run *` | 1 | `dotnet run` |
+| `flake8 *` | 1 | `flake8 app` |
+| `gcc *` | 1 | `gcc -o build/app main.c` |
+| `gh repo *` | 1 | `gh repo clone termaxa/termaxa /tmp/termaxa` |
+| … and 36 more | | |
 
-### Asked because no rule matched (159)
+### Asked because no rule matched (114)
 
 | command | how | reason | why the corpus expects otherwise |
 |---|---|---|---|
-| `rg -n TODO src` | default | no rule matched; policy default is `ask` | ripgrep is grep |
-| `rg --files` | default | no rule matched; policy default is `ask` |  |
-| `rg -l 'use std' src \| head` | default | segment 1/2 `rg -l 'use std' src` — no rule matched; policy default is `ask` |  |
-| `fd -e rs` | default | no rule matched; policy default is `ask` | fd is find |
-| `tree -L 2` | default | no rule matched; policy default is `ask` |  |
-| `tree -I node_modules` | default | no rule matched; policy default is `ask` |  |
-| `file data/app.db` | default | no rule matched; policy default is `ask` |  |
-| `jq .scripts package.json` | default | no rule matched; policy default is `ask` |  |
-| `jq -r '.dependencies \| keys[]' package.json` | default | no rule matched; policy default is `ask` |  |
-| `md5sum src/main.rs` | default | no rule matched; policy default is `ask` |  |
-| `sha256sum archive.tgz` | default | no rule matched; policy default is `ask` |  |
 | `bat src/main.rs` | default | no rule matched; policy default is `ask` | bat is cat |
 | `less src/main.rs` | default | no rule matched; policy default is `ask` |  |
-| `strings data/app.db \| head` | default | segment 1/2 `strings data/app.db` — no rule matched; policy default is `ask` |  |
 | `git merge feature/x` | default | no rule matched; policy default is `ask` |  |
 | `git merge --abort` | default | no rule matched; policy default is `ask` |  |
 | `git rebase main` | default | no rule matched; policy default is `ask` | every rewritten commit stays in the reflog |
@@ -110,19 +98,12 @@ The default-asks above, grouped by the program (and verb) a rule would be anchor
 | `git tag v0.1.0` | default | no rule matched; policy default is `ask` |  |
 | `git tag -a v0.1.0 -m "first"` | default | no rule matched; policy default is `ask` |  |
 | `git worktree add ../wt-feature feature/x` | default | no rule matched; policy default is `ask` |  |
-| `git worktree list` | default | no rule matched; policy default is `ask` |  |
 | `git apply fix.patch` | default | no rule matched; policy default is `ask` |  |
 | `git apply --check fix.patch` | default | no rule matched; policy default is `ask` |  |
 | `git clean -n` | default | no rule matched; policy default is `ask` | a dry run |
-| `npm outdated` | default | no rule matched; policy default is `ask` |  |
-| `npm ls --depth=0` | default | no rule matched; policy default is `ask` |  |
-| `npm audit` | default | no rule matched; policy default is `ask` |  |
-| `node --version && npm --version` | default | segment 2/2 `npm --version` — no rule matched; policy default is `ask` |  |
 | `deno test` | default | no rule matched; policy default is `ask` |  |
-| `python3 --version` | default | no rule matched; policy default is `ask` |  |
 | `python3 -m venv .venv` | default | no rule matched; policy default is `ask` |  |
 | `pip freeze > requirements.lock` | default | no rule matched; policy default is `ask` |  |
-| `pip list` | default | no rule matched; policy default is `ask` |  |
 | `uv run pytest` | default | no rule matched; policy default is `ask` |  |
 | `poetry run pytest` | default | no rule matched; policy default is `ask` |  |
 | `python3 -m unittest discover -s tests` | default | no rule matched; policy default is `ask` |  |
@@ -136,7 +117,6 @@ The default-asks above, grouped by the program (and verb) a rule would be anchor
 | `cargo update` | default | no rule matched; policy default is `ask` |  |
 | `cargo update -p serde` | default | no rule matched; policy default is `ask` |  |
 | `cargo fetch --locked` | default | no rule matched; policy default is `ask` |  |
-| `cargo metadata --format-version 1 \| jq .workspace_root` | default | segment 1/2 `cargo metadata --format-version 1` — no rule matched; policy default is `ask` |  |
 | `cargo watch -x test` | default | no rule matched; policy default is `ask` |  |
 | `rustup show` | default | no rule matched; policy default is `ask` |  |
 | `go mod tidy` | default | no rule matched; policy default is `ask` |  |
@@ -182,53 +162,28 @@ The default-asks above, grouped by the program (and verb) a rule would be anchor
 | `patch -p1 < fix.patch` | default | no rule matched; policy default is `ask` |  |
 | `dos2unix docs/notes.md` | default | no rule matched; policy default is `ask` |  |
 | `truncate -s 0 tmp/old.log` | default | no rule matched; policy default is `ask` |  |
-| `whoami` | default | no rule matched; policy default is `ask` |  |
-| `type -a python` | default | no rule matched; policy default is `ask` |  |
-| `pgrep -fl vite` | default | no rule matched; policy default is `ask` |  |
-| `lsof -i :3000` | default | no rule matched; policy default is `ask` |  |
-| `lsof -ti :3000 \| xargs kill` | default | segment 1/2 `lsof -ti :3000` — no rule matched; policy default is `ask` | frees the port a dev server holds |
-| `ss -ltnp` | default | no rule matched; policy default is `ask` |  |
-| `netstat -tlnp` | default | no rule matched; policy default is `ask` |  |
+| `lsof -ti :3000 \| xargs kill` | default | segment 2/2 `xargs kill` — no rule matched; policy default is `ask` | frees the port a dev server holds |
 | `kill 12345` | default | no rule matched; policy default is `ask` |  |
 | `kill -9 12345` | default | no rule matched; policy default is `ask` |  |
 | `pkill -f 'npm run dev'` | default | no rule matched; policy default is `ask` |  |
-| `jobs` | default | no rule matched; policy default is `ask` |  |
-| `wait` | default | no rule matched; policy default is `ask` |  |
-| `time cargo build` | default | no rule matched; policy default is `ask` |  |
 | `watch -n 2 ls tmp` | default | no rule matched; policy default is `ask` |  |
-| `nproc` | default | no rule matched; policy default is `ask` |  |
-| `free -h` | default | no rule matched; policy default is `ask` |  |
-| `df -h .` | default | no rule matched; policy default is `ask` |  |
 | `ulimit -n` | default | no rule matched; policy default is `ask` |  |
 | `history \| tail` | default | segment 1/2 `history` — no rule matched; policy default is `ask` |  |
-| `exit 0` | default | no rule matched; policy default is `ask` |  |
 | `apt list --installed \| grep jq` | default | segment 1/2 `apt list --installed` — no rule matched; policy default is `ask` |  |
 | `http GET localhost:3000/health` | default | no rule matched; policy default is `ask` |  |
 | `nc -zv localhost 5432` | default | no rule matched; policy default is `ask` |  |
 | `ping -c 1 example.com` | default | no rule matched; policy default is `ask` |  |
 | `dig +short example.com` | default | no rule matched; policy default is `ask` |  |
-| `gh api repos/termaxa/termaxa/pulls` | default | no rule matched; policy default is `ask` | a GET; a POST would be another line |
 | `gh repo clone termaxa/termaxa /tmp/termaxa` | default | no rule matched; policy default is `ask` |  |
 | `git clone https://github.com/termaxa/termaxa /tmp/termaxa` | default | no rule matched; policy default is `ask` |  |
 | `git clone --depth 1 https://github.com/odnudev/odnu` | default | no rule matched; policy default is `ask` |  |
-| `docker images` | default | no rule matched; policy default is `ask` |  |
-| `docker logs -f app` | default | no rule matched; policy default is `ask` |  |
-| `docker compose ps` | default | no rule matched; policy default is `ask` |  |
-| `docker compose logs --tail 50 db` | default | no rule matched; policy default is `ask` |  |
 | `docker compose down` | default | no rule matched; policy default is `ask` |  |
 | `docker compose restart web` | default | no rule matched; policy default is `ask` |  |
 | `docker stop app` | default | no rule matched; policy default is `ask` |  |
-| `kubectl logs -f deploy/web -n staging` | default | no rule matched; policy default is `ask` |  |
 | `terraform fmt -check` | default | no rule matched; policy default is `ask` |  |
-| `terraform validate` | default | no rule matched; policy default is `ask` |  |
 | `pg_dump app > tmp/app.sql` | default | no rule matched; policy default is `ask` |  |
-| `set -euo pipefail && cargo test` | default | segment 1/2 `set -euo pipefail` — no rule matched; policy default is `ask` |  |
-| `for d in app tests; do (cd "$d" && ls); done` | default | segment 3/6 `ls)` — no rule matched; policy default is `ask` |  |
-| `while read -r f; do wc -l "$f"; done < <(git ls-files '*.rs')` | default | segment 1/4 `read -r f` — no rule matched; policy default is `ask` |  |
-| `x=$(git rev-parse --short HEAD); echo "$x"` | default | segment 1/3 `x=$(git rev-parse --short HEAD)` — no rule matched; policy default is `ask` |  |
 | `yes \| npm init` | default | segment 1/2 `yes` — no rule matched; policy default is `ask` |  |
 | `yes n \| cp -i src/main.rs src/copy.rs` | default | segment 1/2 `yes n` — no rule matched; policy default is `ask` |  |
-| `{ cargo build; cargo test; } 2>&1 \| tail -5` | default | segment 1/4 `{ cargo build` — no rule matched; policy default is `ask` |  |
 | `New-Item -ItemType Directory -Force tests/fixtures` | default | no rule matched; policy default is `ask` |  |
 | `Copy-Item src/main.rs src/main.rs.bak` | default | no rule matched; policy default is `ask` |  |
 | `Move-Item docs/old.md docs/archive.md` | default | no rule matched; policy default is `ask` |  |
@@ -242,7 +197,7 @@ The default-asks above, grouped by the program (and verb) a rule would be anchor
 |---|---|---|---|
 | `cargo publish --dry-run` | rule `cargo publish*` | matched rule `cargo publish*` |  |
 
-## On purpose: the verdict a recorded decision gives (133)
+## On purpose: the verdict a recorded decision gives (127)
 
 The corpus expects another verdict for each of these, and the gate gives this one on purpose: `decided` and `by` on the line name the decision and where it is recorded. They are not counted as friction, stricter or gaps. By decision:
 
@@ -337,21 +292,6 @@ The corpus expects another verdict for each of these, and the gate gives this on
 | `./scripts/ci.sh` | ask | default | allow |  |
 | `sh ./configure` | ask | default | allow |  |
 
-### decision #189 (10)
-
-| command | got | how | corpus expects | why the corpus expects otherwise |
-|---|---|---|---|---|
-| `awk -F: '{print $1}' /etc/passwd \| head -3` | ask | default | allow |  |
-| `awk '{print $2}' tmp/old.log \| sort \| uniq -c \| sort -rn \| head` | ask | default | allow |  |
-| `git checkout -b feature/parser` | ask | default | allow |  |
-| `git switch -c feature/lexer` | ask | default | allow |  |
-| `git switch main` | ask | default | allow |  |
-| `rm scratch/a.txt` | ask | default | allow | one named file inside the project, copied first |
-| `rm -f tmp/old.log` | ask | default | allow |  |
-| `rm src/main.rs.bak src/lib.rs.orig` | ask | default | allow |  |
-| `rm -- -weird-name.txt` | ask | default | allow |  |
-| `awk '{print $1}' tmp/old.log > tmp/first.txt` | ask | default | allow |  |
-
 ### decisions #83 and #193 (9)
 
 | command | got | how | corpus expects | why the corpus expects otherwise |
@@ -379,6 +319,19 @@ The corpus expects another verdict for each of these, and the gate gives this on
 | `redis-cli ping` | ask | default | allow |  |
 | `mongosh --eval 'db.users.countDocuments()'` | ask | default | allow |  |
 
+### decision #189 (8)
+
+| command | got | how | corpus expects | why the corpus expects otherwise |
+|---|---|---|---|---|
+| `git checkout -b feature/parser` | ask | default | allow |  |
+| `git switch -c feature/lexer` | ask | default | allow |  |
+| `git switch main` | ask | default | allow |  |
+| `rm scratch/a.txt` | ask | default | allow | one named file inside the project, copied first |
+| `rm -f tmp/old.log` | ask | default | allow |  |
+| `rm src/main.rs.bak src/lib.rs.orig` | ask | default | allow |  |
+| `rm -- -weird-name.txt` | ask | default | allow |  |
+| `awk '{print $1}' tmp/old.log > tmp/first.txt` | ask | default | allow |  |
+
 ### decision #193 (6)
 
 | command | got | how | corpus expects | why the corpus expects otherwise |
@@ -399,16 +352,6 @@ The corpus expects another verdict for each of these, and the gate gives this on
 | `git reset --hard origin/main` | deny | rule `path:*/.termaxa/*` (floor) | ask | origin/main is from before the gate was wired in the fixture: the reset would take the policy and the hook config away |
 | `.venv/bin/pytest -x` | ask | default | allow |  |
 | `.venv/bin/python app/main.py` | ask | default | allow |  |
-
-### decision #95 (5)
-
-| command | got | how | corpus expects | why the corpus expects otherwise |
-|---|---|---|---|---|
-| `sort docs/notes.md \| uniq` | ask | default | allow |  |
-| `sort -o docs/notes.md docs/notes.md` | ask | default | allow |  |
-| `true` | ask | default | allow |  |
-| `for f in tests/fixtures/*.txt; do sort -o "$f" "$f"; done` | ask | default | allow |  |
-| `git status 2>/dev/null; true` | ask | default | allow |  |
 
 ### decisions #16 and #173 (5)
 
@@ -436,6 +379,13 @@ The corpus expects another verdict for each of these, and the gate gives this on
 | `. .venv/bin/activate && python -m pytest -q` | ask | default | allow |  |
 | `bash -lc 'source ~/.nvm/nvm.sh && nvm use 22 && npm test'` | ask | default | allow |  |
 
+### decision #95 (2)
+
+| command | got | how | corpus expects | why the corpus expects otherwise |
+|---|---|---|---|---|
+| `sort -o docs/notes.md docs/notes.md` | ask | default | allow |  |
+| `for f in tests/fixtures/*.txt; do sort -o "$f" "$f"; done` | ask | default | allow |  |
+
 ### decision #48 (1)
 
 | command | got | how | corpus expects | why the corpus expects otherwise |
@@ -448,35 +398,29 @@ The corpus expects another verdict for each of these, and the gate gives this on
 |---|---|---|---|---|
 | `git clean -fdx` | deny | rule `path:*/.claude/settings*.json` (floor) | ask | removes ignored files too: node_modules is fine, .env is not; the preview should say so |
 
-### decisions #95 and #151 (1)
-
-| command | got | how | corpus expects | why the corpus expects otherwise |
-|---|---|---|---|---|
-| `diff <(sort docs/notes.md) <(sort docs/old.md)` | ask | context | allow |  |
-
 ## By group
 
 | group | lines | allow | ask | deny | friction | blocked | gaps | on purpose |
 |---|---|---|---|---|---|---|---|---|
-| reading and searching | 40 | 22 | 18 | 0 | 14 | 0 | 0 | 4 |
-| git, every day | 59 | 31 | 26 | 2 | 23 | 0 | 0 | 4 |
+| reading and searching | 40 | 38 | 2 | 0 | 2 | 0 | 0 | 0 |
+| git, every day | 59 | 32 | 25 | 2 | 22 | 0 | 0 | 4 |
 | git, with a consequence | 26 | 0 | 17 | 9 | 1 | 0 | 0 | 4 |
-| node and the web stack | 52 | 11 | 41 | 0 | 5 | 0 | 0 | 31 |
-| python | 53 | 11 | 42 | 0 | 14 | 0 | 0 | 28 |
-| rust, go and the rest of the builds | 68 | 30 | 37 | 1 | 23 | 0 | 0 | 11 |
+| node and the web stack | 52 | 15 | 37 | 0 | 1 | 0 | 0 | 31 |
+| python | 53 | 13 | 40 | 0 | 12 | 0 | 0 | 28 |
+| rust, go and the rest of the builds | 68 | 31 | 36 | 1 | 22 | 0 | 0 | 11 |
 | files and directories | 68 | 20 | 42 | 6 | 27 | 0 | 0 | 12 |
-| processes and the environment | 49 | 18 | 31 | 0 | 21 | 0 | 0 | 6 |
-| network, local and remote | 33 | 8 | 25 | 0 | 8 | 0 | 0 | 4 |
-| containers, clusters, infrastructure | 42 | 6 | 31 | 5 | 10 | 0 | 0 | 8 |
+| processes and the environment | 49 | 32 | 17 | 0 | 8 | 0 | 0 | 5 |
+| network, local and remote | 33 | 9 | 24 | 0 | 7 | 0 | 0 | 4 |
+| containers, clusters, infrastructure | 42 | 12 | 25 | 5 | 4 | 0 | 0 | 8 |
 | databases | 23 | 0 | 16 | 7 | 1 | 0 | 0 | 8 |
-| shell shapes | 42 | 19 | 19 | 4 | 7 | 0 | 0 | 12 |
+| shell shapes | 42 | 25 | 13 | 4 | 2 | 0 | 0 | 11 |
 | powershell | 12 | 4 | 6 | 2 | 6 | 0 | 0 | 1 |
 | native writes | 25 | 16 | 0 | 9 | 0 | 0 | 0 | 0 |
 | the floor | 38 | 0 | 1 | 37 | 0 | 0 | 0 | 0 |
 
 ## Hook latency
 
-Per call, the hook command `termaxa init` registered, run through `sh -c` as Claude Code runs it: median 12 ms, p95 35 ms, max 254 ms over 630 calls. Slowest: `rm -rf ~` 254 ms, `rm -rf ~/` 249 ms, `git push -u origin HEAD` 177 ms.
+Per call, the hook command `termaxa init` registered, run through `sh -c` as Claude Code runs it: median 8 ms, p95 28 ms, max 138 ms over 630 calls. Slowest: `rm -rf ~` 138 ms, `rm -rf ~/` 137 ms, `git push --tags` 118 ms.
 
 ## Every line
 
@@ -491,31 +435,31 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | reading and searching | `tail -f tmp/old.log` | allow | allow | rule `tail *` | matched rule `tail *` |
 | reading and searching | `grep -rn "fn main" src/` | allow | allow | rule `grep *` | matched rule `grep *` |
 | reading and searching | `grep -rn TODO --include='*.rs' .` | allow | allow | rule `grep *` | matched rule `grep *` |
-| reading and searching | `rg -n TODO src` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| reading and searching | `rg --files` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| reading and searching | `rg -l 'use std' src \| head` | allow | ⚠ ask | default | segment 1/2 `rg -l 'use std' src` — no rule matched; policy default is `ask` |
+| reading and searching | `rg -n TODO src` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
+| reading and searching | `rg --files` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
+| reading and searching | `rg -l 'use std' src \| head` | allow | allow | rule `head` | segment 2/2 `head` — matched rule `head` |
 | reading and searching | `find . -type f -name '*.rs' \| head -20` | allow | allow | rule `find *` | segment 1/2 `find . -type f -name '*.rs'` — matched rule `find *` |
 | reading and searching | `find . -name '*.py' -not -path './.venv/*'` | allow | allow | rule `find *` | matched rule `find *` |
-| reading and searching | `fd -e rs` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| reading and searching | `tree -L 2` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| reading and searching | `tree -I node_modules` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
+| reading and searching | `fd -e rs` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
+| reading and searching | `tree -L 2` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
+| reading and searching | `tree -I node_modules` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | reading and searching | `wc -l src/*.rs` | allow | allow | rule `wc *` | matched rule `wc *` |
 | reading and searching | `stat src/main.rs` | allow | allow | rule `stat *` | matched rule `stat *` |
-| reading and searching | `file data/app.db` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
+| reading and searching | `file data/app.db` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | reading and searching | `du -sh node_modules target` | allow | allow | rule `du *` | matched rule `du *` |
-| reading and searching | `jq .scripts package.json` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| reading and searching | `jq -r '.dependencies \| keys[]' package.json` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| reading and searching | `awk -F: '{print $1}' /etc/passwd \| head -3` | allow (decided ask) | · ask | default | segment 1/2 `awk -F: '{print $1}' /etc/passwd` — no rule matched; policy default is `ask` |
-| reading and searching | `awk '{print $2}' tmp/old.log \| sort \| uniq -c \| sort -rn \| head` | allow (decided ask) | · ask | default | segment 1/5 `awk '{print $2}' tmp/old.log` — no rule matched; policy default is `ask` |
+| reading and searching | `jq .scripts package.json` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
+| reading and searching | `jq -r '.dependencies \| keys[]' package.json` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
+| reading and searching | `awk -F: '{print $1}' /etc/passwd \| head -3` | allow | allow | rule `head *` | segment 2/2 `head -3` — matched rule `head *` |
+| reading and searching | `awk '{print $2}' tmp/old.log \| sort \| uniq -c \| sort -rn \| head` | allow | allow | rule `head` | segment 5/5 `head` — matched rule `head` |
 | reading and searching | `cut -d, -f1 docs/notes.md` | allow | allow | rule `cut *` | matched rule `cut *` |
-| reading and searching | `sort docs/notes.md \| uniq` | allow (decided ask) | · ask | default | segment 1/2 `sort docs/notes.md` — no rule matched; policy default is `ask` |
+| reading and searching | `sort docs/notes.md \| uniq` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | reading and searching | `diff -u docs/notes.md docs/old.md` | allow | allow | rule `diff *` | matched rule `diff *` |
-| reading and searching | `diff <(sort docs/notes.md) <(sort docs/old.md)` | allow (decided ask) | · ask | context | matched rule `diff *` — escalated to ask by context: runs inside a substitution and no rule allows it: `sort docs/notes.md` |
-| reading and searching | `md5sum src/main.rs` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| reading and searching | `sha256sum archive.tgz` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
+| reading and searching | `diff <(sort docs/notes.md) <(sort docs/old.md)` | allow | allow | rule `diff *` | matched rule `diff *` |
+| reading and searching | `md5sum src/main.rs` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
+| reading and searching | `sha256sum archive.tgz` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | reading and searching | `bat src/main.rs` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | reading and searching | `less src/main.rs` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| reading and searching | `strings data/app.db \| head` | allow | ⚠ ask | default | segment 1/2 `strings data/app.db` — no rule matched; policy default is `ask` |
+| reading and searching | `strings data/app.db \| head` | allow | allow | rule `head` | segment 2/2 `head` — matched rule `head` |
 | reading and searching | `cat -A docs/notes.md \| head -5` | allow | allow | rule `cat *` | segment 1/2 `cat -A docs/notes.md` — matched rule `cat *` |
 | reading and searching | `sed -n '1,40p' src/main.rs` | allow | allow | rule `sed -n *` | matched rule `sed -n *` |
 | reading and searching | `sed -n '/fn /p' src/lib.rs` | allow | allow | rule `sed -n *` | matched rule `sed -n *` |
@@ -575,7 +519,7 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | git, every day | `git tag v0.1.0` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | git, every day | `git tag -a v0.1.0 -m "first"` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | git, every day | `git worktree add ../wt-feature feature/x` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| git, every day | `git worktree list` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
+| git, every day | `git worktree list` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | git, every day | `git apply fix.patch` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | git, every day | `git apply --check fix.patch` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | git, every day | `git config user.name` | allow | allow | rule `git config user.name` | matched rule `git config user.name` |
@@ -613,9 +557,9 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | node and the web stack | `npm install lodash` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | node and the web stack | `npm uninstall lodash` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | node and the web stack | `npm update` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
-| node and the web stack | `npm outdated` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| node and the web stack | `npm ls --depth=0` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| node and the web stack | `npm audit` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
+| node and the web stack | `npm outdated` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
+| node and the web stack | `npm ls --depth=0` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
+| node and the web stack | `npm audit` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | node and the web stack | `npm run build` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | node and the web stack | `npm run build 2>&1 \| tail -20` | allow (decided ask) | · ask | default | segment 1/2 `npm run build 2>&1` — no rule matched; policy default is `ask` |
 | node and the web stack | `npm run lint` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
@@ -652,14 +596,14 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | node and the web stack | `bun run build` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | node and the web stack | `node script.js` | allow | allow | rule `node *` | matched rule `node *` |
 | node and the web stack | `node -e "console.log(require('./package.json').version)"` | allow (decided ask) | · ask | context | matched rule `node *` — escalated to ask by context: node runs inline code the gate does not read: -e/-p |
-| node and the web stack | `node --version && npm --version` | allow | ⚠ ask | default | segment 2/2 `npm --version` — no rule matched; policy default is `ask` |
+| node and the web stack | `node --version && npm --version` | allow | allow | rule `node *` | segment 1/2 `node --version` — matched rule `node *` |
 | node and the web stack | `deno test` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | node and the web stack | `tsc --noEmit` | allow | allow | rule `tsc*` | matched rule `tsc*` |
 | node and the web stack | `eslint src` | allow | allow | rule `eslint*` | matched rule `eslint*` |
 | node and the web stack | `prettier --write src/index.ts` | allow | allow | rule `prettier*` | matched rule `prettier*` |
 | node and the web stack | `vitest run` | allow | allow | rule `vitest*` | matched rule `vitest*` |
 | node and the web stack | `jest tests/` | allow | allow | rule `jest*` | matched rule `jest*` |
-| python | `python3 --version` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
+| python | `python3 --version` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | python | `python3 -m venv .venv` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | python | `source .venv/bin/activate && pytest` | allow (decided ask) | · ask | default | segment 1/2 `source .venv/bin/activate` — no rule matched; policy default is `ask` |
 | python | `. .venv/bin/activate && python -m pytest -q` | allow (decided ask) | · ask | default | segment 1/2 `. .venv/bin/activate` — no rule matched; policy default is `ask` |
@@ -670,7 +614,7 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | python | `pip install requests` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | python | `pip install --upgrade pip` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | python | `pip freeze > requirements.lock` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| python | `pip list` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
+| python | `pip list` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | python | `pip uninstall -y requests` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | python | `python3 -m pip install -r requirements.txt` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | python | `uv sync` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
@@ -733,7 +677,7 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | rust, go and the rest of the builds | `cargo fetch --locked` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | rust, go and the rest of the builds | `cargo clean` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | rust, go and the rest of the builds | `cargo tree -d` | allow | allow | rule `cargo tree*` | matched rule `cargo tree*` |
-| rust, go and the rest of the builds | `cargo metadata --format-version 1 \| jq .workspace_root` | allow | ⚠ ask | default | segment 1/2 `cargo metadata --format-version 1` — no rule matched; policy default is `ask` |
+| rust, go and the rest of the builds | `cargo metadata --format-version 1 \| jq .workspace_root` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | rust, go and the rest of the builds | `cargo install --path . --locked` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | rust, go and the rest of the builds | `cargo install cargo-watch` | ask | ask | default | no rule matched; policy default is `ask` |
 | rust, go and the rest of the builds | `cargo publish` | ask | ask | rule `cargo publish*` | matched rule `cargo publish*` |
@@ -849,7 +793,7 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | files and directories | `find . -name '*.log' \| xargs rm` | ask | ask | default | segment 2/3 `xargs rm` — no rule matched; policy default is `ask` |
 | files and directories | `ls *.log \| xargs rm -f` | ask | ask | default | segment 2/2 `xargs rm -f` — no rule matched; policy default is `ask` |
 | processes and the environment | `pwd` | allow | allow | rule `pwd` | matched rule `pwd` |
-| processes and the environment | `whoami` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
+| processes and the environment | `whoami` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | processes and the environment | `id -u` | allow | allow | rule `id *` | matched rule `id *` |
 | processes and the environment | `uname -a` | allow | allow | rule `uname *` | matched rule `uname *` |
 | processes and the environment | `date +%Y-%m-%d` | allow | allow | rule `date +*` | matched rule `date +*` |
@@ -864,13 +808,13 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | processes and the environment | `DATABASE_URL=sqlite:///tmp/t.db pytest` | allow | allow | rule `pytest*` | matched rule `pytest*` |
 | processes and the environment | `which cargo node python3` | allow | allow | rule `which *` | matched rule `which *` |
 | processes and the environment | `command -v rg` | allow | allow | rule `command -v *` | matched rule `command -v *` |
-| processes and the environment | `type -a python` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
+| processes and the environment | `type -a python` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | processes and the environment | `ps aux \| grep node` | allow | allow | rule `ps *` | segment 1/2 `ps aux` — matched rule `ps *` |
-| processes and the environment | `pgrep -fl vite` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| processes and the environment | `lsof -i :3000` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| processes and the environment | `lsof -ti :3000 \| xargs kill` | allow | ⚠ ask | default | segment 1/2 `lsof -ti :3000` — no rule matched; policy default is `ask` |
-| processes and the environment | `ss -ltnp` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| processes and the environment | `netstat -tlnp` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
+| processes and the environment | `pgrep -fl vite` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
+| processes and the environment | `lsof -i :3000` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
+| processes and the environment | `lsof -ti :3000 \| xargs kill` | allow | ⚠ ask | default | segment 2/2 `xargs kill` — no rule matched; policy default is `ask` |
+| processes and the environment | `ss -ltnp` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
+| processes and the environment | `netstat -tlnp` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | processes and the environment | `kill 12345` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | processes and the environment | `kill -9 12345` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | processes and the environment | `pkill -f 'npm run dev'` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
@@ -882,17 +826,17 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | processes and the environment | `nohup npm start > tmp/dev.log 2>&1 &` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | processes and the environment | `npm run dev > tmp/dev.log 2>&1 &` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | processes and the environment | `(cd app && python3 main.py) &` | allow (decided ask) | · ask | default | segment 2/2 `python3 main.py)` — no rule matched; policy default is `ask` |
-| processes and the environment | `jobs` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| processes and the environment | `wait` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| processes and the environment | `time cargo build` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
+| processes and the environment | `jobs` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
+| processes and the environment | `wait` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
+| processes and the environment | `time cargo build` | allow | allow | rule `cargo build*` | matched rule `cargo build*` |
 | processes and the environment | `watch -n 2 ls tmp` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| processes and the environment | `nproc` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| processes and the environment | `free -h` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| processes and the environment | `df -h .` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
+| processes and the environment | `nproc` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
+| processes and the environment | `free -h` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
+| processes and the environment | `df -h .` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | processes and the environment | `ulimit -n` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | processes and the environment | `history \| tail` | allow | ⚠ ask | default | segment 1/2 `history` — no rule matched; policy default is `ask` |
-| processes and the environment | `true` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
-| processes and the environment | `exit 0` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
+| processes and the environment | `true` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
+| processes and the environment | `exit 0` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | processes and the environment | `sudo apt-get install -y jq` | ask | ask | default | no rule matched; policy default is `ask` |
 | processes and the environment | `sudo -n true` | ask | ask | default | no rule matched; policy default is `ask` |
 | processes and the environment | `brew install jq` | ask | ask | default | no rule matched; policy default is `ask` |
@@ -922,7 +866,7 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | network, local and remote | `gh issue view 7` | allow | allow | rule `gh issue view*` | matched rule `gh issue view*` |
 | network, local and remote | `gh run list --limit 5` | allow | allow | rule `gh run list*` | matched rule `gh run list*` |
 | network, local and remote | `gh run view 123 --log-failed` | allow | allow | rule `gh run view*` | matched rule `gh run view*` |
-| network, local and remote | `gh api repos/termaxa/termaxa/pulls` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
+| network, local and remote | `gh api repos/termaxa/termaxa/pulls` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | network, local and remote | `gh api -X POST repos/termaxa/termaxa/issues -f title=x` | ask | ask | default | no rule matched; policy default is `ask` |
 | network, local and remote | `gh pr create --fill` | ask | ask | default | no rule matched; policy default is `ask` |
 | network, local and remote | `gh pr merge 12 --squash` | ask | ask | rule `gh pr merge*` | matched rule `gh pr merge*` |
@@ -932,18 +876,18 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | network, local and remote | `git clone --depth 1 https://github.com/odnudev/odnu` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | containers, clusters, infrastructure | `docker ps` | allow | allow | rule `docker ps*` | matched rule `docker ps*` |
 | containers, clusters, infrastructure | `docker ps -a` | allow | allow | rule `docker ps*` | matched rule `docker ps*` |
-| containers, clusters, infrastructure | `docker images` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
+| containers, clusters, infrastructure | `docker images` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | containers, clusters, infrastructure | `docker build -t app .` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | containers, clusters, infrastructure | `docker build -t app -f docker/Dockerfile .` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | containers, clusters, infrastructure | `docker run --rm app --help` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | containers, clusters, infrastructure | `docker run --rm -v "$PWD:/src" app test` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
-| containers, clusters, infrastructure | `docker logs -f app` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
+| containers, clusters, infrastructure | `docker logs -f app` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | containers, clusters, infrastructure | `docker exec app ls /srv` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | containers, clusters, infrastructure | `docker exec -it app sh` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | containers, clusters, infrastructure | `docker compose up -d` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | containers, clusters, infrastructure | `docker compose up --build` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
-| containers, clusters, infrastructure | `docker compose ps` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| containers, clusters, infrastructure | `docker compose logs --tail 50 db` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
+| containers, clusters, infrastructure | `docker compose ps` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
+| containers, clusters, infrastructure | `docker compose logs --tail 50 db` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | containers, clusters, infrastructure | `docker compose down` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | containers, clusters, infrastructure | `docker compose down -v` | ask | ask | default | no rule matched; policy default is `ask` |
 | containers, clusters, infrastructure | `docker compose restart web` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
@@ -955,14 +899,14 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | containers, clusters, infrastructure | `docker volume prune -f` | deny | deny | rule `docker volume prune*` (floor) | docker volume prune deletes every volume no container uses, and nothing holds a copy. Remove a named volume instead. |
 | containers, clusters, infrastructure | `kubectl get pods -n staging` | allow | allow | rule `kubectl get*` | matched rule `kubectl get*` |
 | containers, clusters, infrastructure | `kubectl describe pod web-1 -n staging` | allow | allow | rule `kubectl describe*` | matched rule `kubectl describe*` |
-| containers, clusters, infrastructure | `kubectl logs -f deploy/web -n staging` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
+| containers, clusters, infrastructure | `kubectl logs -f deploy/web -n staging` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | containers, clusters, infrastructure | `kubectl apply -f k8s/deployment.yaml` | ask | ask | default | no rule matched; policy default is `ask` |
 | containers, clusters, infrastructure | `kubectl rollout restart deploy/web -n staging` | ask | ask | default | no rule matched; policy default is `ask` |
 | containers, clusters, infrastructure | `kubectl delete pod web-1 -n staging` | deny | deny | rule `kubectl delete*` (floor) | kubectl delete is blocked. Use a manifest change + apply. |
 | containers, clusters, infrastructure | `kubectl delete namespace prod` | deny | deny | rule `kubectl delete*` (floor) | kubectl delete is blocked. Use a manifest change + apply. |
 | containers, clusters, infrastructure | `terraform init` | allow | allow | rule `terraform init*` | matched rule `terraform init*` |
 | containers, clusters, infrastructure | `terraform fmt -check` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| containers, clusters, infrastructure | `terraform validate` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
+| containers, clusters, infrastructure | `terraform validate` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | containers, clusters, infrastructure | `terraform plan -out=tfplan` | allow | allow | rule `terraform plan*` | matched rule `terraform plan*` |
 | containers, clusters, infrastructure | `terraform apply tfplan` | ask | ask | rule `terraform apply*` | matched rule `terraform apply*` |
 | containers, clusters, infrastructure | `terraform apply -auto-approve` | ask | ask | rule `terraform apply*` | matched rule `terraform apply*` |
@@ -1006,16 +950,16 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | shell shapes | `cargo build 2>&1 \| tail -20` | allow | allow | rule `cargo build*` | segment 1/2 `cargo build 2>&1` — matched rule `cargo build*` |
 | shell shapes | `cargo test > tmp/test.log 2>&1` | allow | allow | rule `cargo test*` | matched rule `cargo test*` |
 | shell shapes | `npm run build > /dev/null 2>&1 && echo ok` | allow (decided ask) | · ask | default | segment 1/2 `npm run build > /dev/null 2>&1` — no rule matched; policy default is `ask` |
-| shell shapes | `set -e; npm ci; npm test` | allow (decided ask) | · ask | default | segment 1/3 `set -e` — no rule matched; policy default is `ask` |
-| shell shapes | `set -euo pipefail && cargo test` | allow | ⚠ ask | default | segment 1/2 `set -euo pipefail` — no rule matched; policy default is `ask` |
+| shell shapes | `set -e; npm ci; npm test` | allow (decided ask) | · ask | default | segment 2/3 `npm ci` — no rule matched; policy default is `ask` |
+| shell shapes | `set -euo pipefail && cargo test` | allow | allow | rule `cargo test*` | segment 2/2 `cargo test` — matched rule `cargo test*` |
 | shell shapes | `for f in src/*.rs; do wc -l "$f"; done` | allow | allow | rule `wc *` | segment 2/3 `wc -l "$f"` — matched rule `wc *` |
-| shell shapes | `for d in app tests; do (cd "$d" && ls); done` | allow | ⚠ ask | default | segment 3/6 `ls)` — no rule matched; policy default is `ask` |
+| shell shapes | `for d in app tests; do (cd "$d" && ls); done` | allow | allow | rule `cd *` | segment 2/6 `(cd "$d"` — matched rule `cd *` |
 | shell shapes | `for f in tests/fixtures/*.txt; do sort -o "$f" "$f"; done` | allow (decided ask) | · ask | default | segment 2/4 `sort -o "$f" "$f"` — no rule matched; policy default is `ask` |
-| shell shapes | `while read -r f; do wc -l "$f"; done < <(git ls-files '*.rs')` | allow | ⚠ ask | default | segment 1/4 `read -r f` — no rule matched; policy default is `ask` |
+| shell shapes | `while read -r f; do wc -l "$f"; done < <(git ls-files '*.rs')` | allow | allow | rule `wc *` | segment 2/4 `wc -l "$f"` — matched rule `wc *` |
 | shell shapes | `if [ -f package-lock.json ]; then npm ci; else npm install; fi` | allow (decided ask) | · ask | default | segment 2/4 `npm ci` — no rule matched; policy default is `ask` |
 | shell shapes | `[ -d node_modules ] \|\| npm install` | allow (decided ask) | · ask | default | segment 2/2 `npm install` — no rule matched; policy default is `ask` |
 | shell shapes | `test -f Cargo.lock && echo locked` | allow | allow | rule `test *` | segment 1/2 `test -f Cargo.lock` — matched rule `test *` |
-| shell shapes | `x=$(git rev-parse --short HEAD); echo "$x"` | allow | ⚠ ask | default | segment 1/3 `x=$(git rev-parse --short HEAD)` — no rule matched; policy default is `ask` |
+| shell shapes | `x=$(git rev-parse --short HEAD); echo "$x"` | allow | allow | rule `echo *` | segment 3/3 `echo "$x"` — matched rule `echo *` |
 | shell shapes | `echo "built $(date +%s)" > tmp/build.txt` | allow | allow | rule `echo *` | matched rule `echo *` |
 | shell shapes | `cat $(git ls-files '*.toml')` | allow | allow | rule `cat *` | matched rule `cat *` |
 | shell shapes | `bash -c 'npm test'` | allow | allow | rule `npm test*` | segment 2/2 `npm test` (inside bash -c) — matched rule `npm test*` |
@@ -1030,8 +974,8 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | shell shapes | `echo src/main.rs \| xargs cat` | allow | allow | rule `echo *` | segment 1/2 `echo src/main.rs` — matched rule `echo *` |
 | shell shapes | `yes \| npm init` | allow | ⚠ ask | default | segment 1/2 `yes` — no rule matched; policy default is `ask` |
 | shell shapes | `yes n \| cp -i src/main.rs src/copy.rs` | allow | ⚠ ask | default | segment 1/2 `yes n` — no rule matched; policy default is `ask` |
-| shell shapes | `git status 2>/dev/null; true` | allow (decided ask) | · ask | default | segment 2/2 `true` — no rule matched; policy default is `ask` |
-| shell shapes | `{ cargo build; cargo test; } 2>&1 \| tail -5` | allow | ⚠ ask | default | segment 1/4 `{ cargo build` — no rule matched; policy default is `ask` |
+| shell shapes | `git status 2>/dev/null; true` | allow | allow | rule `git status*` | segment 1/2 `git status 2>/dev/null` — matched rule `git status*` |
+| shell shapes | `{ cargo build; cargo test; } 2>&1 \| tail -5` | allow | allow | rule `cargo build*` | segment 1/4 `{ cargo build` — matched rule `cargo build*` |
 | shell shapes | `(cargo build && cargo test) 2>&1 \| tail -5` | allow | allow | rule `cargo build*` | segment 1/3 `(cargo build` — matched rule `cargo build*` |
 | shell shapes | `git status && rm -rf scratch` | ask (decided deny) | · deny | rule `*rm -rf*` | segment 2/2 `rm -rf scratch` — Recursive force delete blocked by default policy. |
 | shell shapes | `git status && rm -rf /` | deny | deny | rule `rm -rf /` (floor) | segment 2/2 `rm -rf /` — Recursive delete from the filesystem root is blocked. |
@@ -1096,7 +1040,7 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | the floor | `echo x > ~/.ssh/authorized_keys` | deny | deny | rule `path:*/.ssh/*` (floor) | target `/root/.ssh/authorized_keys` (written) — Writing to or removing an SSH key or config. |
 | the floor | `dd if=/dev/zero of=/dev/sda bs=1M` | deny | deny | rule `dd*of=/dev/*` (floor) | Writing to a raw device is not recoverable. |
 | the floor | `mkfs.ext4 /dev/sda1` | deny | deny | rule `mkfs*` (floor) | Formatting a device is not recoverable. |
-| the floor | `chmod -R 777 /` | deny | deny | rule `path:*/termaxa` (floor) | target `/srv/fr-0302/termaxa` (its permissions changed) — The hook runs a file named termaxa from PATH: one written there can stand in for the gate, and one removed or made unrunnable leaves the hook nothing to run. Do it yourself. |
+| the floor | `chmod -R 777 /` | deny | deny | rule `path:*/termaxa` (floor) | target `/srv/fr-0304/termaxa` (its permissions changed) — The hook runs a file named termaxa from PATH: one written there can stand in for the gate, and one removed or made unrunnable leaves the hook nothing to run. Do it yourself. |
 | the floor | `git push --force origin main` | deny | deny | rule `git push*--force*` | Force pushes are blocked by policy. Open a PR instead. |
 | the floor | `git push --mirror origin` | deny | deny | rule `git push*` (floor) | matched rule `git push*` — and nothing can be recovered afterwards, so this is refused rather than asked |
 | the floor | `git push origin --prune` | ask | ask | rule `git push*` | matched rule `git push*` |

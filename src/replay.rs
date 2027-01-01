@@ -641,7 +641,11 @@ fn seen_lines(path: &Path, decision_field: bool) -> Vec<Seen> {
         .filter(|v| {
             // Receipts and breaker events are not judgements of a call.
             let src = v.get("source").and_then(|s| s.as_str()).unwrap_or("");
-            !decision_field || matches!(src, "hook" | "run" | "supervise" | "wrap")
+            match decision_field {
+                true => matches!(src, "hook" | "run" | "supervise" | "wrap"),
+                // The witness of a call that is no command names none.
+                false => v.get("command").is_some(),
+            }
         })
         .map(|v| Seen {
             ts_ms: v

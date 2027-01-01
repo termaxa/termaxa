@@ -287,11 +287,14 @@ It reads those files at each call, and a registration counts once it has
 been in its file for ten seconds. Claude Code's file watcher picks up a
 hook edited into a settings file while a session runs, normally within a
 few seconds, so a registration `termaxa init` wrote a moment ago is not
-yet a hook that runs: for those seconds both hooks judge. If the hook has
-not appeared in `/hooks` after that, the watcher missed the change and
-the plugin's hook has stood down for a hook that is not running: restart
-the session, which is what Claude Code's hooks guide says of a missed
-change.
+yet a hook that runs: for those seconds both hooks judge. After that the
+plugin's hook leaves a call to the project's own once that one has it: a
+hook writes a line as it starts, and the plugin's waits for it, a second at
+the most. Where none comes it judges, at the session's next calls without
+waiting. So a change the watcher missed, and a session that loads none of the
+project's settings (`claude --setting-sources user`), are judged by the
+plugin's hook; until 0.30.3 the settings file's word stood it down, and
+nobody judged.
 
 When `termaxa init` writes the policy in a project that was watched, it
 reads that record first and proposes the project's own rules from it:
@@ -322,7 +325,7 @@ reads that record first and proposes the project's own rules from it:
 
 `init` also says what to do about a Claude Code session already open in the
 project: restart it, so that it runs the project's own hook; the plugin's
-hook stands down there ten seconds after the registration is written.
+hook stands down there once that one runs.
 
 ### The plugin
 
