@@ -1862,6 +1862,11 @@ pub fn take(how: &How) -> Result<Copy, Why> {
 fn take_into(store: &mut Store, how: &How) -> Result<(Copy, Vec<Folder>), Why> {
     let known = store.index(how.root);
     let mut index = known.unwrap_or_else(|| Index::new(how.root));
+    if index.stored == 0 && !moments(how.store).is_empty() {
+        // What the copies take was known by what is gone. It is to be counted
+        // soon (`tidy`).
+        index.tidied = 0;
+    }
     let copy = copy_into(store, how, &mut index);
     if copy.is_err() && store.added > 0 {
         // What was stored stays, and the next copy goes on from there.
@@ -2270,13 +2275,14 @@ pub fn tidy(how: &How, keep: usize, days: u64) -> Result<Tidied, Why> {
     let since = millis().saturating_sub(days.saturating_mul(day));
     let old = left.len().saturating_sub(keep.max(1));
     let mut go = left[..old].iter().take_while(|m| m.ts_ms < since).count();
-    let full = index.stored > how.cap / 10 * 9;
+    let mut full = false;
     loop {
         let dir = store.top.join("moments");
         for moment in left.drain(..go) {
             store.take_out(&dir.join(&moment.id)).map_err(bad)?;
         }
         index.stored = store.sweep(&index, &left).map_err(bad)?;
+        full |= index.stored > how.cap / 10 * 9;
         if !full || index.stored <= how.cap / 10 * 7 || left.len() <= 1 {
             break;
         }
@@ -4813,6 +4819,29 @@ mod tests {
         }
         assert!(place.back(&kept[0].0).is_err());
         assert_eq!(place.take().lacks, None);
+    }
+
+    /// What the copies take is counted again when what was seen last is gone,
+    /// as it is to a Termaxa that writes it in another way. Before that, no
+    /// more than what is new since then is known of it.
+    #[test]
+    fn what_the_copies_take_is_counted_again() {
+        let place = Place::new();
+        let (root, store) = (place.root(), place.store());
+        let mut how = how(&root, &store, None);
+        how.cap = 100_000;
+        for i in 0..9u8 {
+            fs::write(root.join("a.bin"), vec![i; 10_000]).unwrap();
+            assert_eq!(take(&how).unwrap().untidy, i == 8, "copy {i}");
+        }
+        open_all(&store);
+        fs::remove_file(super::disk::work(&store).join("seen")).unwrap();
+        assert!(take(&how).unwrap().untidy);
+        let left = tidy(&how, 50, 30).unwrap();
+        assert!(left.went > 0 && left.stored <= 70_000, "{left:?}");
+        assert_eq!(left.stored, on_disk(&store));
+        let copy = take(&how).unwrap();
+        assert_eq!((copy.untidy, copy.stored), (false, left.stored));
     }
 
     #[test]

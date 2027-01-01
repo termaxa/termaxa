@@ -82,12 +82,12 @@ Only what changed is read again. Measured on Dec 25, 2026, on Linux (ext4, 2 cor
 
 For 40 seconds after many files change at once, each command reads them again: about 20 ms for a thousand. On a Mac a command waits up to 50 ms longer when something has changed, and a changed file of more than 1 MB is read twice.
 
-On Windows a new file costs far more, and so does one that is read for the first time, when the virus scanner looks into it. Measured twice on Dec 26, 2026, on a laptop with Windows 11 and Defender, where the first copy is made beside the session:
+On Windows a new file costs far more, and so does one that is read for the first time, when the virus scanner looks into it. Measured three times on Dec 26 and 27, 2026, on a laptop with Windows 11 and Defender, where the first copy is made beside the session:
 
 | Project | First copy | Nothing changed | One new file | All of it put back |
 |---|---|---|---|---|
-| Termaxa's repository, freshly cloned: 130 files | 2.8 to 3.5 s | 7 ms | 27 to 29 ms | 0.6 to 1.6 s |
-| 3,000 small files in 90 folders | 28 s | 15 to 19 ms | 33 to 41 ms | 9 to 24 s |
+| Termaxa's repository, freshly cloned: 130 files | 3 to 7 s | 7 to 11 ms | 27 to 48 ms | 0.6 to 1.6 s |
+| 3,000 small files in 90 folders | 28 to 55 s | 15 to 22 ms | 33 to 55 ms | 9 to 24 s |
 
 Many drives other than `C:` keep no record of their changes. Every file is then asked for in front of each command, 5,000 of them in 0.4 seconds. `termaxa doctor` says so, and what an administrator runs to turn the record on.
 

@@ -328,7 +328,10 @@ pub fn now(paths: &Paths, retention: crate::policy::Retention, aside: bool) -> R
     let mut copy = keep::take(&how);
     let full = matches!(copy, Err(keep::Why::Full(..)));
     if full || copy.as_ref().is_ok_and(|c| c.untidy) {
-        let _ = keep::tidy(&how, retention.keep, retention.days);
+        let tidied = keep::tidy(&how, retention.keep, retention.days);
+        if let (Ok(copy), Ok(tidied)) = (&mut copy, tidied) {
+            copy.stored = tidied.stored;
+        }
     }
     if full {
         // With the old ones gone. When it is too much even so, the hook is
