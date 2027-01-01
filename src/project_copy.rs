@@ -684,7 +684,9 @@ pub struct About {
     /// A remote, a database, files that are not the project's or not in its
     /// copy.
     pub elsewhere: usize,
-    /// Nothing: a script, a build, a program the gate does not know.
+    /// Nothing: the line names no loss. That is a script or a build, whose
+    /// losses are not in it, and as well a push or a new file, which has
+    /// none the gate knows of.
     pub untold: usize,
 }
 
@@ -708,7 +710,7 @@ impl About {
             ),
             (
                 self.untold,
-                "by a script, a build or a program: what it loses is not in the line",
+                "with no loss in the line: a push, a build, a script, a new file",
             ),
         ] {
             if n > 0 {

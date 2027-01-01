@@ -260,15 +260,17 @@ fn the_report_adds_them_up() {
     let covers = |line: &str| s.hook(line).1["project_copy"]["covers"].clone();
     assert_eq!(covers("rm a.txt d/b.txt"), true);
     assert_eq!(covers("rm a.txt ../outside.txt"), false);
+    // Neither names a loss, and only one of them is a build.
     assert_eq!(covers("make clean"), Value::Null);
+    assert_eq!(covers("cp a.txt new.txt"), Value::Null);
     let (said, _) = s.run(&["report"], "");
     for told in [
         "The whole project, copied first",
-        "Whole copy first    3 of 3 (100%)",
-        "Asked               3",
+        "Whole copy first    4 of 4 (100%)",
+        "Asked               4",
         "1 about files that were all in a whole copy",
         "1 about more than the project's files",
-        "1 by a script, a build or a program",
+        "2 with no loss in the line: a push, a build, a script, a new file",
     ] {
         assert!(said.contains(told), "{told}\n{said}");
     }
