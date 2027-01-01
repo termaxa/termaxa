@@ -61,7 +61,35 @@ pub struct Note {
     /// and in what is copied of it. `None` when it can tell of no loss.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub covers: Option<bool>,
+    /// The command would have been asked about, and was not, because this
+    /// copy is whole (`ask_unless_copied`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub answered: bool,
 }
+
+impl Note {
+    /// Whether all of the project is in the copy, but for what a build fills
+    /// again: `ask_unless_copied` rests on it. In words, where it is not.
+    pub fn holds_it_all(&self) -> Result<(), String> {
+        if let Some(why) = &self.lacks {
+            return Err(format!("the project's copy is not whole: {why}"));
+        }
+        if self.id.is_none() || !self.whole {
+            return Err("the project has no copy".into());
+        }
+        let missing = self.left_out.iter().find(|name| {
+            let last = name.rsplit('/').next().unwrap_or(name);
+            !(crate::delete::is_rebuilt_name(last) || last == ".termaxa" || name.contains(GITS_OWN))
+        });
+        match missing {
+            Some(name) => Err(format!("`{name}` is in no copy")),
+            None => Ok(()),
+        }
+    }
+}
+
+/// How the copy names git's folder where it is not in the project.
+const GITS_OWN: &str = "(git's own, outside the project)";
 
 fn none(n: &u64) -> bool {
     *n == 0
@@ -82,7 +110,7 @@ pub fn before(paths: &Paths, command: &str, cwd: &Path, runs: bool) -> Option<No
     let losses = crate::backup::losses(command, cwd);
     note.covers = covers(&losses, &root, &note.left_out, git.is_some());
     if let (Some(git), true) = (git, note.id.is_some()) {
-        let named = format!("{} (git's own, outside the project)", git.display());
+        let named = format!("{} {GITS_OWN}", git.display());
         note.left_out.push(named);
     }
     Some(note)
@@ -284,6 +312,10 @@ fn covers(losses: &[Loss], root: &Path, left_out: &[String], git_outside: bool) 
         return None;
     }
     let inside = |path: &Path| {
+        // An agent's own scratch is no loss.
+        if crate::covered::is_the_agents(path) {
+            return true;
+        }
         // Its folder as the system names it: the file may be a link.
         let folder = path.parent().and_then(|p| p.canonicalize().ok());
         let path = match (folder, path.file_name()) {
@@ -669,6 +701,9 @@ pub struct Tally {
     /// How long commands waited, from the shortest to the longest.
     pub waits: Vec<u64>,
     pub left_out: Vec<String>,
+    /// Questions that were not asked, because the copy was whole
+    /// (`ask_unless_copied`).
+    pub answered: usize,
     /// What was asked about, and what was refused.
     pub asked: About,
     pub refused: About,
@@ -738,6 +773,7 @@ impl Tally {
             }
             out.commands += 1;
             out.whole += note.whole as usize;
+            out.answered += note.answered as usize;
             out.waits.push(note.ms);
             if e.decision == "ask" {
                 out.asked
@@ -782,6 +818,10 @@ impl Tally {
         }
         if !self.left_out.is_empty() {
             out.push(("Left out".into(), self.left_out.join(", ")));
+        }
+        if self.answered > 0 {
+            let what = "questions the copy answered (`ask_unless_copied`)";
+            out.push(("Not asked".into(), format!("{} {what}", self.answered)));
         }
         out.extend(
             self.asked

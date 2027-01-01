@@ -19,17 +19,44 @@ pub fn run(paths: &crate::paths::Paths, argv: &[String]) -> Result<i32> {
     if let Some(note) = policy.notes() {
         eprintln!("{}", crate::ui::dim(&format!("ℹ{note}")));
     }
-    let ctx =
+    let mut ctx =
         crate::resolve::EvalContext::from_paths(std::env::current_dir().unwrap_or_default(), paths);
+    ctx.copied = policy.ask_unless_copied;
     // As in the hook: the verdict, and the readings of the line the preview
     // and the copy aside are made for.
     let until = std::time::Instant::now() + crate::words::LONGEST_LINE;
-    let read = policy.judge_command_until(&command, &ctx, until);
-    let base = read.decision.clone();
-    let signals = context::gather_with(&command, &|inner| {
-        policy.allows_explicitly_until(inner, &ctx, Some(until))
-    });
-    let (decision, escalated) = context::apply(base, &signals);
+    let verdict = |ctx: &crate::resolve::EvalContext| {
+        let read = policy.judge_command_until(&command, ctx, until);
+        let (signals, on_the_copy) = policy.signals_of(&command, ctx, until);
+        let (decision, escalated) = context::apply(read.decision.clone(), &signals);
+        let on_the_copy = decision.action == Action::Allow && (read.on_the_copy || on_the_copy);
+        (read, signals, decision, escalated, on_the_copy)
+    };
+    let (mut read, mut signals, mut decision, mut escalated, on_the_copy) = verdict(&ctx);
+    // As in the hook: a question that only the copy of the project answers
+    // is left out where that copy is made, now, and whole.
+    let mut project_copy = None;
+    if on_the_copy {
+        let mut note =
+            crate::project_copy::before(paths, &command, &ctx.cwd, true).unwrap_or_default();
+        match note.holds_it_all() {
+            Ok(()) => {
+                note.answered = true;
+                decision.source = crate::policy::DecisionSource::Copied;
+                decision.matched_rule = None;
+                decision.reason = format!(
+                    "not asked about: the whole project is copied first ({})",
+                    note.id.as_deref().unwrap_or_default()
+                );
+            }
+            Err(why) => {
+                ctx.copied = false;
+                (read, signals, decision, escalated, _) = verdict(&ctx);
+                decision.reason = format!("{} (asked, because {why})", decision.reason);
+            }
+        }
+        project_copy = Some(note);
+    }
 
     println!("┌ termaxa");
     println!("│ command : {}", command);
@@ -177,9 +204,8 @@ pub fn run(paths: &crate::paths::Paths, argv: &[String]) -> Result<i32> {
     }
 
     // The whole project first, where the policy asks for it.
-    let mut project_copy = None;
     let mut start = |argv: &[String]| {
-        if policy.project_copy {
+        if policy.copies_first() && project_copy.is_none() {
             project_copy = crate::project_copy::before(paths, &command, &run_cwd, true);
         }
         execute(argv)

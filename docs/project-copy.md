@@ -20,6 +20,32 @@ termaxa project-copy     # makes one now, and says what is in it
 
 `termaxa doctor` says how the copies stand, `termaxa log` names the copy made in front of each command, and `termaxa report` adds them up: how many commands had a whole one, why the others had not, how long they waited, and how many questions were about files that were all in one.
 
+## Asking less, because there is one
+
+```yaml
+# .termaxa/policy.yaml
+ask_unless_copied: true
+```
+
+This line turns the copy on and takes one question away: the one `default: ask` asks about a command that no rule names. If all the command can change is in the project, or in a folder for temporary files, it runs, with the copy made in front of it. If that copy is not whole, the question is asked after all, and says why. The question is Termaxa's: an agent that asks for itself, as Claude Code does unless you have switched that off, goes on asking.
+
+These run without a question then:
+
+- commands that change the files they name: `cp`, `mv`, `rm`, `mkdir`, `touch`, `chmod`, `ln`, `sed -i`, `rsync` between folders, `git` in this repository;
+- the same in a loop or behind `xargs`, where every name they are given can be worked out;
+- the tools a project is built, checked and tested with, by their names (`next build`, `tsc`, `eslint`, `vitest`, `cargo`, `go`, `pytest`, `gradle` and the others the gate knows), and what the project was built into;
+- a Python program, once it has been read: it takes in no module that starts programs or opens connections, and names no place outside the project.
+
+These are asked about, or refused, as before:
+
+- everything a rule says: with the starter `git push` and `curl` ask, and `rm -rf` is refused;
+- whatever leaves the project: a file in your home directory, a running process, another machine, a database, a package that would be installed;
+- a command Termaxa cannot read to the end, and one it does not know.
+
+`termaxa log` shows such a command with the id of its copy, and `termaxa report` says how many questions were not asked.
+
+What it rests on is worth knowing before you turn it on. A test suite, a build or a program of your own can do anything your account can, and reading its text is no proof of what it does: a path put together from pieces can lead anywhere. With this line nobody is asked about those programs any more. The copy brings back the project, and nothing outside it.
+
 ## Putting one back
 
 ```console
@@ -68,7 +94,7 @@ A file that cannot be read, that is larger than 1 GB, or that never stands still
 
 ## What it costs
 
-A command waits for its copy, one second at most. What takes longer is copied by a process beside the session, and the commands until then are recorded as having no copy.
+A command waits a second for its copy, and half a second more for one that ran out of time to stop. What takes longer is copied by a process beside the session, and the commands until then are recorded as having no copy.
 
 Only what changed is read again. Measured on Dec 25, 2026, on Linux (ext4, 2 cores), the time a command waits:
 

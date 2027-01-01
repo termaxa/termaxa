@@ -167,12 +167,15 @@ struct ObservedTally {
     unknown: usize,
     floor_held: usize,
     ran_without_copy: usize,
+    /// Of those, the ones in front of which the whole project was copied.
+    in_the_projects: usize,
 }
 
 impl ObservedTally {
     fn from(entries: &[&AuditEntry]) -> Self {
         let mut t = ObservedTally::default();
         for e in entries {
+            let before = t.ran_without_copy;
             if e.enforced == Some(false) && e.coverage.is_some() {
                 match e.decision.as_str() {
                     "ask" => t.would_ask += 1,
@@ -192,11 +195,25 @@ impl ObservedTally {
                     _ => {}
                 }
             }
+            if t.ran_without_copy > before && e.project_copy.as_ref().is_some_and(|n| n.whole) {
+                t.in_the_projects += 1;
+            }
             if e.floor == Some(true) {
                 t.floor_held += 1;
             }
         }
         t
+    }
+    /// What ran with no copy, after the word `ran`. A copy of the whole
+    /// project is one of what the command did in it, and of nothing else.
+    fn without_a_copy(&self) -> String {
+        let n = self.ran_without_copy;
+        match self.in_the_projects {
+            0 => format!("with no copy: {n}"),
+            k => {
+                format!("with no copy of their own: {n} ({k} with the whole project copied first)")
+            }
+        }
     }
     fn any(&self) -> bool {
         self.would_ask + self.would_deny + self.floor_held > 0
@@ -497,7 +514,7 @@ fn observed_md(r: &Report) {
     println!("| known, uninsured | {} |", o.known_uninsured);
     println!("| consequence unknown | {} |", o.unknown);
     println!("| held by the floor | {} |", o.floor_held);
-    println!("\n**Ran with no copy: {}**\n", o.ran_without_copy);
+    println!("\n**Ran {}**\n", o.without_a_copy());
 }
 
 fn copies_md(r: &Report) {
@@ -606,10 +623,7 @@ fn print_terminal(r: &Report, roll: &Rollup, session: Option<&str>) {
             o.floor_held,
             dim("denied even in observe mode")
         );
-        println!(
-            "{}",
-            amber(&format!("ran with no copy: {}", o.ran_without_copy))
-        );
+        println!("{}", amber(&format!("ran {}", o.without_a_copy())));
     }
 
     if r.copies.any() {
@@ -924,6 +938,28 @@ mod tests {
         assert_eq!(r.risk_score, 3 + 6 + 5);
         assert_eq!(r.risk_label, "High");
         assert_eq!(r.auto_flow, r.allow, "auto-flow is the uninterrupted count");
+    }
+
+    /// A command nothing was copied for, in front of which the whole project
+    /// was, is not said to have run with no copy at all.
+    #[test]
+    fn a_copy_of_the_project_is_told_from_none() {
+        let watched = |whole: Option<bool>| {
+            let mut e = entry("ask", "make clean");
+            (e.enforced, e.coverage) = (Some(false), Some("unknown".into()));
+            e.project_copy = whole.map(|whole| crate::project_copy::Note {
+                whole,
+                ..Default::default()
+            });
+            e
+        };
+        let entries = [watched(None), watched(Some(false))];
+        let (r, _tree) = compute_for(&entries);
+        assert_eq!(r.observed.without_a_copy(), "with no copy: 2");
+        let entries = [watched(None), watched(Some(false)), watched(Some(true))];
+        let (r, _tree) = compute_for(&entries);
+        let said = "with no copy of their own: 3 (1 with the whole project copied first)";
+        assert_eq!(r.observed.without_a_copy(), said);
     }
 
     /// The ratio the report never had: how many asks were approved, and by

@@ -41,6 +41,9 @@ const MAX_EACH: usize = 64;
 /// How many names a command that runs once for each is read with one at a
 /// time, before the rest are read in one line together.
 const FEW: usize = 16;
+/// At most this many lines are read for a command in a loop whose values are
+/// all known (`each_value`).
+const MAX_VALUES: usize = 512;
 
 /// What one line's readings share: where they run, the budgets, and what
 /// the commands before this one on the line write.
@@ -50,6 +53,14 @@ pub struct Reader<'a> {
     budget: &'a mut WalkBudget,
     searched: u64,
     written: &'a [Write],
+    /// Whether a name that stands for any other goes into what a command
+    /// prints that looks at the disk (`ANY_NAME`).
+    any: bool,
+    /// Whether a walk ended at `MAX_NAMES`, with more to read.
+    cut: bool,
+    /// The line's own commands in front, and where it starts, where all of
+    /// the names have to be known (`settled`).
+    earlier: Option<(&'a [Segment], &'a EvalContext)>,
 }
 
 impl<'a> Reader<'a> {
@@ -60,7 +71,95 @@ impl<'a> Reader<'a> {
             budget,
             searched: 0,
             written: &[],
+            any: false,
+            cut: false,
+            earlier: None,
         }
+    }
+
+    /// The same reader, for a command that runs after `parts` of a line that
+    /// starts in `start`.
+    fn behind(mut self, parts: &'a [Segment], start: &'a EvalContext) -> Self {
+        self.earlier = Some((parts, start));
+        self
+    }
+
+    /// What `read` gives where it says all it may give, and whether it does;
+    /// where it does not, what can be read now.
+    fn all_or_some(
+        &mut self,
+        read: impl Fn(&mut Self) -> Option<Vec<String>>,
+    ) -> (Option<Vec<String>>, bool) {
+        match self.all_of(&read) {
+            Some(names) => (Some(names), true),
+            None => (read(self), false),
+        }
+    }
+
+    /// What `read` gives, with a name for any other a command may find by
+    /// the time it runs (`ANY_NAME`); `None` where that is not all.
+    fn all_of(&mut self, read: impl Fn(&mut Self) -> Option<Vec<String>>) -> Option<Vec<String>> {
+        let was = (self.any, self.cut, self.budget.capped);
+        (self.any, self.cut) = (true, false);
+        let names = read(self);
+        let cut = self.cut || self.budget.capped && !was.2;
+        (self.any, self.cut) = (was.0, was.1);
+        names.filter(|names| !cut && names.len() < MAX_NAMES)
+    }
+
+    /// Whether what is at `path` now, a file or a folder and all in it, is
+    /// what is there when the command runs, but for new files of the line's
+    /// own: not where the line changes the file first, or puts something
+    /// there that may be a link (`cp -r x src`, `git checkout y`).
+    fn settled(&self, path: &Path) -> bool {
+        let Some((parts, start)) = self.earlier else {
+            return true;
+        };
+        let path = delete::real_path(path);
+        let folder = path.is_dir();
+        let overlaps = |place: &Path| path.starts_with(place) || folder && place.starts_with(&path);
+        parts
+            .iter()
+            .filter(|p| !(p.body_line || p.elsewhere || p.keyword))
+            .all(|part| {
+                match crate::runs::brings(part) {
+                    crate::runs::Brings::Files => return false,
+                    crate::runs::Brings::Nothing => return true,
+                    crate::runs::Brings::WhatItNames => {}
+                }
+                let words = delete::tokenize_words(part.command());
+                let head = delete::resolve_head(&words).map(|(head, _)| head);
+                let head = head.as_deref().unwrap_or("");
+                // What it writes there is read as it writes it (`Write`).
+                let here = start.for_segment(part);
+                let redirected: Vec<std::path::PathBuf> = part
+                    .redirects
+                    .iter()
+                    .map(|r| delete::real_path(&delete::resolve_path_in(&r.target, &here.cwd)))
+                    .collect();
+                crate::resolve::changed_by(part, start).iter().all(|t| {
+                    let Some(place) = &t.resolved else {
+                        // Somewhere below the folder it is written with.
+                        let known = t.as_written.split(['$', '`']).next().unwrap_or("");
+                        let folder = known.rsplit_once('/').map_or("", |(folder, _)| folder);
+                        let below = delete::resolve_path_in(folder, &here.cwd);
+                        let below = delete::real_path(&below);
+                        return here.cwd_known
+                            && !path.starts_with(&below)
+                            && !below.starts_with(&path);
+                    };
+                    let place = delete::real_path(place);
+                    let made_plain = matches!(head, "touch" | "mkdir" | "rm" | "rmdir" | "tee")
+                        || redirected.contains(&place);
+                    !overlaps(&place) || made_plain
+                })
+            })
+    }
+
+    /// `settled`, for a place as a command in `cwd` names it.
+    fn settled_at(&self, raw: &str, cwd: &Path) -> bool {
+        !delete::is_git_bashs_own(raw, cfg!(windows))
+            && self.settled(&delete::resolve_path_in(raw, cwd))
     }
 
     /// The same reader, for a command that runs after the writes in
@@ -88,9 +187,13 @@ impl<'a> Reader<'a> {
     /// list held before the line ran, or if it was not there (Dec 15, 2026).
     fn read_lines(&mut self, raw: &str) -> Option<Vec<String>> {
         let path = delete::resolve_path_in(raw, self.cwd);
+        if self.any && !self.settled_at(raw, self.cwd) {
+            return None;
+        }
         let written = self.written;
         let mut held = file_lines(raw, self.cwd);
         let mut searched = self.searched;
+        let mut cut = false;
         for (i, w) in written.iter().enumerate() {
             if w.path != path {
                 continue;
@@ -102,9 +205,13 @@ impl<'a> Reader<'a> {
                     budget: &mut *self.budget,
                     searched,
                     written: &written[..i],
+                    any: self.any,
+                    cut: false,
+                    earlier: self.earlier,
                 };
                 let names = pipeline_names(&w.stages, &mut r).map(|(n, _)| n);
                 searched = r.searched;
+                cut |= r.cut;
                 names
             });
             held = match (held, names) {
@@ -115,11 +222,12 @@ impl<'a> Reader<'a> {
                 }
                 // What was added is not known: what was there before is
                 // still there.
-                (before, None) if w.appends => before,
+                (before, None) if w.appends && !self.any => before,
                 (_, names) => names.clone(),
             };
         }
         self.searched = searched;
+        self.cut |= cut;
         held
     }
 }
@@ -222,7 +330,7 @@ pub fn fed_segments(segments: &[Segment], ctx: &EvalContext) -> Vec<Segment> {
     let mut out: Vec<Segment> = Vec::new();
     let written = writes(segments, ctx);
     let mut looped = if bash {
-        loop_lines(segments, ctx, &mut budget, &written)
+        loop_lines(segments, ctx, &mut budget, &written).lines
     } else {
         Vec::new()
     };
@@ -292,7 +400,7 @@ fn loop_lines(
     ctx: &EvalContext,
     budget: &mut WalkBudget,
     written: &[Write],
-) -> Vec<(usize, String, String)> {
+) -> Looped {
     // Each reading's open loops, innermost last: the variable and its values,
     // or nothing for a `while`, an `until` or a `select`, which close with a
     // `done` as well. Beside them its open `{ … }` groups, which close with a
@@ -301,7 +409,9 @@ fn loop_lines(
     // can never close a loop.
     type Open = (Option<String>, Vec<Option<Loop>>, Vec<Option<Loop>>);
     let mut open: Vec<Open> = Vec::new();
-    let mut out: Vec<(usize, String, String)> = Vec::new();
+    let mut out = Looped::default();
+    let told: Vec<&str> = segments.iter().map(|s| &**s).collect();
+    let loose = crate::words::told(&told.join(";"));
     for (k, s) in segments.iter().enumerate() {
         if s.body_line || s.elsewhere || s.unread {
             continue;
@@ -328,12 +438,19 @@ fn loop_lines(
                         }
                         let mut r =
                             Reader::new(&here.cwd, &ctx.root, budget).after(before(written, k));
-                        let lines = if s.upstream.is_empty() {
-                            r.input_of(matching_done(segments, k)?)
+                        // All of them, or those that can be read. A file is
+                        // read while the body runs, which may add to it.
+                        let (lines, all) = if s.upstream.is_empty() {
+                            let done = matching_done(segments, k)?;
+                            let to = place_of(segments, done).unwrap_or(k);
+                            r = r.after(before(written, to)).behind(&segments[..to], ctx);
+                            r.all_or_some(|r| r.input_of(done))
                         } else {
-                            pipeline_names(&s.upstream, &mut r).map(|(n, _)| n)
+                            r = r.behind(&segments[..k], ctx);
+                            r.all_or_some(|r| names_given(&s.upstream, r))
                         };
-                        Some((name, lines?.iter().map(|l| l.trim().to_string()).collect()))
+                        let all = all && !changed_in_the_body(segments, k, &name);
+                        Some(each_line(name, lines?, all))
                     });
                 open[level].1.push(read);
             }
@@ -395,7 +512,8 @@ fn loop_lines(
                     } else {
                         pipeline_names(&s.upstream, &mut r).map(|(n, _)| n)
                     };
-                    Some((name, lines?.iter().map(|l| l.trim().to_string()).collect()))
+                    // A `read` takes the first of them.
+                    Some(each_line(name, lines?, false))
                 });
                 open[level].2.push(read);
             }
@@ -405,15 +523,29 @@ fn loop_lines(
             }
             Some("for") => {
                 let here = ctx.for_segment(s);
-                let toks = delete::tokenize_detailed(s);
+                let toks = delete::tokenize_detailed(&whole_header(segments, k));
                 let at = toks.iter().position(|t| t.text == "for").unwrap_or(0);
                 let read = (toks.get(at + 2).is_some_and(|t| t.text == "in")).then(|| {
                     let name = toks[at + 1].text.clone();
-                    let mut r = Reader::new(&here.cwd, &ctx.root, budget).after(before(written, k));
-                    let (values, _) = loop_values(&toks[at + 3..], here.cwd_known, &mut r);
-                    (name, values)
+                    // In a loop it runs behind all of that one's body.
+                    let to = if open[level].1.is_empty() {
+                        k
+                    } else {
+                        segments.len()
+                    };
+                    let mut r = Reader::new(&here.cwd, &ctx.root, budget)
+                        .after(before(written, k))
+                        .behind(&segments[..to], ctx);
+                    let list = &toks[at + 3..];
+                    let (values, all) = loop_values(list, here.cwd_known, loose, &mut r);
+                    // Its words are cut where `IFS` says, which is a blank
+                    // or a line's end unless the line sets it.
+                    let given = crate::runs::given_names(&segments[..k]);
+                    let cut = given.contains("IFS") && values.iter().any(|v| v.contains(' '));
+                    let all = all && !cut && !changed_in_the_body(segments, k, &name);
+                    (name, values, all)
                 });
-                open[level].1.push(read.filter(|(n, _)| {
+                open[level].1.push(read.filter(|(n, _, _)| {
                     !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                 }));
                 continue;
@@ -430,9 +562,21 @@ fn loop_lines(
         let mut by_read = false;
         let loops = open[level].1.iter().flatten().map(|l| (l, false));
         let groups = open[level].2.iter().flatten().map(|l| (l, true));
-        for (over, group) in loops.chain(groups) {
-            let (name, values) = over;
-            if values.is_empty() || !mentions(s, name) {
+        let mut whole: Option<Vec<String>> = Some(vec![s.to_string()]);
+        for ((name, values, all), group) in loops.chain(groups) {
+            if !mentions(s, name) {
+                continue;
+            }
+            whole = whole.filter(|_| *all).and_then(|lines| {
+                let mut each = Vec::new();
+                for line in &lines {
+                    for v in values {
+                        each.push(with_value(line, name, v));
+                    }
+                }
+                (each.len() <= MAX_VALUES).then_some(each)
+            });
+            if values.is_empty() {
                 continue;
             }
             by_read |= group;
@@ -457,7 +601,7 @@ fn loop_lines(
                     // in a value is text, and in the line it would not be.
                     None => {
                         for v in values.iter().filter(|v| quoted(v) == **v).take(MAX_EACH) {
-                            next.push(crate::shell::subst(line, name, v));
+                            next.push(with_value(line, name, v));
                         }
                     }
                 }
@@ -466,6 +610,9 @@ fn loop_lines(
                 }
             }
             lines = next;
+        }
+        if let Some(whole) = whole.filter(|w| w.len() != 1 || w[0] != **s) {
+            out.whole.push((k, whole));
         }
         if lines.len() == 1 && lines[0] == **s {
             continue;
@@ -476,8 +623,78 @@ fn loop_lines(
             "a loop, with each of its values"
         };
         for line in lines {
-            out.push((k, label.to_string(), line));
+            out.lines.push((k, label.to_string(), line));
         }
+    }
+    out
+}
+
+/// A loop that takes `lines` one at a time, which are `all` it is given.
+fn each_line(name: String, lines: Vec<String>, all: bool) -> Loop {
+    let all = all && lines.len() < MAX_NAMES;
+    let lines = lines.into_iter().map(|l| l.trim().to_string()).collect();
+    (name, lines, all)
+}
+
+/// `line` with `value` wherever it names the variable `name`, as the shell
+/// puts it there: quoted where the name stands outside quotes, since what is
+/// in a value is not read as the shell's own a second time.
+fn with_value(line: &str, name: &str, value: &str) -> String {
+    let c: Vec<char> = line.chars().collect();
+    let is_name = |x: &char| x.is_ascii_alphanumeric() || *x == '_';
+    let (mut single, mut double) = (false, false);
+    let mut out = String::with_capacity(line.len() + value.len());
+    let mut i = 0;
+    while i < c.len() {
+        let x = c[i];
+        match x {
+            '\\' if !single => {
+                out.push(x);
+                out.extend(c.get(i + 1));
+                i += 2;
+                continue;
+            }
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '$' if !single => {
+                let braced = c.get(i + 1) == Some(&'{');
+                let from = i + 1 + usize::from(braced);
+                let end = from
+                    + c[from.min(c.len())..]
+                        .iter()
+                        .take_while(|x| is_name(x))
+                        .count();
+                let named = c[from.min(c.len())..end].iter().collect::<String>() == name;
+                // What stands there, and where it ends: the value, or what
+                // `${f%.txt}` makes of it.
+                let found = match braced {
+                    _ if !named => None,
+                    false => Some((value.to_string(), end)),
+                    true if c.get(end) == Some(&'}') => Some((value.to_string(), end + 1)),
+                    true => crate::scan::brace_end(&c, i + 1, double).and_then(|to| {
+                        let form: String = c[i..to].iter().collect();
+                        Some((crate::params::of_value(&form, name, value)?, to))
+                    }),
+                };
+                if let Some((value, to)) = found {
+                    if double {
+                        for v in value.chars() {
+                            if matches!(v, '"' | '$' | '`' | '\\') {
+                                out.push('\\');
+                            }
+                            out.push(v);
+                        }
+                    } else {
+                        out.push_str(&quoted(&value));
+                    }
+                    i = to;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        out.push(x);
+        i += 1;
     }
     out
 }
@@ -546,6 +763,11 @@ fn read_variable(s: &Segment) -> Option<String> {
     }
 }
 
+/// Where `one` stands among `segments`.
+fn place_of(segments: &[Segment], one: &Segment) -> Option<usize> {
+    segments.iter().position(|s| std::ptr::eq(s, one))
+}
+
 /// The `done` that closes the loop opened at `segments[k]`, among the
 /// segments of the same reading.
 fn matching_done(segments: &[Segment], k: usize) -> Option<&Segment> {
@@ -574,8 +796,149 @@ fn matching_done(segments: &[Segment], k: usize) -> Option<&Segment> {
     None
 }
 
-/// A loop whose values are read: its variable, and each value it takes.
-type Loop = (String, Vec<String>);
+/// A loop whose values are read: its variable, each value it takes, and
+/// whether those are all of them.
+type Loop = (String, Vec<String>, bool);
+
+/// What the loops of a line run with their values.
+#[derive(Default)]
+struct Looped {
+    /// For a segment in a body, by its place: how a reason names it, and a
+    /// line with values in the place of the loop's variable.
+    lines: Vec<(usize, String, String)>,
+    /// For a segment in a body, where every value is known: one line for
+    /// each.
+    whole: Vec<(usize, Vec<String>)>,
+}
+
+/// What each part in the body of a loop runs, by its place among
+/// `segments`: one line for each value of the loop's variables, where all
+/// of them are known. `for f in a b; do cp $f out/$f; done` runs `cp a
+/// out/a` and `cp b out/b`, and nothing in it is unknown. A part of which a
+/// value is not known, or that has more than `MAX_VALUES` lines, is not here.
+pub fn each_value(
+    segments: &[Segment],
+    ctx: &EvalContext,
+) -> std::collections::HashMap<usize, Vec<String>> {
+    if !crate::shell::read_as_bash() {
+        return Default::default();
+    }
+    let mut budget = WalkBudget::new();
+    let written = writes(segments, ctx);
+    let looped = loop_lines(segments, ctx, &mut budget, &written);
+    let mut out: std::collections::HashMap<usize, Vec<String>> = looped.whole.into_iter().collect();
+    for (k, s) in segments.iter().enumerate() {
+        if s.body_line || s.elsewhere || s.unread || !s.contains("xargs") {
+            continue;
+        }
+        let here = ctx.for_segment(s);
+        if here.cwd_known {
+            let mut r = Reader::new(&here.cwd, &ctx.root, &mut budget)
+                .after(before(&written, k))
+                .behind(&segments[..k], ctx);
+            out.extend(handed(s, &mut r).map(|lines| (k, lines)));
+        }
+    }
+    out
+}
+
+/// What `xargs` runs, where every name it is given is known: `grep -rl a src
+/// | xargs sed -i s/a/b/` runs one `sed` with all of them, or a few with a
+/// part each.
+fn handed(s: &Segment, r: &mut Reader) -> Option<Vec<String>> {
+    let words = delete::tokenize_words(s.command());
+    let chain = delete::runner_chain(&words);
+    let k = chain.iter().position(|(name, _)| name == "xargs")?;
+    let (_, at) = chain[k];
+    let (command, command_at) = chain.get(k + 1)?;
+    if s.contains(['$', '`']) || words[..at].iter().any(|w| w.contains('=')) {
+        return None;
+    }
+    let x = xargs(&words[at + 1..], Some(command_at - at - 1))?;
+    let given = match (&x.arg_file, crate::resolve::input_file(s)) {
+        (Some(_), _) => return None,
+        (None, Some(file)) => r.all_of(|r| r.read_lines(&file))?,
+        (None, None) => all_names(&s.upstream, r)?,
+    };
+    let names = x.split(&given);
+    if names.len() >= MAX_NAMES {
+        return None;
+    }
+    // Alone, or all in one line, which stands for any part of them unless
+    // the last name of a line is where the others go.
+    let last_is_a_place = matches!(
+        command.as_str(),
+        "cp" | "mv" | "ln" | "install" | "rsync" | "scp"
+    );
+    let lines = match (&x.replace, x.at_a_time) {
+        (Some(mark), _) => names
+            .iter()
+            .map(|n| x.command.iter().map(|w| w.replace(mark, n)).collect())
+            .collect(),
+        (None, None | Some(1)) if !last_is_a_place => {
+            vec![[x.command.clone(), names].concat()]
+        }
+        _ => return None,
+    };
+    let lines: Vec<Vec<String>> = lines;
+    Some(lines.iter().map(|words| line_of(words)).collect())
+}
+
+/// The text of a `for` loop's header, which the split cuts at each `;`, `&&`
+/// and `|` inside a `$( … )` in it.
+fn whole_header(segments: &[Segment], k: usize) -> String {
+    let via = &segments[k].via;
+    let mut text = segments[k].to_string();
+    let open = |t: &str| t.contains("$(") && t.matches('(').count() > t.matches(')').count();
+    let mut joiner = segments[k].joiner;
+    for next in segments[k + 1..].iter().filter(|s| s.via == *via).take(16) {
+        if !open(&text) {
+            break;
+        }
+        text.push_str(match joiner {
+            Joiner::And => " && ",
+            Joiner::Or => " || ",
+            Joiner::Pipe => " | ",
+            _ => "; ",
+        });
+        text.push_str(next);
+        joiner = next.joiner;
+    }
+    text
+}
+
+/// Whether the body of the loop that opens at `segments[k]` gives its
+/// variable another value: what the loop gave it is then not what it holds.
+fn changed_in_the_body(segments: &[Segment], k: usize, name: &str) -> bool {
+    let end = matching_done(segments, k).and_then(|done| place_of(segments, done));
+    let end = end.unwrap_or(segments.len());
+    let body = segments.get(k + 1..end).unwrap_or(&[]);
+    let runs = |s: &Segment| {
+        let words = delete::tokenize_public(s.command());
+        let first = words
+            .iter()
+            .find(|w| !matches!(w.as_str(), "do" | "then" | "else" | "{" | "("));
+        matches!(
+            first.map(String::as_str),
+            Some("eval" | "." | "source" | "let" | "unset")
+        ) || s.contains(&format!("(({name}"))
+            || s.contains(&format!("{name}++"))
+    };
+    crate::runs::given_names(body).contains(name) || body.iter().any(runs)
+}
+
+/// The folder a pattern is opened in: what stands in front of its first
+/// star (`src/*.ts`), or the word itself.
+fn unopened(pattern: &str) -> String {
+    match pattern.find(['*', '?', '[', '{']) {
+        Some(at) => match pattern[..at].rsplit_once('/') {
+            Some(("", _)) => "/".to_string(),
+            Some((folder, _)) => folder.to_string(),
+            None => ".".to_string(),
+        },
+        None => pattern.to_string(),
+    }
+}
 
 /// What a loop's header gives its names, turn by turn: a value for each, or
 /// none where the gate cannot read it.
@@ -595,7 +958,12 @@ pub fn turns_for(header: &str, arguments: Option<Vec<String>>, dir: Option<&Path
             if !named(&name.text) {
                 return Vec::new();
             }
-            loop_values(list, dir.is_some(), &mut reader)
+            loop_values(
+                list,
+                dir.is_some(),
+                crate::words::Loose::default(),
+                &mut reader,
+            )
         }
         [head, name] if head.text == "for" && named(&name.text) => {
             let known = arguments.is_some();
@@ -715,15 +1083,28 @@ fn as_a_value(value: &str) -> Option<String> {
 }
 
 /// The values a `for` loop's words give its variable, as the shell opens
-/// them, where they can be read, and whether each of them could.
-fn loop_values(list: &[delete::Tok], cwd_known: bool, r: &mut Reader) -> (Vec<String>, bool) {
+/// them, where they can be read, and whether that is all of them.
+fn loop_values(
+    list: &[delete::Tok],
+    cwd_known: bool,
+    loose: crate::words::Loose,
+    r: &mut Reader,
+) -> (Vec<String>, bool) {
+    let cwd = r.cwd;
+    let opened = |t: &str| crate::words::opened_names_within(t, cwd, loose, MAX_NAMES);
     let mut out: Vec<String> = Vec::new();
-    let mut whole = true;
-    for t in list {
-        let before = out.len();
-        let read = t.text.contains(['$', '`']);
-        if t.single_quoted || !read && !crate::words::is_opened(&t.text) {
-            out.push(t.text.clone());
+    let mut all = true;
+    // An unquoted `$(git diff --name-only -- src)` is one word.
+    for t in delete::merge_substitutions(list.to_vec()) {
+        if t.single_quoted || !(t.text.contains(['$', '`', '[']) || t.has_glob()) {
+            match crate::words::is_opened(&t.text) && !t.single_quoted {
+                // `{a,b}`, which needs no disk.
+                true => match opened(&t.text) {
+                    Some(names) => out.extend(names),
+                    None => all = false,
+                },
+                false => out.push(t.text.clone()),
+            }
         } else if let Some(inner) = t
             .text
             .strip_prefix("$(")
@@ -731,32 +1112,39 @@ fn loop_values(list: &[delete::Tok], cwd_known: bool, r: &mut Reader) -> (Vec<St
             .or_else(|| t.text.strip_prefix('`').and_then(|x| x.strip_suffix('`')))
             .filter(|_| cwd_known)
         {
-            match line_names(inner, r) {
-                Some((names, _)) => out.extend(names.iter().flat_map(|n| xargs_words(n))),
-                None => whole = false,
+            let (names, whole) = listed_names(inner, r);
+            // A quote in a name is a character of it here, where `xargs`
+            // reads one.
+            let plain = |n: &String| !n.contains(['\'', '"', '\\']);
+            all &= whole && names.len() < MAX_NAMES && names.iter().all(plain);
+            out.extend(names.iter().flat_map(|n| xargs_words(n)));
+        } else if !t.text.contains(['$', '`']) && cwd_known {
+            all &= r.settled_at(&unopened(&t.text), cwd);
+            match opened(&t.text) {
+                Some(names) => out.extend(names),
+                None => all = false,
             }
         } else if !t.text.contains(['$', '`']) {
-            let names = match cwd_known {
-                true => crate::words::opened_names(&t.text, r.cwd),
-                false => crate::words::opened_anywhere(&t.text),
-            };
-            out.extend(names.unwrap_or_default());
-            whole &= out.len() > before;
+            // Where the shell is is not known: what a pattern from the
+            // root or the home opens, which is the same anywhere.
+            out.extend(crate::words::opened_anywhere(&t.text).unwrap_or_default());
+            all = false;
         } else {
-            whole = false;
+            all = false;
         }
         if out.len() >= MAX_NAMES {
-            whole = false;
+            all = false;
             break;
         }
     }
     out.truncate(MAX_NAMES);
-    (out, whole)
+    (out, all)
 }
 
-/// Does `text` name the variable `name` (`$name` or `${name}`)?
+/// Does `text` name the variable `name` (`$name`, `${name}` or a form of it
+/// that is worked out, `${name%.txt}`)?
 fn mentions(text: &str, name: &str) -> bool {
-    crate::shell::subst(text, name, "\u{0}") != text
+    text.contains('$') && with_value(text, name, "\u{0}") != text
 }
 
 /// Where `text` names the variable `name` once, as a word of its own
@@ -1648,6 +2036,80 @@ fn read_as_names(names: &[String], from: &str, double: bool) -> bool {
     !(double && names.len() > 1 && matches!(from, "cat" | "a file"))
 }
 
+/// The names a list of commands prints, one after the other: `git diff
+/// --name-only; git ls-files -o`. And whether those are all of them, with
+/// `ANY_NAME` in each folder a command looks into for one that is there by
+/// the time it runs.
+fn listed_names(line: &str, r: &mut Reader) -> (Vec<String>, bool) {
+    let segs = crate::shell::split_segments(line);
+    let mut out: Vec<String> = Vec::new();
+    let mut whole = !segs.is_empty();
+    let mut from = 0;
+    for (k, s) in segs.iter().enumerate() {
+        if s.joiner == Joiner::Pipe {
+            continue;
+        }
+        let stages: Vec<String> = segs[from..=k].iter().rev().map(|s| s.to_string()).collect();
+        from = k + 1;
+        match all_names(&stages, r) {
+            Some(names) => out.extend(names),
+            None => {
+                whole = false;
+                out.extend(
+                    pipeline_names(&stages, r)
+                        .into_iter()
+                        .flat_map(|(names, _)| names),
+                );
+            }
+        }
+    }
+    (out, whole)
+}
+
+/// The names the stages of a pipeline give the next one, nearest first,
+/// where all it may give is known.
+fn all_names(stages: &[String], r: &mut Reader) -> Option<Vec<String>> {
+    r.all_of(|r| names_given(stages, r))
+}
+
+/// The names the stages of a pipeline give the next one, nearest first.
+fn names_given(stages: &[String], r: &mut Reader) -> Option<Vec<String>> {
+    if r.any && !stages.iter().all(|stage| prints_whole_names(stage)) {
+        return None;
+    }
+    pipeline_names(stages, r).map(|(names, _)| names)
+}
+
+/// Whether what a stage prints is names as the walk here writes them:
+/// `find -printf`, `git -C` and `head -c` print another text, and what a
+/// command prints that is not known here may be anything.
+fn prints_whole_names(stage: &str) -> bool {
+    let words = delete::tokenize_words(stage.trim_start().trim_start_matches(['(', ' ', '\t']));
+    let Some((head, at)) = delete::resolve_head(&words) else {
+        // `$(< list.txt)`
+        return true;
+    };
+    let args = &words[at + 1..];
+    let none = |of: &[&str]| !args.iter().any(|a| of.iter().any(|o| a.starts_with(o)));
+    match head.as_str() {
+        "find" | "gfind" => none(&[
+            "-printf", "-fprint", "-ls", "-fls", "-exec", "-ok", "-delete",
+        ]),
+        "fd" | "fdfind" => none(&["-x", "-X", "--exec", "-l", "--list-details", "--format"]),
+        "git" => {
+            let first = args.iter().find(|a| *a != "--no-pager").map(String::as_str);
+            matches!(first, Some("ls-files" | "diff"))
+        }
+        "head" | "tail" => none(&["-c", "--bytes"]),
+        "ls" | "rg" | "grep" | "egrep" | "fgrep" | "echo" | "printf" | "cat" | "sort" | "uniq"
+        | "tac" | "shuf" | "tee" => true,
+        _ => false,
+    }
+}
+
+/// A name nothing is known of but where it is.
+const ANY_NAME: &str = "any-name";
+
 /// The names a command line prints, the last stage of a pipeline that may
 /// pass on what an earlier one prints: what is in a `$( … )`.
 fn line_names(line: &str, r: &mut Reader) -> Option<(Vec<String>, String)> {
@@ -1713,8 +2175,15 @@ pub fn printed(seg: &Segment, r: &mut Reader) -> Option<Vec<String>> {
         "seq" | "gseq" => counted(args),
         "find" | "gfind" => find(args, r).map(|f| f.names),
         "fd" | "fdfind" => fd(args, r).map(|f| f.names),
-        "ls" => ls(args, r.cwd),
-        "git" => git_ls_files(&words, r),
+        "ls" => {
+            if r.any {
+                let mut shown = args.iter().filter(|a| !a.starts_with('-'));
+                let settled = shown.all(|a| r.settled_at(&unopened(a), r.cwd));
+                r.cut |= !(settled && r.settled(r.cwd));
+            }
+            ls(args, r.cwd, r.any)
+        }
+        "git" => git_ls_files(&words, r).or_else(|| git_diff_names(&words, r)),
         "rg" => rg(args, r),
         "grep" | "egrep" | "fgrep" => grep(&head, args, r),
         "cat" => {
@@ -2039,6 +2508,8 @@ struct Xargs {
     /// `-0`, `-d` or `-I`: each item is one name, and not split at blanks.
     items: bool,
     delimiter: Option<char>,
+    /// `-n 2`, `-L 1`: how many each command is given.
+    at_a_time: Option<usize>,
 }
 
 impl Xargs {
@@ -2074,6 +2545,7 @@ fn xargs(own: &[String], command_at: Option<usize>) -> Option<Xargs> {
         arg_file: None,
         items: false,
         delimiter: None,
+        at_a_time: None,
     };
     let mut i = 0;
     while let Some(a) = opts.get(i) {
@@ -2098,7 +2570,11 @@ fn xargs(own: &[String], command_at: Option<usize>) -> Option<Xargs> {
                     x.items = true;
                 }
                 "arg-file" => x.arg_file = Some(v.or_else(|| value(&mut i))?),
-                "max-args" | "max-procs" | "max-chars" | "process-slot-var" if v.is_none() => {
+                "max-args" | "max-lines" => {
+                    let v = v.or_else(|| value(&mut i));
+                    x.at_a_time = Some(v.and_then(|v| v.parse().ok()).unwrap_or(0));
+                }
+                "max-procs" | "max-chars" | "process-slot-var" if v.is_none() => {
                     value(&mut i);
                 }
                 _ => {}
@@ -2140,7 +2616,11 @@ fn xargs(own: &[String], command_at: Option<usize>) -> Option<Xargs> {
                         x.items = true;
                         break;
                     }
-                    'E' | 'L' | 'n' | 'P' | 's' | 'R' | 'S' => {
+                    'L' | 'n' => {
+                        x.at_a_time = Some(take(&mut i)?.parse().unwrap_or(0));
+                        break;
+                    }
+                    'E' | 'P' | 's' | 'R' | 'S' => {
                         take(&mut i)?;
                         break;
                     }
@@ -2424,12 +2904,14 @@ fn walk_names(
     for start in starts {
         let start = &home_expanded(start);
         let base = delete::resolve_path_in(start, r.cwd);
+        r.cut |= r.any && !r.settled_at(start, r.cwd);
         // `link/` and `link/.` are the folder the link leads to.
         let meta = match start.ends_with('/') || start.ends_with("/.") {
             true => std::fs::metadata(&base),
             false => std::fs::symlink_metadata(&base),
         };
         let Ok(meta) = meta else {
+            out.extend(r.any.then(|| start.clone()));
             continue;
         };
         let shown = |rel: &str| -> String {
@@ -2455,11 +2937,14 @@ fn walk_names(
             link: meta.file_type().is_symlink(),
             depth: 0,
         };
-        if test(&top) != Tri::No {
+        if test(&top) != Tri::No || r.any && !meta.is_dir() {
             out.push(top.shown.clone());
         }
         if !meta.is_dir() {
             continue;
+        }
+        if r.any {
+            out.push(shown(ANY_NAME));
         }
         let was_capped = r.budget.capped;
         let mut full = false;
@@ -2480,6 +2965,7 @@ fn walk_names(
                 }
             }
         }
+        r.cut |= full;
         if full || (r.budget.capped && !was_capped) {
             for p in crate::resolve::floor_names_under(&base, r.root) {
                 let Ok(rel) = p.strip_prefix(&base) else {
@@ -3090,7 +3576,7 @@ fn simple_regex(pattern: &str, text: &str) -> Tri {
 /// `ls [options] [path…]`: a directory's entries by their own names (with
 /// `-a` or `-A` the dot-named ones too), a file by the name it was given. A
 /// long listing, `-R` and the like print more than names: not read.
-fn ls(args: &[String], cwd: &Path) -> Option<Vec<String>> {
+fn ls(args: &[String], cwd: &Path, any: bool) -> Option<Vec<String>> {
     let mut all = false;
     let mut itself = false;
     let mut paths: Vec<String> = Vec::new();
@@ -3116,6 +3602,17 @@ fn ls(args: &[String], cwd: &Path) -> Option<Vec<String>> {
                 _ => return None,
             }
         } else {
+            // One made by then has a name of its own in the same folder.
+            let folder = a.rsplit_once('/').map_or("", |(folder, _)| folder);
+            let another = if folder.is_empty() {
+                ANY_NAME.into()
+            } else {
+                format!("{folder}/{ANY_NAME}")
+            };
+            paths.extend(
+                any.then_some(another)
+                    .filter(|_| crate::words::is_opened(a)),
+            );
             paths.extend(crate::words::opened_names(a, cwd)?);
         }
     }
@@ -3123,9 +3620,11 @@ fn ls(args: &[String], cwd: &Path) -> Option<Vec<String>> {
         paths.push(".".to_string());
     }
     let mut out: Vec<String> = Vec::new();
+    out.extend(any.then(|| ANY_NAME.to_string()));
     for p in &paths {
         let path = delete::resolve_path_in(p, cwd);
         let Ok(meta) = std::fs::metadata(&path) else {
+            out.extend(any.then(|| p.clone()));
             continue;
         };
         if itself || !meta.is_dir() {
@@ -3197,6 +3696,45 @@ fn git_ls_files(words: &[String], r: &mut Reader) -> Option<Vec<String>> {
         .map(|n| n.strip_prefix("./").map(str::to_string).unwrap_or(n))
         .collect(),
     )
+}
+
+/// `git diff --name-only [commit…] [-- path…]`: what git answers now, and
+/// each file a command before this one on the line writes, which it may have
+/// changed by then.
+fn git_diff_names(words: &[String], r: &mut Reader) -> Option<Vec<String>> {
+    let g = delete::git_without_global_options(words).unwrap_or_else(|| words.to_vec());
+    let args = g.get(2..).unwrap_or(&[]);
+    if g.get(1).map(String::as_str) != Some("diff") || !args.iter().any(|a| a == "--name-only") {
+        return None;
+    }
+    let plain = |a: &String| {
+        let known = matches!(
+            a.as_str(),
+            "--name-only" | "--cached" | "--staged" | "--relative" | "--no-renames" | "--"
+        ) || a.starts_with("--diff-filter=");
+        known || !a.starts_with('-') && !a.contains(['$', '`'])
+    };
+    if words.iter().any(|w| w == "-C") || !args.iter().all(plain) {
+        return None;
+    }
+    let args: Vec<&str> = std::iter::once("diff")
+        .chain(["--no-ext-diff", "--no-textconv"])
+        .chain(args.iter().map(String::as_str))
+        .collect();
+    let mut names = crate::gitbrings::lines(r.cwd, &args)?;
+    let top = crate::delete::real_path(r.cwd);
+    for w in r.written {
+        let path = crate::delete::real_path(&w.path);
+        names.extend(
+            path.strip_prefix(&top)
+                .ok()
+                .map(|p| p.display().to_string()),
+        );
+    }
+    names.extend(r.any.then(|| ANY_NAME.to_string()));
+    names.sort();
+    names.dedup();
+    Some(names)
 }
 
 /// A pattern a search is given, read as far as it is read here.
@@ -3435,7 +3973,9 @@ fn rg(args: &[String], r: &mut Reader) -> Option<Vec<String>> {
     });
     let mut out = Vec::new();
     for n in candidates {
-        let keep = files_only || search.in_file(&delete::resolve_path_in(&n, r.cwd), r) != Tri::No;
+        let any = r.any && n.ends_with(ANY_NAME);
+        let keep =
+            files_only || any || search.in_file(&delete::resolve_path_in(&n, r.cwd), r) != Tri::No;
         if keep {
             out.push(n.strip_prefix("./").map(str::to_string).unwrap_or(n));
         }
@@ -3606,7 +4146,8 @@ fn grep(head: &str, args: &[String], r: &mut Reader) -> Option<Vec<String>> {
     };
     let mut out = Vec::new();
     for n in candidates {
-        if search.in_file(&delete::resolve_path_in(&n, r.cwd), r) != Tri::No {
+        let any = r.any && n.ends_with(ANY_NAME);
+        if any || search.in_file(&delete::resolve_path_in(&n, r.cwd), r) != Tri::No {
             out.push(n);
         }
     }

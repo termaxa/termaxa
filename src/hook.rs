@@ -3246,36 +3246,84 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
     // The payload's cwd is where the command runs; the project root comes
     // from the located policy. Never the process cwd - a hook runs wherever
     // the harness spawned it.
-    let ctx = call_context(input.dialect, &start_dir, &paths, input.cwd_known);
+    let mut ctx = call_context(input.dialect, &start_dir, &paths, input.cwd_known);
+    // Probe mode requires BOTH the env var and the sentinel session id — see
+    // the note at the audit-suppression site below for why. Computed here
+    // because the copy of the project, the preview and the insurance
+    // amplifier need it.
+    let is_probe = std::env::var("TERMAXA_HOOK_PROBE").as_deref() == Ok("1")
+        && input.session.as_deref() == Some(PROBE_SESSION);
+    let typed = input.comes == Comes::Typed;
+    // Whether the project is copied first, and the copy may answer a
+    // question (`ask_unless_copied`). Not for a Hermes profile, whose policy
+    // is no project's, nor where nobody knows where the command runs.
+    let copies = !is_probe && input.dialect != Dialect::Hermes;
+    ctx.copied = policy.ask_unless_copied && copies && !typed && input.cwd_known;
     // The verdict, and with it the readings of the line the preview and the
     // copy aside are made for (`policy::Judged`).
     // One end for the verdict and the signals both: the answer comes back
     // before the harness's own timeout lets the command run unanswered.
     let until = std::time::Instant::now() + crate::words::LONGEST_LINE;
-    let judged = policy.judge_command_read_until(&command, &ctx, until, input.powershell);
-    let mut base = judged.decision.clone();
-    // What is typed into a running program is held only where a rule
-    // refuses it, or where the gate could not read it: `y` is no command,
-    // and a default that asks or denies has nothing to say of it.
-    let typed = input.comes == Comes::Typed;
-    let ruled = matches!(
-        base.source,
-        crate::policy::DecisionSource::ExplicitRule | crate::policy::DecisionSource::Unread
-    );
-    if typed && base.action == Action::Deny && !ruled {
-        base.action = Action::Ask;
-    }
-    let mut signals = if typed {
-        vec![context::Signal {
-            label: "typed into a program that runs already".into(),
-            escalate: false,
-        }]
-    } else {
-        context::gather_with(&command, &|inner| {
-            policy.allows_explicitly_until(inner, &ctx, Some(until))
-        })
+    let verdict = |ctx: &crate::resolve::EvalContext| {
+        let judged = policy.judge_command_read_until(&command, ctx, until, input.powershell);
+        let mut base = judged.decision.clone();
+        // What is typed into a running program is held only where a rule
+        // refuses it, or where the gate could not read it: `y` is no
+        // command, and a default that asks or denies has nothing to say of
+        // it.
+        let ruled = matches!(
+            base.source,
+            crate::policy::DecisionSource::ExplicitRule | crate::policy::DecisionSource::Unread
+        );
+        if typed && base.action == Action::Deny && !ruled {
+            base.action = Action::Ask;
+        }
+        let (signals, on_the_copy) = if typed {
+            let label = "typed into a program that runs already".into();
+            let signal = context::Signal {
+                label,
+                escalate: false,
+            };
+            (vec![signal], false)
+        } else {
+            policy.signals_of(&command, ctx, until)
+        };
+        let (decision, escalated) = context::apply(base, &signals);
+        let on_the_copy = decision.action == Action::Allow && (judged.on_the_copy || on_the_copy);
+        (judged, signals, decision, escalated, on_the_copy)
     };
-    let (mut decision, escalated) = context::apply(base, &signals);
+    let (mut judged, mut signals, mut decision, mut escalated, on_the_copy) = verdict(&ctx);
+    // A question that only the copy of the project answers is left out where
+    // that copy is made, now, and whole. Where it is not, the line is judged
+    // without it.
+    let mut project_copy = None;
+    let mut taken_first = None;
+    if on_the_copy {
+        let cwd = std::path::Path::new(&input.cwd);
+        let mut note = crate::project_copy::before(&paths, &command, cwd, true).unwrap_or_default();
+        let taken = judged.insure(&command, &paths.state_dir, cwd);
+        let lost = taken.missing().filter(|_| note.covers == Some(false));
+        match lost.map_or_else(|| note.holds_it_all(), Err) {
+            Ok(()) => {
+                note.answered = true;
+                decision.source = crate::policy::DecisionSource::Copied;
+                decision.matched_rule = None;
+                decision.reason = format!(
+                    "not asked about: the whole project is copied first ({})",
+                    note.id.as_deref().unwrap_or_default()
+                );
+            }
+            Err(why) => {
+                ctx.copied = false;
+                (judged, signals, decision, escalated, _) = verdict(&ctx);
+                if decision.action == Action::Ask {
+                    decision.reason = format!("{} (asked, because {why})", decision.reason);
+                }
+            }
+        }
+        project_copy = Some(note);
+        taken_first = Some(taken);
+    }
     // And a line that opens a program the agent can type into unseen is one
     // the gate cannot read (`typed`).
     if input.typed_into && decision.action != Action::Deny {
@@ -3388,12 +3436,6 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
             }
         }
     }
-
-    // Probe mode requires BOTH the env var and the sentinel session id — see
-    // the note at the audit-suppression site below for why. Computed here
-    // because the preview and the insurance amplifier need it.
-    let is_probe = std::env::var("TERMAXA_HOOK_PROBE").as_deref() == Ok("1")
-        && input.session.as_deref() == Some(PROBE_SESSION);
 
     // Pass the project root so the delete preview can answer "is this target
     // outside the project?" — the process cwd can't supply it, because the
@@ -3527,16 +3569,17 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
     // (`project_copy`): what the copies below pin in its repository is not
     // the project's. It decides nothing, and what came of it goes on the
     // record. Not for a Hermes profile, whose policy is no project's.
-    let project_copy = if policy.project_copy && !is_probe && input.dialect != Dialect::Hermes {
+    if project_copy.is_none() && policy.copies_first() && copies {
         let cwd = std::path::Path::new(&input.cwd);
-        crate::project_copy::before(&paths, &command, cwd, will_run)
-    } else {
-        None
-    };
+        project_copy = crate::project_copy::before(&paths, &command, cwd, will_run);
+    }
+    let answered = project_copy.as_ref().is_some_and(|n| n.answered);
     let mut backup_id: Option<String> = None;
     let mut uncopied = false;
     if !is_probe && will_run {
-        let taken = if input.cwd_known {
+        let taken = if let Some(taken) = taken_first {
+            taken
+        } else if input.cwd_known {
             judged.insure(&command, &paths.state_dir, std::path::Path::new(&input.cwd))
         } else {
             let files: Vec<std::path::PathBuf> =
@@ -3555,17 +3598,20 @@ pub fn decide(raw_payload: &str) -> Result<Outcome> {
         // the error was dropped here, "because a hook has no terminal to
         // report to": the reason it answers with is one.
         uncopied = taken.missing().is_some();
-        let held;
-        (decision, held) = crate::context::without_a_copy(
-            decision,
-            &taken,
-            observing,
-            policy.backup_failure,
-            preview_summary.as_deref(),
-        );
-        if held {
-            floor_holds = true;
-            observed = None;
+        // Where the copy of the project answered, it has what this one lacks.
+        if !answered {
+            let held;
+            (decision, held) = crate::context::without_a_copy(
+                decision,
+                &taken,
+                observing,
+                policy.backup_failure,
+                preview_summary.as_deref(),
+            );
+            if held {
+                floor_holds = true;
+                observed = None;
+            }
         }
     }
 

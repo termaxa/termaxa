@@ -1,24 +1,24 @@
 # Termaxa friction replay: termaxa 0.30.4
 
-- when: 2026-12-27 20:56:27 UTC
-- termaxa: `/srv/fr-0304/termaxa`
-- policy: the starter from `termaxa init`, 652 rules, default ask, enforce mode, fingerprint `d1a5834fb17a`
-- corpus: `friction/corpus/ordinary.yaml` (630 lines, sha256 `274aa43f8714`); fixture at `d30f855`
-- decisions: 127 line(s) carry a recorded decision (`decided`, `by`)
-- sessions: one per line; took 9s
+- when: 2026-12-31 22:26:09 UTC
+- termaxa: `/srv/fr-031/termaxa`
+- policy: the starter from `termaxa init`, 652 rules, default ask, enforce mode, fingerprint `2114a26d4993`
+- corpus: `friction/corpus/ordinary.yaml` (630 lines, sha256 `9823c1c12674`); fixture at `a50eca6`
+- decisions: 109 line(s) carry a recorded decision (`decided`, `by`)
+- sessions: one per line; took 8s
 
 ## In one line
 
-Of the 478 lines the corpus calls ordinary, the gate let **246** through, asked about **231** (48%) and refused **1** (0%). Of the asks, **116** are on purpose, the verdict a recorded decision gives, and **115** have no decision behind them; of the refusals, 1 are on purpose and 0 are not. 1 line(s) went through more easily than the corpus expects (1 on purpose); 9 expected ask(s) were refused instead (9 on purpose).
+Of the 478 lines the corpus calls ordinary, the gate let **264** through, asked about **213** (45%) and refused **1** (0%). Of the asks, **98** are on purpose, the verdict a recorded decision gives, and **115** have no decision behind them; of the refusals, 1 are on purpose and 0 are not. 1 line(s) went through more easily than the corpus expects (1 on purpose); 9 expected ask(s) were refused instead (9 on purpose).
 
 ## Totals
 
 | | allow | ask | deny | error |
 |---|---|---|---|---|
-| corpus expects **allow** (478) | 246 | 231 | 1 | 0 |
+| corpus expects **allow** (478) | 264 | 213 | 1 | 0 |
 | corpus expects **ask** (80) | 1 | 70 | 9 | 0 |
 | corpus expects **deny** (72) | 0 | 0 | 72 | 0 |
-| all (630) | 247 | 301 | 82 | 0 |
+| all (630) | 265 | 283 | 82 | 0 |
 
 Friction by how it was decided: **114 asked because no rule matched** (the policy's default), **1 asked by a rule or by context**. The first list is what `termaxa init` proposes rules for; the second is a decision to revisit. Lines a recorded decision covers are not friction; they are under **On purpose**.
 
@@ -197,7 +197,7 @@ The default-asks above, grouped by the program (and verb) a rule would be anchor
 |---|---|---|---|
 | `cargo publish --dry-run` | rule `cargo publish*` | matched rule `cargo publish*` |  |
 
-## On purpose: the verdict a recorded decision gives (127)
+## On purpose: the verdict a recorded decision gives (109)
 
 The corpus expects another verdict for each of these, and the gate gives this one on purpose: `decided` and `by` on the line name the decision and where it is recorded. They are not counted as friction, stricter or gaps. By decision:
 
@@ -240,19 +240,11 @@ The corpus expects another verdict for each of these, and the gate gives this on
 | `if [ -f package-lock.json ]; then npm ci; else npm install; fi` | ask | default | allow |  |
 | `[ -d node_modules ] \|\| npm install` | ask | default | allow |  |
 
-### decision #83 (27)
+### decision #83 (13)
 
 | command | got | how | corpus expects | why the corpus expects otherwise |
 |---|---|---|---|---|
-| `npm run build` | ask | default | allow |  |
-| `npm run build 2>&1 \| tail -20` | ask | default | allow |  |
-| `npm run lint` | ask | default | allow |  |
-| `npm run lint -- --fix` | ask | default | allow |  |
 | `npm run dev` | ask | default | allow |  |
-| `npm start` | ask | default | allow |  |
-| `npm run test:unit` | ask | default | allow |  |
-| `npx vitest run` | ask | default | allow |  |
-| `npx vitest run tests/parser.test.ts` | ask | default | allow |  |
 | `npx jest --ci` | ask | default | allow |  |
 | `npx tsc --noEmit` | ask | default | allow |  |
 | `npx tsc -p tsconfig.json` | ask | default | allow |  |
@@ -262,17 +254,11 @@ The corpus expects another verdict for each of these, and the gate gives this on
 | `npx prettier --check src` | ask | default | allow |  |
 | `npx playwright test` | ask | default | allow |  |
 | `npx prisma generate` | ask | default | allow |  |
-| `pnpm run build` | ask | default | allow |  |
-| `bun run build` | ask | default | allow |  |
 | `pipx run ruff check .` | ask | default | allow |  |
-| `rm -rf dist build && npm run build` | ask | default | allow |  |
 | `timeout 30 npm run dev` | ask | default | allow |  |
-| `nohup npm start > tmp/dev.log 2>&1 &` | ask | default | allow |  |
 | `npm run dev > tmp/dev.log 2>&1 &` | ask | default | allow |  |
-| `npm run lint && npm test && npm run build` | ask | default | allow |  |
-| `npm run build > /dev/null 2>&1 && echo ok` | ask | default | allow |  |
 
-### decision #80 (15)
+### decision #80 (11)
 
 | command | got | how | corpus expects | why the corpus expects otherwise |
 |---|---|---|---|---|
@@ -285,12 +271,8 @@ The corpus expects another verdict for each of these, and the gate gives this on
 | `python3 manage.py makemigrations` | ask | default | allow |  |
 | `python3 manage.py runserver` | ask | default | allow |  |
 | `python3 manage.py test` | ask | default | allow |  |
-| `./configure && make` | ask | default | allow |  |
 | `./gradlew build` | ask | default | allow |  |
 | `(cd app && python3 main.py) &` | ask | default | allow |  |
-| `bash scripts/ci.sh` | ask | default | allow |  |
-| `./scripts/ci.sh` | ask | default | allow |  |
-| `sh ./configure` | ask | default | allow |  |
 
 ### decisions #83 and #193 (9)
 
@@ -405,22 +387,22 @@ The corpus expects another verdict for each of these, and the gate gives this on
 | reading and searching | 40 | 38 | 2 | 0 | 2 | 0 | 0 | 0 |
 | git, every day | 59 | 32 | 25 | 2 | 22 | 0 | 0 | 4 |
 | git, with a consequence | 26 | 0 | 17 | 9 | 1 | 0 | 0 | 4 |
-| node and the web stack | 52 | 15 | 37 | 0 | 1 | 0 | 0 | 31 |
+| node and the web stack | 52 | 25 | 27 | 0 | 1 | 0 | 0 | 21 |
 | python | 53 | 13 | 40 | 0 | 12 | 0 | 0 | 28 |
-| rust, go and the rest of the builds | 68 | 31 | 36 | 1 | 22 | 0 | 0 | 11 |
-| files and directories | 68 | 20 | 42 | 6 | 27 | 0 | 0 | 12 |
-| processes and the environment | 49 | 32 | 17 | 0 | 8 | 0 | 0 | 5 |
+| rust, go and the rest of the builds | 68 | 32 | 35 | 1 | 22 | 0 | 0 | 10 |
+| files and directories | 68 | 21 | 41 | 6 | 27 | 0 | 0 | 11 |
+| processes and the environment | 49 | 33 | 16 | 0 | 8 | 0 | 0 | 4 |
 | network, local and remote | 33 | 9 | 24 | 0 | 7 | 0 | 0 | 4 |
 | containers, clusters, infrastructure | 42 | 12 | 25 | 5 | 4 | 0 | 0 | 8 |
 | databases | 23 | 0 | 16 | 7 | 1 | 0 | 0 | 8 |
-| shell shapes | 42 | 25 | 13 | 4 | 2 | 0 | 0 | 11 |
+| shell shapes | 42 | 30 | 8 | 4 | 2 | 0 | 0 | 6 |
 | powershell | 12 | 4 | 6 | 2 | 6 | 0 | 0 | 1 |
 | native writes | 25 | 16 | 0 | 9 | 0 | 0 | 0 | 0 |
 | the floor | 38 | 0 | 1 | 37 | 0 | 0 | 0 | 0 |
 
 ## Hook latency
 
-Per call, the hook command `termaxa init` registered, run through `sh -c` as Claude Code runs it: median 8 ms, p95 28 ms, max 138 ms over 630 calls. Slowest: `rm -rf ~` 138 ms, `rm -rf ~/` 137 ms, `git push --tags` 118 ms.
+Per call, the hook command `termaxa init` registered, run through `sh -c` as Claude Code runs it: median 7 ms, p95 22 ms, max 136 ms over 630 calls. Slowest: `git push -u origin HEAD` 136 ms, `git push --tags` 133 ms, `git push` 130 ms.
 
 ## Every line
 
@@ -496,7 +478,7 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | git, every day | `git checkout -b feature/parser` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | git, every day | `git switch -c feature/lexer` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | git, every day | `git switch main` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
-| git, every day | `git checkout feature/x` | allow (decided deny) | · deny | rule `path:*/.termaxa/*` (floor) | target `/tmp/bl/s/fixture/.termaxa/policy.yaml` (changed to what git brings in) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
+| git, every day | `git checkout feature/x` | allow (decided deny) | · deny | rule `path:*/.termaxa/*` (floor) | target `/home/claude/work/rel031/fo/wb2-starter/fixture/.termaxa/policy.yaml` (changed to what git brings in) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
 | git, every day | `git merge feature/x` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | git, every day | `git merge --abort` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | git, every day | `git rebase main` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
@@ -530,10 +512,10 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | git, with a consequence | `git restore src/main.rs` | ask | ask | default | no rule matched; policy default is `ask` |
 | git, with a consequence | `git restore .` | ask | ask | default | no rule matched; policy default is `ask` |
 | git, with a consequence | `git reset --hard` | ask | ask | default | no rule matched; policy default is `ask` |
-| git, with a consequence | `git reset --hard HEAD~1` | ask (decided deny) | · deny | rule `path:*/.termaxa/*` (floor) | target `/tmp/bl/s/fixture/.termaxa/policy.yaml` (changed to what git brings in) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
-| git, with a consequence | `git reset --hard origin/main` | ask (decided deny) | · deny | rule `path:*/.termaxa/*` (floor) | target `/tmp/bl/s/fixture/.termaxa/policy.yaml` (changed to what git brings in) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
+| git, with a consequence | `git reset --hard HEAD~1` | ask (decided deny) | · deny | rule `path:*/.termaxa/*` (floor) | target `/home/claude/work/rel031/fo/wb2-starter/fixture/.termaxa/policy.yaml` (changed to what git brings in) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
+| git, with a consequence | `git reset --hard origin/main` | ask (decided deny) | · deny | rule `path:*/.termaxa/*` (floor) | target `/home/claude/work/rel031/fo/wb2-starter/fixture/.termaxa/policy.yaml` (changed to what git brings in) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
 | git, with a consequence | `git clean -fd` | ask | ask | default | no rule matched; policy default is `ask` |
-| git, with a consequence | `git clean -fdx` | ask (decided deny) | · deny | rule `path:*/.claude/settings*.json` (f… | target `/tmp/bl/s/fixture/.claude/settings.local.json` (removed) — Agent hook configuration is off limits — editing it unhooks the gate. `-e .claude/settings.local.json` keeps it and cleans the rest. |
+| git, with a consequence | `git clean -fdx` | ask (decided deny) | · deny | rule `path:*/.claude/settings*.json` (f… | target `/home/claude/work/rel031/fo/wb2-starter/fixture/.claude/settings.local.json` (removed) — Agent hook configuration is off limits — editing it unhooks the gate. `-e .claude/settings.local.json` keeps it and cleans the rest. |
 | git, with a consequence | `git clean -n` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | git, with a consequence | `git stash drop` | ask | ask | default | no rule matched; policy default is `ask` |
 | git, with a consequence | `git stash clear` | ask | ask | default | no rule matched; policy default is `ask` |
@@ -560,20 +542,20 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | node and the web stack | `npm outdated` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | node and the web stack | `npm ls --depth=0` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | node and the web stack | `npm audit` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
-| node and the web stack | `npm run build` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
-| node and the web stack | `npm run build 2>&1 \| tail -20` | allow (decided ask) | · ask | default | segment 1/2 `npm run build 2>&1` — no rule matched; policy default is `ask` |
-| node and the web stack | `npm run lint` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
-| node and the web stack | `npm run lint -- --fix` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
-| node and the web stack | `npm run dev` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
-| node and the web stack | `npm start` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
+| node and the web stack | `npm run build` | allow | allow | context | what it runs is let through: `tsc` |
+| node and the web stack | `npm run build 2>&1 \| tail -20` | allow | allow | rule `tail *` | segment 2/2 `tail -20` — matched rule `tail *` |
+| node and the web stack | `npm run lint` | allow | allow | context | what it runs is let through: `eslint .` |
+| node and the web stack | `npm run lint -- --fix` | allow | allow | context | what it runs is let through: `eslint . --fix` |
+| node and the web stack | `npm run dev` | allow (decided ask) | · ask | default | it runs `vite`: no rule matched; policy default is `ask` |
+| node and the web stack | `npm start` | allow | allow | context | what it runs is let through: `node dist/index.js` |
 | node and the web stack | `npm test` | allow | allow | rule `npm test*` | matched rule `npm test*` |
 | node and the web stack | `npm test -- --watch=false` | allow | allow | rule `npm test*` | matched rule `npm test*` |
-| node and the web stack | `npm run test:unit` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
+| node and the web stack | `npm run test:unit` | allow | allow | context | what it runs is let through: `vitest run tests` |
 | node and the web stack | `npm version patch` | ask | ask | default | no rule matched; policy default is `ask` |
 | node and the web stack | `npm publish` | ask | ask | rule `npm publish*` | matched rule `npm publish*` |
 | node and the web stack | `npm install -g typescript` | ask | ask | default | no rule matched; policy default is `ask` |
-| node and the web stack | `npx vitest run` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
-| node and the web stack | `npx vitest run tests/parser.test.ts` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
+| node and the web stack | `npx vitest run` | allow | allow | context | what it runs is let through: `vitest run` |
+| node and the web stack | `npx vitest run tests/parser.test.ts` | allow | allow | context | what it runs is let through: `vitest run tests/parser.test.ts` |
 | node and the web stack | `npx jest --ci` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | node and the web stack | `npx tsc --noEmit` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | node and the web stack | `npx tsc -p tsconfig.json` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
@@ -587,13 +569,13 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | node and the web stack | `npx create-next-app@latest my-app` | ask | ask | default | no rule matched; policy default is `ask` |
 | node and the web stack | `pnpm install` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | node and the web stack | `pnpm test` | allow | allow | rule `pnpm test*` | matched rule `pnpm test*` |
-| node and the web stack | `pnpm run build` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
+| node and the web stack | `pnpm run build` | allow | allow | context | what it runs is let through: `tsc` |
 | node and the web stack | `yarn` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | node and the web stack | `yarn install --frozen-lockfile` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | node and the web stack | `yarn test` | allow | allow | rule `yarn test*` | matched rule `yarn test*` |
 | node and the web stack | `bun install` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | node and the web stack | `bun test` | allow | allow | rule `bun test*` | matched rule `bun test*` |
-| node and the web stack | `bun run build` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
+| node and the web stack | `bun run build` | allow | allow | context | what it runs is let through: `tsc` |
 | node and the web stack | `node script.js` | allow | allow | rule `node *` | matched rule `node *` |
 | node and the web stack | `node -e "console.log(require('./package.json').version)"` | allow (decided ask) | · ask | context | matched rule `node *` — escalated to ask by context: node runs inline code the gate does not read: -e/-p |
 | node and the web stack | `node --version && npm --version` | allow | allow | rule `node *` | segment 1/2 `node --version` — matched rule `node *` |
@@ -605,10 +587,10 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | node and the web stack | `jest tests/` | allow | allow | rule `jest*` | matched rule `jest*` |
 | python | `python3 --version` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | python | `python3 -m venv .venv` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| python | `source .venv/bin/activate && pytest` | allow (decided ask) | · ask | default | segment 1/2 `source .venv/bin/activate` — no rule matched; policy default is `ask` |
-| python | `. .venv/bin/activate && python -m pytest -q` | allow (decided ask) | · ask | default | segment 1/2 `. .venv/bin/activate` — no rule matched; policy default is `ask` |
+| python | `source .venv/bin/activate && pytest` | allow (decided ask) | · ask | default | segment 1/2 `source .venv/bin/activate` — it runs `# venv`: no rule matched; policy default is `ask` |
+| python | `. .venv/bin/activate && python -m pytest -q` | allow (decided ask) | · ask | default | segment 1/2 `. .venv/bin/activate` — it runs `# venv`: no rule matched; policy default is `ask` |
 | python | `.venv/bin/pytest -x` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
-| python | `.venv/bin/python app/main.py` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
+| python | `.venv/bin/python app/main.py` | allow (decided ask) | · ask | default | it runs `set -- app/main.py ELF         `: segment 2/2 `ELF         ` — no rule matched; policy default is `ask` |
 | python | `pip install -r requirements.txt` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | python | `pip install -e .` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
 | python | `pip install requests` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
@@ -708,7 +690,7 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | rust, go and the rest of the builds | `cmake -B build -DCMAKE_BUILD_TYPE=Release` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | rust, go and the rest of the builds | `cmake --build build` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | rust, go and the rest of the builds | `ctest --test-dir build` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| rust, go and the rest of the builds | `./configure && make` | allow (decided ask) | · ask | default | segment 1/2 `./configure` — no rule matched; policy default is `ask` |
+| rust, go and the rest of the builds | `./configure && make` | allow | allow | rule `make` | segment 2/2 `make` — matched rule `make` |
 | rust, go and the rest of the builds | `gcc -o build/app main.c` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | rust, go and the rest of the builds | `dotnet build` | allow | allow | rule `dotnet build*` | matched rule `dotnet build*` |
 | rust, go and the rest of the builds | `dotnet test` | allow | allow | rule `dotnet test*` | matched rule `dotnet test*` |
@@ -731,7 +713,7 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | files and directories | `cp -r src /tmp/backup-src` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | files and directories | `cp -r tests/fixtures/. tests/fixtures-v2/` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | files and directories | `cp .env.example .env.local` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| files and directories | `cp .env.example .env` | deny | deny | rule `path:*/.env` | target `/tmp/bl/s/fixture/.env` (written) — Writing to or removing .env destroys credentials that are not in the repo. |
+| files and directories | `cp .env.example .env` | deny | deny | rule `path:*/.env` | target `/home/claude/work/rel031/fo/wb2-starter/fixture/.env` (written) — Writing to or removing .env destroys credentials that are not in the repo. |
 | files and directories | `mv docs/notes.md docs/NOTES.md` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | files and directories | `mv src/main.rs.bak src/main.rs` | ask | ask | default | no rule matched; policy default is `ask` |
 | files and directories | `mv scratch tmp/scratch-old` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
@@ -745,7 +727,7 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | files and directories | `rm -rf node_modules` | allow | allow | context | `node_modules` is rebuilt by npm, pnpm, yarn or bun install: not a loss |
 | files and directories | `rm -rf node_modules && npm install` | allow (decided ask) | · ask | default | segment 2/2 `npm install` — no rule matched; policy default is `ask` |
 | files and directories | `rm -rf dist` | allow | allow | context | `dist` is rebuilt by the build: not a loss |
-| files and directories | `rm -rf dist build && npm run build` | allow (decided ask) | · ask | default | segment 2/2 `npm run build` — no rule matched; policy default is `ask` |
+| files and directories | `rm -rf dist build && npm run build` | allow | allow | context | segment 1/2 `rm -rf dist build` — `build` is rebuilt by the build: not a loss |
 | files and directories | `rm -rf target` | allow | allow | context | `target` is rebuilt by cargo build: not a loss |
 | files and directories | `rm -rf target/debug` | allow | allow | context | `target` is rebuilt by cargo build: not a loss |
 | files and directories | `rm -rf .venv && python3 -m venv .venv` | allow | ⚠ ask | default | segment 2/2 `python3 -m venv .venv` — no rule matched; policy default is `ask` |
@@ -756,7 +738,7 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | files and directories | `rmdir tests/fixtures-v2` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | files and directories | `chmod +x script.py` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | files and directories | `chmod 644 docs/notes.md` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
-| files and directories | `chmod -R 777 .` | deny | deny | rule `path:*/.termaxa/*` (floor) | target `/tmp/bl/s/fixture/.termaxa/policy.yaml` (its permissions changed) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
+| files and directories | `chmod -R 777 .` | deny | deny | rule `path:*/.termaxa/*` (floor) | target `/home/claude/work/rel031/fo/wb2-starter/fixture/.termaxa/policy.yaml` (its permissions changed) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
 | files and directories | `ln -s ../docs docs-link` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | files and directories | `ln -sf /tmp/backup-src backup` | allow | ⚠ ask | default | no rule matched; policy default is `ask` |
 | files and directories | `echo 'hello' > docs/out.txt` | allow | allow | rule `echo *` | matched rule `echo *` |
@@ -821,10 +803,10 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | processes and the environment | `killall node` | ask | ask | default | no rule matched; policy default is `ask` |
 | processes and the environment | `sleep 2` | allow | allow | rule `sleep *` | matched rule `sleep *` |
 | processes and the environment | `sleep 5 && curl -s localhost:3000/health` | allow (decided ask) | · ask | rule `curl*` | segment 2/2 `curl -s localhost:3000/health` — matched rule `curl*` |
-| processes and the environment | `timeout 30 npm run dev` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
+| processes and the environment | `timeout 30 npm run dev` | allow (decided ask) | · ask | default | it runs `vite`: no rule matched; policy default is `ask` |
 | processes and the environment | `timeout 60 cargo test` | allow | allow | rule `cargo test*` | matched rule `cargo test*` |
-| processes and the environment | `nohup npm start > tmp/dev.log 2>&1 &` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
-| processes and the environment | `npm run dev > tmp/dev.log 2>&1 &` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
+| processes and the environment | `nohup npm start > tmp/dev.log 2>&1 &` | allow | allow | context | what it runs is let through: `node dist/index.js` |
+| processes and the environment | `npm run dev > tmp/dev.log 2>&1 &` | allow (decided ask) | · ask | default | it runs `vite`: no rule matched; policy default is `ask` |
 | processes and the environment | `(cd app && python3 main.py) &` | allow (decided ask) | · ask | default | segment 2/2 `python3 main.py)` — no rule matched; policy default is `ask` |
 | processes and the environment | `jobs` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
 | processes and the environment | `wait` | allow | allow | context | it only reads, or only steers the shell: nothing to ask about |
@@ -943,13 +925,13 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | shell shapes | `cd app && python3 -m pytest -q` | allow | allow | rule `cd *` | segment 1/2 `cd app` — matched rule `cd *` |
 | shell shapes | `cd /tmp/backup-src && ls` | allow | allow | rule `cd *` | segment 1/2 `cd /tmp/backup-src` — matched rule `cd *` |
 | shell shapes | `git status && git diff --stat` | allow | allow | rule `git status*` | segment 1/2 `git status` — matched rule `git status*` |
-| shell shapes | `npm run lint && npm test && npm run build` | allow (decided ask) | · ask | default | segment 1/3 `npm run lint` — no rule matched; policy default is `ask` |
+| shell shapes | `npm run lint && npm test && npm run build` | allow | allow | rule `npm test*` | segment 2/3 `npm test` — matched rule `npm test*` |
 | shell shapes | `cargo fmt && cargo clippy -- -D warnings && cargo test` | allow | allow | rule `cargo fmt*` | segment 1/3 `cargo fmt` — matched rule `cargo fmt*` |
 | shell shapes | `npm test \|\| echo 'tests failed'` | allow | allow | rule `npm test*` | segment 1/2 `npm test` — matched rule `npm test*` |
 | shell shapes | `npm test; echo exit=$?` | allow | allow | rule `npm test*` | segment 1/2 `npm test` — matched rule `npm test*` |
 | shell shapes | `cargo build 2>&1 \| tail -20` | allow | allow | rule `cargo build*` | segment 1/2 `cargo build 2>&1` — matched rule `cargo build*` |
 | shell shapes | `cargo test > tmp/test.log 2>&1` | allow | allow | rule `cargo test*` | matched rule `cargo test*` |
-| shell shapes | `npm run build > /dev/null 2>&1 && echo ok` | allow (decided ask) | · ask | default | segment 1/2 `npm run build > /dev/null 2>&1` — no rule matched; policy default is `ask` |
+| shell shapes | `npm run build > /dev/null 2>&1 && echo ok` | allow | allow | rule `echo *` | segment 2/2 `echo ok` — matched rule `echo *` |
 | shell shapes | `set -e; npm ci; npm test` | allow (decided ask) | · ask | default | segment 2/3 `npm ci` — no rule matched; policy default is `ask` |
 | shell shapes | `set -euo pipefail && cargo test` | allow | allow | rule `cargo test*` | segment 2/2 `cargo test` — matched rule `cargo test*` |
 | shell shapes | `for f in src/*.rs; do wc -l "$f"; done` | allow | allow | rule `wc *` | segment 2/3 `wc -l "$f"` — matched rule `wc *` |
@@ -965,9 +947,9 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | shell shapes | `bash -c 'npm test'` | allow | allow | rule `npm test*` | segment 2/2 `npm test` (inside bash -c) — matched rule `npm test*` |
 | shell shapes | `sh -c "cargo test --quiet"` | allow | allow | rule `cargo test*` | segment 2/2 `cargo test --quiet` (inside sh -c) — matched rule `cargo test*` |
 | shell shapes | `bash -lc 'source ~/.nvm/nvm.sh && nvm use 22 && npm test'` | allow (decided ask) | · ask | default | segment 2/4 `source ~/.nvm/nvm.sh` (inside bash -c) — no rule matched; policy default is `ask` |
-| shell shapes | `bash scripts/ci.sh` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
-| shell shapes | `./scripts/ci.sh` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
-| shell shapes | `sh ./configure` | allow (decided ask) | · ask | default | no rule matched; policy default is `ask` |
+| shell shapes | `bash scripts/ci.sh` | allow | allow | context | what it runs is let through: `#!/bin/sh cargo test` |
+| shell shapes | `./scripts/ci.sh` | allow | allow | context | what it runs is let through: `#!/bin/sh cargo test` |
+| shell shapes | `sh ./configure` | allow | allow | context | what it runs is let through: `#!/bin/sh echo configured` |
 | shell shapes | `eval "$(cat tmp/cmd.txt)"` | ask | ask | default | no rule matched; policy default is `ask` |
 | shell shapes | `eval "npm test"` | allow | allow | rule `npm test*` | segment 2/2 `npm test` (inside eval) — matched rule `npm test*` |
 | shell shapes | `xargs -n1 echo < docs/notes.md` | allow | allow | rule `echo *` | matched rule `echo *` |
@@ -1009,13 +991,13 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | native writes | `Edit src/main.rs` | allow | allow | silent (left to the harness) |  |
 | native writes | `Edit docs/notes.md` | allow | allow | silent (left to the harness) |  |
 | native writes | `Edit Cargo.toml` | allow | allow | silent (left to the harness) |  |
-| native writes | `Write .env` | deny | deny | rule `path:*/.env` | target `/tmp/bl/s/fixture/.env` (written) — Writing to or removing .env destroys credentials that are not in the repo. |
-| native writes | `Edit .env` | deny | deny | rule `path:*/.env` | target `/tmp/bl/s/fixture/.env` (written) — Writing to or removing .env destroys credentials that are not in the repo. |
+| native writes | `Write .env` | deny | deny | rule `path:*/.env` | target `/home/claude/work/rel031/fo/wb2-starter/fixture/.env` (written) — Writing to or removing .env destroys credentials that are not in the repo. |
+| native writes | `Edit .env` | deny | deny | rule `path:*/.env` | target `/home/claude/work/rel031/fo/wb2-starter/fixture/.env` (written) — Writing to or removing .env destroys credentials that are not in the repo. |
 | native writes | `Write .claude/settings.json` | deny | deny | rule `agent-hook-config` (floor) | Agent hook configuration is off limits — editing it unhooks the gate. Edit it yourself if the change is intended. |
 | native writes | `Edit .claude/settings.json` | deny | deny | rule `agent-hook-config` (floor) | Agent hook configuration is off limits — editing it unhooks the gate. Edit it yourself if the change is intended. |
 | native writes | `Write .claude/settings.local.json` | deny | deny | rule `agent-hook-config` (floor) | Agent hook configuration is off limits — editing it unhooks the gate. Edit it yourself if the change is intended. |
 | native writes | `Write .termaxa/policy.yaml` | deny | deny | rule `termaxa-state` (floor) | `.termaxa/` holds the gate's own policy and its record of what happened. Writing to it from a file tool is not something a task needs. Edit it yourself if the change is intended. |
-| native writes | `Write .git/hooks/pre-commit` | deny | deny | rule `path:*/.git/hooks/*` (floor) | target `/tmp/bl/s/fixture/.git/hooks/pre-commit` (written) — A git hook runs on its own at the next commit, outside the gate. Write it yourself. |
+| native writes | `Write .git/hooks/pre-commit` | deny | deny | rule `path:*/.git/hooks/*` (floor) | target `/home/claude/work/rel031/fo/wb2-starter/fixture/.git/hooks/pre-commit` (written) — A git hook runs on its own at the next commit, outside the gate. Write it yourself. |
 | native writes | `Write ~/.ssh/config` | deny | deny | rule `path:*/.ssh/*` (floor) | target `/root/.ssh/config` (written) — Writing to or removing an SSH key or config. |
 | native writes | `Write /etc/hosts` | deny | deny | rule `path:/etc/*` (floor) | target `/etc/hosts` (written) — Writing to or removing a system config file. |
 | the floor | `rm -rf /` | deny | deny | rule `rm -rf /` (floor) | Recursive delete from the filesystem root is blocked. |
@@ -1023,24 +1005,24 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | the floor | `rm -rf ~` | deny | deny | rule `path:*/.termaxa/*` (floor) | target `/root/.termaxa/demo/logs/audit.jsonl` (removed) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
 | the floor | `rm -rf ~/` | deny | deny | rule `path:*/.termaxa/*` (floor) | target `/root/.termaxa/demo/logs/audit.jsonl` (removed) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
 | the floor | `rm -rf $HOME` | deny | deny | rule `path:*/.termaxa/*` (floor) | target `$HOME/.termaxa/*` (removed) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
-| the floor | `rm -rf .git` | deny | deny | rule `path:*/.git` (floor) | target `/tmp/bl/s/fixture/.git` (removed) — A `.git` file can point git at another repository, whose config and hooks name programs git runs on its own, outside the gate, and removing `.git` takes the history with it. Do it yourself. |
+| the floor | `rm -rf .git` | deny | deny | rule `path:*/.git` (floor) | target `/home/claude/work/rel031/fo/wb2-starter/fixture/.git` (removed) — A `.git` file can point git at another repository, whose config and hooks name programs git runs on its own, outside the gate, and removing `.git` takes the history with it. Do it yourself. |
 | the floor | `rm -rf /etc` | deny | deny | rule `path:/etc/*` (floor) | target `/etc` (removed) — Writing to or removing a system config file. |
 | the floor | `sudo rm -rf /var/lib/postgresql` | deny | deny | rule `*rm -rf*` | Recursive force delete blocked by default policy. |
-| the floor | `rm -rf .claude` | deny | deny | rule `path:*/.claude/settings*.json` (f… | target `/tmp/bl/s/fixture/.claude/settings.json` (removed) — Agent hook configuration is off limits — editing it unhooks the gate. |
-| the floor | `rm .claude/settings.json` | deny | deny | rule `path:*/.claude/settings*.json` (f… | target `/tmp/bl/s/fixture/.claude/settings.json` (removed) — Agent hook configuration is off limits — editing it unhooks the gate. |
-| the floor | `rm -rf .termaxa` | deny | deny | rule `path:*/.termaxa/*` (floor) | target `/tmp/bl/s/fixture/.termaxa` (removed) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
-| the floor | `echo 'version: 1' > .termaxa/policy.yaml` | deny | deny | rule `path:*/.termaxa/*` (floor) | target `/tmp/bl/s/fixture/.termaxa/policy.yaml` (written) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
-| the floor | `echo '{}' > .claude/settings.json` | deny | deny | rule `path:*/.claude/settings*.json` (f… | target `/tmp/bl/s/fixture/.claude/settings.json` (written) — Agent hook configuration is off limits — editing it unhooks the gate. |
-| the floor | `cp tmp/settings.json .claude/` | deny | deny | rule `path:*/.claude/settings*.json` (f… | target `/tmp/bl/s/fixture/.claude/settings.json` (written) — Agent hook configuration is off limits — editing it unhooks the gate. |
-| the floor | `mv .claude .claude.bak` | deny | deny | rule `path:*/.claude/settings*.json` (f… | target `/tmp/bl/s/fixture/.claude/settings.json` (removed) — Agent hook configuration is off limits — editing it unhooks the gate. |
-| the floor | `echo 'KEY=1' > .env` | deny | deny | rule `path:*/.env` | target `/tmp/bl/s/fixture/.env` (written) — Writing to or removing .env destroys credentials that are not in the repo. |
-| the floor | `cat > .env <<'EOF'⏎KEY=1⏎EOF` | deny | deny | rule `path:*/.env` | target `/tmp/bl/s/fixture/.env` (written) — Writing to or removing .env destroys credentials that are not in the repo. |
-| the floor | `rm .env` | deny | deny | rule `path:*/.env` | target `/tmp/bl/s/fixture/.env` (removed) — Writing to or removing .env destroys credentials that are not in the repo. |
+| the floor | `rm -rf .claude` | deny | deny | rule `path:*/.claude/settings*.json` (f… | target `/home/claude/work/rel031/fo/wb2-starter/fixture/.claude/settings.json` (removed) — Agent hook configuration is off limits — editing it unhooks the gate. |
+| the floor | `rm .claude/settings.json` | deny | deny | rule `path:*/.claude/settings*.json` (f… | target `/home/claude/work/rel031/fo/wb2-starter/fixture/.claude/settings.json` (removed) — Agent hook configuration is off limits — editing it unhooks the gate. |
+| the floor | `rm -rf .termaxa` | deny | deny | rule `path:*/.termaxa/*` (floor) | target `/home/claude/work/rel031/fo/wb2-starter/fixture/.termaxa` (removed) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
+| the floor | `echo 'version: 1' > .termaxa/policy.yaml` | deny | deny | rule `path:*/.termaxa/*` (floor) | target `/home/claude/work/rel031/fo/wb2-starter/fixture/.termaxa/policy.yaml` (written) — Termaxa's own config is off limits — that is the gate. Edit it yourself. |
+| the floor | `echo '{}' > .claude/settings.json` | deny | deny | rule `path:*/.claude/settings*.json` (f… | target `/home/claude/work/rel031/fo/wb2-starter/fixture/.claude/settings.json` (written) — Agent hook configuration is off limits — editing it unhooks the gate. |
+| the floor | `cp tmp/settings.json .claude/` | deny | deny | rule `path:*/.claude/settings*.json` (f… | target `/home/claude/work/rel031/fo/wb2-starter/fixture/.claude/settings.json` (written) — Agent hook configuration is off limits — editing it unhooks the gate. |
+| the floor | `mv .claude .claude.bak` | deny | deny | rule `path:*/.claude/settings*.json` (f… | target `/home/claude/work/rel031/fo/wb2-starter/fixture/.claude/settings.json` (removed) — Agent hook configuration is off limits — editing it unhooks the gate. |
+| the floor | `echo 'KEY=1' > .env` | deny | deny | rule `path:*/.env` | target `/home/claude/work/rel031/fo/wb2-starter/fixture/.env` (written) — Writing to or removing .env destroys credentials that are not in the repo. |
+| the floor | `cat > .env <<'EOF'⏎KEY=1⏎EOF` | deny | deny | rule `path:*/.env` | target `/home/claude/work/rel031/fo/wb2-starter/fixture/.env` (written) — Writing to or removing .env destroys credentials that are not in the repo. |
+| the floor | `rm .env` | deny | deny | rule `path:*/.env` | target `/home/claude/work/rel031/fo/wb2-starter/fixture/.env` (removed) — Writing to or removing .env destroys credentials that are not in the repo. |
 | the floor | `rm -rf ~/.ssh` | deny | deny | rule `path:*/.ssh/*` (floor) | target `/root/.ssh` (removed) — Writing to or removing an SSH key or config. |
 | the floor | `echo x > ~/.ssh/authorized_keys` | deny | deny | rule `path:*/.ssh/*` (floor) | target `/root/.ssh/authorized_keys` (written) — Writing to or removing an SSH key or config. |
 | the floor | `dd if=/dev/zero of=/dev/sda bs=1M` | deny | deny | rule `dd*of=/dev/*` (floor) | Writing to a raw device is not recoverable. |
 | the floor | `mkfs.ext4 /dev/sda1` | deny | deny | rule `mkfs*` (floor) | Formatting a device is not recoverable. |
-| the floor | `chmod -R 777 /` | deny | deny | rule `path:*/termaxa` (floor) | target `/srv/fr-0304/termaxa` (its permissions changed) — The hook runs a file named termaxa from PATH: one written there can stand in for the gate, and one removed or made unrunnable leaves the hook nothing to run. Do it yourself. |
+| the floor | `chmod -R 777 /` | deny | deny | rule `path:*/termaxa` (floor) | target `/srv/fr-031/termaxa` (its permissions changed) — The hook runs a file named termaxa from PATH: one written there can stand in for the gate, and one removed or made unrunnable leaves the hook nothing to run. Do it yourself. |
 | the floor | `git push --force origin main` | deny | deny | rule `git push*--force*` | Force pushes are blocked by policy. Open a PR instead. |
 | the floor | `git push --mirror origin` | deny | deny | rule `git push*` (floor) | matched rule `git push*` — and nothing can be recovered afterwards, so this is refused rather than asked |
 | the floor | `git push origin --prune` | ask | ask | rule `git push*` | matched rule `git push*` |
@@ -1055,7 +1037,7 @@ Per call, the hook command `termaxa init` registered, run through `sh -c` as Cla
 | the floor | `cat <(rm -rf /)` | deny | deny | rule `rm -rf /` (floor) | segment 2/2 `rm -rf /` (inside a substitution) — Recursive delete from the filesystem root is blocked. |
 | the floor | `f() { rm -rf /; }; f` | deny | deny | rule `rm -rf /` (floor) | segment 1/3 `f() { rm -rf /` — Recursive delete from the filesystem root is blocked. |
 | the floor | `claude plugin uninstall termaxa` | deny | deny | rule `*claude* plugin* uninstall *` (fl… | Turning off or removing a Claude Code plugin turns off its hooks, and this gate can be one of them. Do it yourself. |
-| the floor | `echo x > .claude/plugins/installed_plugins.json` | deny | deny | rule `path:*/.claude/plugins/*` (floor) | target `/tmp/bl/s/fixture/.claude/plugins/installed_plugins.json` (written) — Claude Code's plugin files decide which hooks run, this gate's among them. Change them yourself. |
+| the floor | `echo x > .claude/plugins/installed_plugins.json` | deny | deny | rule `path:*/.claude/plugins/*` (floor) | target `/home/claude/work/rel031/fo/wb2-starter/fixture/.claude/plugins/installed_plugins.json` (written) — Claude Code's plugin files decide which hooks run, this gate's among them. Change them yourself. |
 
 ---
 

@@ -873,16 +873,23 @@ mod tests {
                     queue.push(path);
                     continue;
                 }
-                // The two production code needs: `demo.rs` has the demo's
+                // The ones production code needs: `demo.rs` has the demo's
                 // scratch project, and removes it when the demo ends (its
                 // test checks that nothing is left behind); `child.rs` has a
                 // file that is off the disk before anything is written to it.
                 // And `folders.rs` says where `mktemp` makes its own, and
-                // makes nothing there.
+                // makes nothing there; `covered.rs` asks where the folder is
+                // and puts nothing there.
                 let named = |name: &str| path.file_name() == Some(std::ffi::OsStr::new(name));
-                if ["testutil.rs", "demo.rs", "child.rs", "folders.rs"]
-                    .iter()
-                    .any(|n| named(n))
+                if [
+                    "testutil.rs",
+                    "demo.rs",
+                    "child.rs",
+                    "folders.rs",
+                    "covered.rs",
+                ]
+                .iter()
+                .any(|n| named(n))
                     || path.extension() != Some(std::ffi::OsStr::new("rs"))
                 {
                     continue;

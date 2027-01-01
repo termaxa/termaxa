@@ -2963,6 +2963,11 @@ git_keys: [
 # build did as well. It changes no verdict. What it costs and what it leaves
 # out is in docs/project-copy.md.
 # project_copy: true
+# The same copy, and no question from `default: ask` about a command that can
+# change nothing outside the project: the copy made in front of it has all of
+# that. Rules ask and refuse as before. What it takes to be sure of a command,
+# and what nobody is asked about any more, is in docs/project-copy.md.
+# ask_unless_copied: true
 "#;
 
 /// The starter policy as `init` writes it: enforcing by default, observing
@@ -3666,6 +3671,9 @@ pub fn accept(dir: &Path, hermes: bool) -> Result<i32> {
         let n = policy.git_keys.as_ref().map_or(0, Vec::len);
         println!("  git_keys   its own list, {n} keys");
     }
+    if let Some(words) = said_of_the_copy(&policy, hermes) {
+        println!("  copy       {words}");
+    }
 
     if crate::fingerprint::read_baseline(&paths.state_dir).is_some_and(|b| b.sha256 == hash) {
         println!(
@@ -3680,6 +3688,23 @@ pub fn accept(dir: &Path, hermes: bool) -> Result<i32> {
         crate::fingerprint::short(&hash)
     );
     Ok(0)
+}
+
+/// What a policy has the gate do with a copy of the project, where it has it
+/// make one: `ask_unless_copied` takes questions away, so whoever accepts a
+/// policy reads that it does.
+fn said_of_the_copy(policy: &crate::policy::Policy, hermes: bool) -> Option<&'static str> {
+    if !policy.copies_first() {
+        return None;
+    }
+    Some(if hermes {
+        "none: project_copy and ask_unless_copied are for a project's policy"
+    } else if policy.ask_unless_copied {
+        "the whole project, in front of commands, and no question about a command \
+         that can change nothing else (ask_unless_copied)"
+    } else {
+        "the whole project, in front of commands (project_copy)"
+    })
 }
 
 /// Hash the policy and store the baseline in the project's state dir.

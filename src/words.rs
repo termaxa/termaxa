@@ -108,6 +108,18 @@ pub struct Loose {
     pub case: bool,
 }
 
+/// What the shell takes a pattern for in the reading `line` is read in: as
+/// the line tells it, or with every option on (`shell::Reading::Loose`).
+pub fn told(line: &str) -> Loose {
+    if crate::shell::current_reading() == crate::shell::Reading::Loose {
+        return Loose {
+            dots: true,
+            case: true,
+        };
+    }
+    loosened(line)
+}
+
 /// The options `line` names, anywhere in it: a line that says `dotglob`
 /// is read with it on from its first word, which is more than the shell
 /// does and never less.

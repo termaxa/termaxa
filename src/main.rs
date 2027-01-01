@@ -7,7 +7,10 @@ mod claude;
 mod cmd;
 mod codex;
 mod context;
+#[cfg(test)]
+mod copied_tests;
 mod copilot;
+mod covered;
 mod delete;
 mod demo;
 mod doctor;
@@ -36,10 +39,12 @@ mod preview;
 mod project_copy;
 mod propose;
 mod protect;
+mod python;
 mod replay;
 mod report;
 mod resolve;
 mod runner;
+mod runs;
 mod scan;
 mod sed;
 mod setters;
@@ -433,14 +438,26 @@ fn dispatch(cli: Cli) -> Result<i32> {
             // command would run - the one surface where they legitimately
             // coincide.
             let cwd = std::env::current_dir().unwrap_or_default();
-            let ctx = resolve::EvalContext::at(cwd);
+            let ctx = match &resolved {
+                // The copy is of the project, wherever in it this is.
+                Some(p) if policy.ask_unless_copied => resolve::EvalContext {
+                    copied: true,
+                    ..resolve::EvalContext::from_paths(cwd, p)
+                },
+                _ => resolve::EvalContext::at(cwd),
+            };
             let until = std::time::Instant::now() + crate::words::LONGEST_LINE;
             let read = policy.judge_command_until(&cmd, &ctx, until);
             let base = read.decision.clone();
-            let signals = context::gather_with(&cmd, &|inner| {
-                policy.allows_explicitly_until(inner, &ctx, Some(until))
-            });
-            let (decision, escalated) = context::apply(base, &signals);
+            let (signals, on_the_copy) = policy.signals_of(&cmd, &ctx, until);
+            let (mut decision, escalated) = context::apply(base, &signals);
+            if decision.action == policy::Action::Allow && (read.on_the_copy || on_the_copy) {
+                decision.source = policy::DecisionSource::Copied;
+                decision.matched_rule = None;
+                decision.reason = "not asked about where the copy of the project made in front \
+                                   of it is whole"
+                    .to_string();
+            }
 
             let root = resolved.as_ref().and_then(|p| p.project_dir.parent());
             // The preview is generated BEFORE the decision is printed, because

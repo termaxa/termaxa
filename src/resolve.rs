@@ -80,6 +80,10 @@ pub struct EvalContext {
     /// it in its pipeline printed (`curl … | tar -xz`): an archive read
     /// from it holds whatever the server sends (`unpacked_for_rules`).
     pub downloaded: bool,
+    /// Whether the whole project is copied in front of the line, and the
+    /// policy asks nothing about what is in the copy (`ask_unless_copied`,
+    /// `covered`).
+    pub copied: bool,
     /// What the line has linked, copied or moved before this command
     /// (`placed_by`).
     pub placed: Vec<Placed>,
@@ -143,6 +147,7 @@ impl EvalContext {
             moved: false,
             git_env: Vec::new(),
             downloaded: false,
+            copied: false,
             placed: Vec::new(),
             unread_cd: false,
         }
@@ -161,6 +166,7 @@ impl EvalContext {
             moved: false,
             git_env: Vec::new(),
             downloaded: false,
+            copied: false,
             placed: Vec::new(),
             unread_cd: false,
         }
@@ -184,6 +190,7 @@ impl EvalContext {
             moved: false,
             git_env: Vec::new(),
             downloaded: false,
+            copied: false,
             placed: Vec::new(),
             unread_cd: false,
         }
@@ -729,6 +736,19 @@ pub fn overwritten(command: &str, ctx: &EvalContext) -> Vec<ResolvedTarget> {
             out.push(t);
         }
     }
+    out
+}
+
+/// The places this part of a line writes, removes or moves that its own words
+/// and its redirections name. `ctx` is where the line starts.
+pub fn changed_by(seg: &crate::shell::Segment, ctx: &EvalContext) -> Vec<ResolvedTarget> {
+    let named = targets_of(vec![seg.clone()], ctx);
+    let more = written_by_operand(seg, &ctx.for_operands(seg));
+    let mut out: Vec<ResolvedTarget> = named
+        .into_iter()
+        .filter(|t| t.role.is_destructive())
+        .collect();
+    out.extend(more);
     out
 }
 

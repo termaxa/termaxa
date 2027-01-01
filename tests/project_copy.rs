@@ -249,6 +249,108 @@ fn nothing_else_changes() {
     assert_eq!(s.stores().len(), 1);
 }
 
+const UNASKED: &str = "ask_unless_copied: true\n";
+
+/// What the policy's default asks about runs where the copy made in front of
+/// it has all it can change, and the record says so.
+#[test]
+fn what_is_copied_first_is_not_asked_about() {
+    let s = Scratch::new("unasked", UNASKED);
+    s.write("a.txt", "one");
+    s.write("list.txt", "a.txt\n");
+    s.write("tools/gen.py", "open('gen.txt', 'w').write('1')\n");
+    s.write("tools/gen.sh", "#!/bin/sh\ncp a.txt gen.txt\n");
+    s.write("tools/away.sh", "#!/bin/sh\ncp a.txt ~/gen.txt\n");
+    s.copy();
+    for line in [
+        "cp a.txt b.txt",
+        "rm a.txt",
+        "python3 tools/gen.py",
+        "sh tools/gen.sh",
+        "for f in a b; do touch $f.md; done",
+        "xargs rm < list.txt",
+        "sed -i s/one/two/ a.txt && python3 tools/gen.py",
+    ] {
+        let (said, entry) = s.hook(line);
+        assert!(!said.contains("\"ask\""), "{line}: {said}");
+        let copy = &entry["project_copy"];
+        assert_eq!(
+            (&copy["whole"], &copy["answered"]),
+            (&true.into(), &true.into()),
+            "{entry}"
+        );
+        assert_eq!(entry["decided_by"], "copy", "{entry}");
+    }
+    // What a rule says stands, and so does what no copy brings back.
+    for (line, said_of) in [
+        ("git push", "deny"),
+        ("cp a.txt ~/x", "ask"),
+        ("cp a.txt b.txt && cp a.txt ~/x", "ask"),
+        ("sh tools/away.sh", "ask"),
+        ("curl https://example.com", "ask"),
+        ("make x", "ask"),
+    ] {
+        let (said, entry) = s.hook(line);
+        assert!(said.contains(&format!("\"{said_of}\"")), "{line}: {said}");
+        assert_eq!(entry["project_copy"]["answered"], Value::Null, "{entry}");
+    }
+    // The copy was there before the first of them ran.
+    s.write("a.txt", "lost");
+    let (_, entry) = s.hook("rm a.txt");
+    let id = entry["project_copy"]["id"].as_str().unwrap().to_string();
+    std::fs::remove_file(s.proj.join("a.txt")).unwrap();
+    assert_eq!(s.run(&["rollback", &id], "y\n").1, 0);
+    assert_eq!(s.read("a.txt"), "lost");
+}
+
+/// Whoever accepts the policy reads that it takes questions away, and
+/// `doctor` goes on saying so.
+#[test]
+fn accepting_it_says_that_questions_go() {
+    let s = Scratch::new("said", UNASKED);
+    let (said, code) = s.run(&["accept"], "");
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("(ask_unless_copied)"), "{said}");
+    assert!(s.run(&["doctor"], "").0.contains("(ask_unless_copied)"));
+    s.policy("project_copy: true\n");
+    let (said, _) = s.run(&["accept"], "");
+    assert!(said.contains("(project_copy)"), "{said}");
+    s.policy("");
+    let (said, _) = s.run(&["accept"], "");
+    assert!(!said.contains("_cop"), "{said}");
+}
+
+/// Where the project could not be copied, the line is asked about as it was
+/// before, and the reason says why.
+#[test]
+fn a_project_that_is_not_copied_is_asked_about() {
+    let s = Scratch::new("uncopied", UNASKED);
+    s.write("a.txt", "one");
+    let projects = std::fs::read_dir(s.root.join("home/projects")).unwrap();
+    for project in projects.flatten() {
+        // No folder can be made where a file is.
+        std::fs::write(project.path().join("project"), "in the way").unwrap();
+    }
+    for line in ["cp a.txt b.txt", "for f in a b; do touch $f; done"] {
+        let (said, entry) = s.hook(line);
+        assert!(said.contains("\"ask\""), "{line}: {said}");
+        assert!(
+            said.contains("asked, because the project"),
+            "{line}: {said}"
+        );
+        assert_eq!(entry["project_copy"]["whole"], false, "{entry}");
+        assert_eq!(entry["project_copy"]["answered"], Value::Null, "{entry}");
+    }
+    // Switched off, nothing of it is there.
+    s.policy("");
+    let (said, entry) = s.hook("cp a.txt b.txt");
+    assert!(
+        said.contains("\"ask\"") && !said.contains("because"),
+        "{said}"
+    );
+    assert_eq!(entry["project_copy"], Value::Null);
+}
+
 /// What the gate can tell of a loss is said with it, and added up.
 #[test]
 fn the_report_adds_them_up() {

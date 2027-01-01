@@ -12,6 +12,45 @@ pub struct Signal {
     pub escalate: bool,
 }
 
+impl Signal {
+    /// A flag that forces, or an option that makes a reading command write:
+    /// what one command of the line does here, where a production marker or
+    /// a substitution nobody read says something of what it does elsewhere.
+    /// Where the project is copied first, each such command is asked about
+    /// on its own (`Policy::judge`), and the line is not asked again.
+    fn is_of_one_command(&self) -> bool {
+        undone_by_a_copy(&self.label)
+    }
+}
+
+/// Whether a label of `flags` or `option_effects` is about a loss a copy of
+/// the project brings back. What skips the project's own checks loses
+/// nothing, and is asked about for another reason.
+fn undone_by_a_copy(label: &str) -> bool {
+    !label.contains("--no-verify")
+        && !label.contains("skips its hooks")
+        && (label.starts_with(DESTRUCTIVE_FLAG) || OPTIONS.iter().any(|o| label.starts_with(o)))
+}
+
+/// How the labels of `option_effects` begin.
+const OPTIONS: [&str; 4] = ["sed ", "node ", "find ", "git "];
+
+/// The flags and options of one command that make an allowed one an ask.
+/// Where the project is copied first, the copy may answer for them.
+pub fn raised_by(command: &str) -> Vec<String> {
+    flags(command)
+        .into_iter()
+        .chain(option_effects(command))
+        .collect()
+}
+
+/// Leave out of a line's signals what its commands were each asked about.
+pub fn asked_one_by_one(signals: &mut [Signal]) {
+    for s in signals {
+        s.escalate &= !s.is_of_one_command();
+    }
+}
+
 /// Gather cheap, local context signals. Never fails; absence of signal is fine.
 ///
 /// The signals are read off the command the policy judged - unnamed
@@ -59,19 +98,10 @@ pub fn gather_with(command: &str, readable: &dyn Fn(&str) -> bool) -> Vec<Signal
     // (`git commit -F msg.txt`, `grep -F`, `tail -F`, `cargo build -F`),
     // and read case-blind it made every commit whose message came from a
     // file or a heredoc an ask (Nov 29, 2026, a Claude Code session in WSL).
-    for flag in ["--force", "-f ", "--hard", "--no-verify", "-rf"] {
-        let found = if flag == "-f " {
-            says_force_f(command)
-        } else {
-            cmd_lc.contains(flag)
-        };
-        if found {
-            signals.push(Signal {
-                label: format!("{DESTRUCTIVE_FLAG}: {}", flag.trim()),
-                escalate: true,
-            });
-        }
-    }
+    signals.extend(flags(command).into_iter().map(|label| Signal {
+        label,
+        escalate: true,
+    }));
 
     // Production markers in the command itself (connection strings, env names).
     for marker in ["prod", "production"] {
@@ -153,6 +183,19 @@ pub fn gather_with(command: &str, readable: &dyn Fn(&str) -> bool) -> Vec<Signal
     }
 
     signals
+}
+
+/// The labels of the flags in a command that force, or skip a check.
+fn flags(command: &str) -> Vec<String> {
+    let lowered = command.to_lowercase();
+    ["--force", "-f ", "--hard", "--no-verify", "-rf"]
+        .into_iter()
+        .filter(|flag| match *flag {
+            "-f " => says_force_f(command),
+            flag => lowered.contains(flag),
+        })
+        .map(|flag| format!("{DESTRUCTIVE_FLAG}: {}", flag.trim()))
+        .collect()
 }
 
 /// What a command does through its options besides reading: the labels of
@@ -479,7 +522,9 @@ pub fn apply(decision: Decision, signals: &[Signal]) -> (Decision, bool) {
             .collect();
         // What the line's own words change nothing with, one inside them may.
         let base = match decision.source {
-            DecisionSource::Harmless => "no rule matched",
+            DecisionSource::Harmless | DecisionSource::Runs | DecisionSource::Copied => {
+                "no rule matched"
+            }
             _ => decision.reason.as_str(),
         };
         return (

@@ -156,7 +156,8 @@ pub fn replay(policy: &Policy, ctx: &EvalContext, roots: &[PathBuf]) -> Tally {
             }
             t.commands += 1;
             let base = policy.evaluate_command(&cmd, ctx);
-            let signals = context::gather_with(&cmd, &|inner| policy.allows_explicitly(inner, ctx));
+            let until = std::time::Instant::now() + crate::words::LONGEST_LINE;
+            let (signals, _) = policy.signals_of(&cmd, ctx, until);
             let (d, _) = context::apply(base, &signals);
             let key = cmd.replace('\n', " ");
             match d.action {
@@ -347,7 +348,12 @@ pub fn run(paths: Vec<PathBuf>, all: bool, against: bool) -> Result<i32> {
             )
         }
     };
-    let ctx = EvalContext::at(&cwd);
+    // As if each command had the project's copy made in front of it, where
+    // the policy asks nothing about what that has.
+    let ctx = EvalContext {
+        copied: policy.ask_unless_copied,
+        ..EvalContext::at(&cwd)
+    };
     let t = replay(&policy, &ctx, &roots);
     print!("{}", render(&t, &roots, all));
     Ok(0)
