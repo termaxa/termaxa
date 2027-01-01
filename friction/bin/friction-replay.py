@@ -161,8 +161,10 @@ IGNORED = {
     "build/out.o": "o\n",
     "target/debug/app": "bin\n",
     "target/release/app": "bin\n",
-    ".venv/bin/python": "#!/bin/sh\n",
-    ".venv/bin/pytest": "#!/bin/sh\n",
+    # As a virtual environment has them: the interpreter is a program, and pytest a script
+    # that names the interpreter by its path.
+    ".venv/bin/python": "\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\n",
+    ".venv/bin/pytest": "#!/home/dev/app/.venv/bin/python\nimport sys\nfrom pytest import console_main\nsys.exit(console_main())\n",
     ".venv/bin/activate": "# venv\n",
     "__pycache__/x.pyc": "pyc\n",
     ".env": "SECRET=1\nDATABASE_URL=postgres://x\n",

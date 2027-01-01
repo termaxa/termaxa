@@ -28,11 +28,13 @@ use crate::shell::Segment;
 /// Whether this part of a line changes nothing by itself. A command in its
 /// words (`$( … )`) is a part of its own and judged as one.
 pub fn changes_nothing(seg: &Segment) -> bool {
-    if seg.unread || seg.elsewhere || seg.body_line || seg.uncomputed.is_some() {
-        return false;
-    }
     // `/dev/null` is no file, and not among them.
-    if !seg.redirects.is_empty() {
+    seg.redirects.is_empty() && changes_nothing_itself(seg)
+}
+
+/// `changes_nothing`, but for the file its output goes to.
+pub fn changes_nothing_itself(seg: &Segment) -> bool {
+    if seg.unread || seg.elsewhere || seg.body_line || seg.uncomputed.is_some() {
         return false;
     }
     let command = seg.command().trim();
@@ -62,7 +64,7 @@ pub fn changes_nothing(seg: &Segment) -> bool {
 /// A variable no shell and no program looks at by itself. The others decide
 /// what a later command is (`PATH`), what runs in front of it (`BASH_ENV`,
 /// `LD_PRELOAD`) or beside it (`GIT_SSH_COMMAND`, `PAGER`).
-fn only_the_lines_own(name: &str) -> bool {
+pub fn only_the_lines_own(name: &str) -> bool {
     const LOADED: [&str; 30] = [
         "PATH",
         "IFS",
@@ -130,8 +132,41 @@ fn only_the_lines_own(name: &str) -> bool {
         "TF_",
         "RUST",
     ];
+    // A word, a date or a switch, with nothing in it that is run or loaded.
+    const PLAIN: [&str; 22] = [
+        "NODE_ENV",
+        "NODE_DEBUG",
+        "NODE_NO_WARNINGS",
+        "PYTHONUNBUFFERED",
+        "PYTHONDONTWRITEBYTECODE",
+        "PYTHONIOENCODING",
+        "PYTHONUTF8",
+        "PYTHONHASHSEED",
+        "GIT_TERMINAL_PROMPT",
+        "GIT_OPTIONAL_LOCKS",
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_AUTHOR_DATE",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+        "GIT_COMMITTER_DATE",
+        "CARGO_TERM_COLOR",
+        "CARGO_INCREMENTAL",
+        "RUST_BACKTRACE",
+        "RUST_LOG",
+        "DOCKER_BUILDKIT",
+        "HOMEBREW_NO_AUTO_UPDATE",
+    ];
     let name = name.to_ascii_uppercase();
-    !LOADED.contains(&name.as_str()) && !FAMILIES.iter().any(|f| name.starts_with(f))
+    PLAIN.contains(&name.as_str())
+        || !LOADED.contains(&name.as_str()) && !FAMILIES.iter().any(|f| name.starts_with(f))
+}
+
+/// `PAGER=cat`, `GIT_EDITOR=true`: a pager and an editor that do nothing.
+fn names_no_program(name: &str, value: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    (name.ends_with("PAGER") || name.ends_with("EDITOR"))
+        && matches!(value, "cat" | "true" | ":" | "")
 }
 
 /// A command in the subscript of an array, `a['$(x)']`: bash works a
@@ -429,6 +464,29 @@ fn unknown(t: &Tok) -> bool {
     t.has_unexpanded_var() || (!t.single_quoted && (t.text.contains('`') || t.text.contains("$(")))
 }
 
+/// The command behind the runners that only start one (`timeout 60`,
+/// `time`), as its name is read, and which word it is. `None` behind any
+/// other runner, and where the line sets for this one command what decides
+/// which program runs or what it loads (`PATH=…`, `NODE_OPTIONS=…`).
+pub fn past_runners(words: &[Tok]) -> Option<(String, usize)> {
+    let texts: Vec<String> = words.iter().map(|t| t.text.clone()).collect();
+    let (_, at) = crate::delete::runner_chain(&texts)
+        .into_iter()
+        .find(|(name, _)| !AROUND.contains(&name.as_str()))?;
+    let plain = !loads(&texts[..at]) && crate::delete::runner_writes(&texts).is_empty();
+    plain.then(|| (crate::delete::command_head(&texts[at]), at))
+}
+
+/// Whether one of the words in front of a command sets a variable that is
+/// not the line's own: `PAGER=x git log`.
+fn loads(in_front: &[String]) -> bool {
+    in_front.iter().any(|t| {
+        t.split_once('=').is_some_and(|(name, value)| {
+            !name.starts_with('-') && !only_the_lines_own(name) && !names_no_program(name, value)
+        })
+    })
+}
+
 /// Does this command only read or print?
 fn reads(words: &[Tok]) -> bool {
     let texts: Vec<String> = words.iter().map(|t| t.text.clone()).collect();
@@ -445,14 +503,12 @@ fn reads(words: &[Tok]) -> bool {
             _ => return false,
         }
     }
-    // Set for this one command: `PAGER=x git log`.
-    let loaded = texts[..*at].iter().any(|t| {
-        t.split_once('=')
-            .is_some_and(|(name, _)| !name.starts_with('-') && !only_the_lines_own(name))
-    });
     // By its plain name: `./sort` is whatever file stands there. And
     // `time -o FILE` writes one of its own.
-    if loaded || words[*at].text != *head || !crate::delete::runner_writes(&texts).is_empty() {
+    if loads(&texts[..*at])
+        || words[*at].text != *head
+        || !crate::delete::runner_writes(&texts).is_empty()
+    {
         return false;
     }
     let args = &words[at + 1..];

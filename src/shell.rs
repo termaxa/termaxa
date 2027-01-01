@@ -74,7 +74,7 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
     // newline (see the newline arm).
     let mut pending: Vec<PendingHeredoc> = Vec::new();
     // What a segment reads on its standard input, by the segment's index.
-    let mut fed: Vec<(usize, Stdin)> = Vec::new();
+    let mut fed: Vec<(usize, Stdin, bool)> = Vec::new();
 
     while i < chars.len() {
         let c = chars[i];
@@ -447,7 +447,9 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
                     let heredocs = std::mem::take(&mut pending);
                     let (bodies, end) = heredoc_bodies(&chars, i + 1, &heredocs, true);
                     for (h, &(from, to)) in heredocs.iter().zip(&bodies) {
-                        fed.push((h.owner, Stdin::Text(h.text(&chars[from..to]))));
+                        let text = h.text(&chars[from..to]);
+                        let exact = h.literal || !text.contains(['$', '`']);
+                        fed.push((h.owner, Stdin::Text(text), exact));
                     }
                     let data = bodies_as_data
                         && end == heredoc_bodies(&chars, i + 1, &heredocs, false).1
@@ -565,12 +567,14 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
                         let words = crate::pg::shell_tokens(&raw);
                         if let Some(word) = words.into_iter().next() {
                             let here_string = chars.get(i + 1) == Some(&'<');
+                            let exact = !word.contains(['$', '`']);
                             fed.push((
                                 segments.len(),
                                 match here_string {
                                     true => Stdin::Text(word),
                                     false => Stdin::File(word),
                                 },
+                                exact,
                             ));
                         }
                     }
@@ -601,9 +605,10 @@ fn split_with(s: &str, bodies_as_data: bool) -> Vec<Segment> {
         &mut cur_spans,
         Joiner::End,
     );
-    for (owner, stdin) in fed {
+    for (owner, stdin, exact) in fed {
         if let Some(segment) = segments.get_mut(owner) {
             segment.stdin = Some(stdin);
+            segment.stdin_exact = exact;
         }
     }
     // A body stepped over stays data only on a line that does nothing else
@@ -2697,6 +2702,12 @@ fn expand_into(
     let mut control_depth = 0usize;
     // The loops open here whose turns are read one behind another.
     let mut loops: Vec<Loop> = Vec::new();
+    // The variable of each loop open here, where it is never empty
+    // (`params::never_empty`), and what it holds in the body
+    // (`params::in_the_body`).
+    let mut loop_names: Vec<Option<(String, String)>> = Vec::new();
+    // With another `IFS` a word the shell cuts out of a value can be empty.
+    let splits_otherwise = segments.iter().any(|s| s.text.contains("IFS"));
     // What the line gave a name word for word (`params::texts`).
     let mut texts: Vec<(String, String)> = Vec::new();
     let mut prev: Option<Joiner> = None;
@@ -2957,6 +2968,7 @@ fn expand_into(
         };
         if keyword_only || stands[i] == Stands::Pattern {
             seg.keyword = true;
+            seg.arm |= stands[i] == Stands::Pattern;
         }
         // `!` in front of a command changes its status and nothing about
         // whether it runs: `! { cd .claude && …; }` runs the `cd`. Until
@@ -2983,6 +2995,14 @@ fn expand_into(
         if let Some(CdEffect::To(path) | CdEffect::Pushed(path)) = &cd {
             let at = read.start.as_ref().and_then(|start| here.places(start).0);
             cd = crate::folders::sent(path, &own_words, &bindings, &unread, at.as_deref()).or(cd);
+        }
+        // The variable of a loop that opens here has a value in its body.
+        let looped = (reading == Reading::Unset && !splits_otherwise)
+            .then(|| crate::params::never_empty(&own_words))
+            .flatten()
+            .map(|name| (name, crate::params::in_the_body(&own_words)));
+        for n in (0..flow.opens[k]).rev() {
+            loop_names.push(looped.clone().filter(|_| n == 0));
         }
         control_depth = control_depth.saturating_sub(flow.closes[k]);
         // An assignment under a condition or in a loop body (`then X=…`,
@@ -3160,6 +3180,21 @@ fn expand_into(
         }
         if own {
             exported.extend(crate::params::exported(&own_words));
+        }
+        if let Some((name, value)) = looped {
+            // And to the shell a `$( … )` in its header closes to.
+            let around = binding_scopes.len().saturating_sub(pp.within);
+            for names in std::iter::once(&mut bindings).chain(&mut binding_scopes[around..]) {
+                names.retain(|(n, _)| *n != name);
+                names.push((name.clone(), value.clone()));
+            }
+        }
+        // Past the loop that value is gone: the name is one nobody set,
+        // unless the body gave it a value of its own.
+        for _ in 0..flow.closes[k] {
+            if let Some((name, value)) = loop_names.pop().flatten() {
+                bindings.retain(|(n, v)| *n != name || *v != value);
+            }
         }
         // What a function declares is its own, and the caller's name of the
         // same spelling holds what it held.
@@ -3396,6 +3431,10 @@ fn expand_into(
                 read,
                 reading,
             );
+            let handed = out[at].handed || !hands_it_as_it_is(&out[at]);
+            for inner in &mut out[at + 1..] {
+                inner.handed |= handed;
+            }
             // An `eval` runs in this shell, so a `cd` inside it moves it.
             if same_shell && own_shell && after != here {
                 moves_to = Some(after);
@@ -4560,6 +4599,7 @@ fn strip_control_keywords(seg: &mut Segment, stands: Stands) -> (bool, bool) {
         }));
     let behind = seg.text[front.end..].trim();
     if behind.is_empty() {
+        seg.arm = matches!(front.steps.last(), Some(Step::Arm(_)));
         return (true, false);
     }
     // `command` is `text` without its redirections; the keywords and the
@@ -6947,6 +6987,14 @@ pub struct Segment {
     /// comment alone on its line (`# list the files`) runs nothing either
     /// and is marked the same way; until Oct 2026 it was an unmatched ask.
     pub keyword: bool,
+    /// The pattern of a `case` arm and nothing else (`*)` alone on its line):
+    /// the shell compares it with a word, and opens it into no names.
+    pub arm: bool,
+    /// A command in a string that something else than a plain shell hands
+    /// on: with names of its own in it (`xargs -I{} sh -c 'rm {}'`), as
+    /// somebody else (`sudo sh -c`), or to a shell that is not this one's
+    /// kind (`cmd /c`). What its words say is not all of what runs.
+    pub handed: bool,
     /// True when this segment feeds a heredoc with a quoted delimiter to
     /// `cat` or `tee` (`cat > src/app/page.tsx <<'EOF' … EOF`). The body is
     /// the file's contents, so the split steps over it and the segment is
@@ -7065,6 +7113,10 @@ pub struct Segment {
     pub upstream: Vec<String>,
     /// What this segment reads on its standard input, where the line says.
     pub stdin: Option<Stdin>,
+    /// Whether `stdin` is what the command reads to the letter: the shell
+    /// expands nothing in it, a heredoc's word being quoted or nothing in
+    /// the body asking for it.
+    pub stdin_exact: bool,
     /// The control keywords taken off the front of this segment, in order:
     /// `do` for `do rm $f`, `while` for `while read f`. What opens a loop
     /// and what runs in it are read from them (`names::fed_segments`).
@@ -7494,6 +7546,8 @@ fn flush(
             // A segment that starts with a comment is all comment: the `#`
             // starts a word, and the comment runs to the end of the line.
             keyword: t.starts_with('#'),
+            arm: false,
+            handed: false,
             unreached: false,
             literal_body: false,
             body_line: false,
@@ -7510,6 +7564,7 @@ fn flush(
             joiner,
             upstream: Vec::new(),
             stdin: None,
+            stdin_exact: false,
             leaders: Vec::new(),
             dir: RunDir::Start,
         });
@@ -7555,6 +7610,19 @@ pub(crate) fn segments_run_by(
         s.elsewhere |= parent.elsewhere;
     }
     out
+}
+
+/// Whether the string in `wrapper` is run by a shell of this kind, as this
+/// user and with what the line gives it: `bash -c`, `timeout 9 sh -c`,
+/// `eval`.
+fn hands_it_as_it_is(wrapper: &Segment) -> bool {
+    let words = crate::delete::tokenize_detailed(wrapper.command().trim());
+    crate::harmless::past_runners(&words).is_some_and(|(name, _)| {
+        matches!(
+            name.as_str(),
+            "bash" | "sh" | "dash" | "zsh" | "ksh" | "eval"
+        )
+    })
 }
 
 /// How a segment read out of another's words is labelled where a reason

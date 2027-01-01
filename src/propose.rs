@@ -1159,6 +1159,7 @@ mod tests {
             enforced: Some(decision == "allow"),
             floor: None,
             coverage: None,
+            project_copy: None,
             ts_ms: 0,
             ts: "2026-11-18T10:00:00Z".into(),
             source: "hook".into(),

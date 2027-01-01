@@ -608,6 +608,22 @@ pub struct Policy {
     /// all of them at once. Defaults: keep 50, days 30.
     #[serde(default, skip_serializing_if = "Retention::is_default")]
     pub retention: Retention,
+    /// Copy the whole project in front of every command that is let through
+    /// and does more than read (`project_copy`). It changes no verdict: the
+    /// copy is there for `termaxa rollback`, and the record of the command
+    /// says whether it was whole. Off unless the file turns it on.
+    /// `retention` holds for these copies too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub project_copy: bool,
+    /// Leave out the question the default asks about a command nobody
+    /// described, where the copy of the whole project has the answer: all
+    /// the command can change is in the project or in a folder for
+    /// temporary files (`covered`), and the copy made in front of it is
+    /// whole. It turns `project_copy` on. A rule that asks or denies
+    /// stands, and so does every other question. Off unless the file turns
+    /// it on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ask_unless_copied: bool,
     /// The keys of git's configuration an agent may set (decision #203):
     /// with `git config`, which writes a key every later git command reads,
     /// and for one command with `git -c`, `--config-env` or the
@@ -803,6 +819,13 @@ fn clip(text: &str, max: usize) -> String {
 /// `judged_by` knows one from another reading.
 const UNCOMPUTED: &str = "an expansion of a value the line assigns that Termaxa does not compute";
 
+thread_local! {
+    /// Whether the line being judged is a file's that a command runs
+    /// (`runs::Run::in_a_file`): every shell reads a file with its comments,
+    /// so what follows a `#` there is never words.
+    static IN_A_FILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Where a verdict came from.
 ///
 /// Carried rather than collapsed, for the same reason `ResolvedTarget` keeps
@@ -832,6 +855,13 @@ pub enum DecisionSource {
     /// A rule allows the command, and it writes to a place the gate cannot
     /// read (`ResolvedTarget::unread_start`), which no rule was asked about.
     Unplaced,
+    /// No rule names the command, and what it runs is written elsewhere, in
+    /// the project's `package.json` or in a file of shell lines, and is let
+    /// through line by line (`runs`).
+    Runs,
+    /// No rule names the command, and all it can change is in the copy of
+    /// the whole project made in front of it (`covered`).
+    Copied,
     /// The line holds a command the reading stopped short of
     /// (`Segment::unread`): nested deeper than it goes, or one of more
     /// substitutions than it takes from a line. Nothing judged that
@@ -855,7 +885,9 @@ impl DecisionSource {
             | DecisionSource::Rebuilt
             | DecisionSource::Harmless
             | DecisionSource::Unplaced
+            | DecisionSource::Runs
             | DecisionSource::Unread => "context",
+            DecisionSource::Copied => "copy",
         }
     }
 }
@@ -941,6 +973,10 @@ pub struct Judged {
     /// file.txt` named `my\` and `file.txt`, neither of them there, and
     /// deleted `my file.txt` with no copy and nothing said.
     read_by: Vec<(crate::shell::Reading, String)>,
+    /// Whether a question about the line has no other answer than the copy
+    /// of the project made in front of it (`covered`): where that copy is
+    /// not whole, the question stands.
+    pub on_the_copy: bool,
 }
 
 /// One spelling of a line, or of a segment of it: one a rule refuses, or
@@ -1114,6 +1150,26 @@ struct Aside {
     /// Whether an allow for the command being judged leaves open where it
     /// writes, which those readings are still to be asked.
     left_open: bool,
+    /// Whether the default's question about a part of the line was answered
+    /// by what the part runs (`runs`) or by the copy of the project
+    /// (`covered`): every reading of the line must then have the answer.
+    answered: bool,
+    /// Whether the copy was needed for one of them.
+    copied: bool,
+    /// What came of the lines the line's commands run, each judged once.
+    ran: std::collections::HashMap<crate::runs::Run, Ran>,
+}
+
+/// What came of a line a command runs that is written elsewhere
+/// (`Policy::ran`).
+#[derive(Clone)]
+enum Ran {
+    /// It is let through, on the copy of the project or without it.
+    Passes { on_the_copy: bool },
+    /// A person would be asked about it, and why, where that is known.
+    Asks(Option<String>),
+    /// The floor refuses it.
+    Refused(Decision),
 }
 
 type Passed = (crate::shell::Segment, Vec<(String, String)>, bool);
@@ -1410,31 +1466,48 @@ impl Policy {
     /// about here in its turn, and a deny among them is the line's verdict
     /// already (`evaluate_command`). Judging them again under every level
     /// that holds them cost a nested line the square of its depth.
+    #[cfg(test)]
     pub fn allows_explicitly(&self, inner: &str, ctx: &crate::resolve::EvalContext) -> bool {
         self.allows_explicitly_until(inner, ctx, None)
     }
 
     /// `allows_explicitly`, with the words opened by `until`, the end the
     /// verdict on the whole line was given (`judge_command_until`).
+    #[cfg(test)]
     pub fn allows_explicitly_until(
         &self,
         inner: &str,
         ctx: &crate::resolve::EvalContext,
         until: Option<Instant>,
     ) -> bool {
+        self.lets_through(inner, ctx, until).is_some()
+    }
+
+    /// `allows_explicitly_until`, and whether it takes the copy of the
+    /// project for that.
+    pub fn lets_through(
+        &self,
+        inner: &str,
+        ctx: &crate::resolve::EvalContext,
+        until: Option<Instant>,
+    ) -> Option<bool> {
         if inner.trim().is_empty() {
-            return false;
+            return None;
         }
         let mut aside = Aside {
             until,
             ..Aside::default()
         };
         let d = self.judge(inner, ctx, false, &mut aside);
-        d.action == Action::Allow
+        (d.action == Action::Allow
             && matches!(
                 d.source,
-                DecisionSource::ExplicitRule | DecisionSource::Harmless
-            )
+                DecisionSource::ExplicitRule
+                    | DecisionSource::Harmless
+                    | DecisionSource::Runs
+                    | DecisionSource::Copied
+            ))
+        .then_some(aside.copied)
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -2017,6 +2090,11 @@ impl Policy {
         None
     }
 
+    /// Whether the project is copied in front of a command.
+    pub fn copies_first(&self) -> bool {
+        self.project_copy || self.ask_unless_copied
+    }
+
     /// Whether a decision is a deny by a rule on the floor.
     fn held_by_floor(&self, d: &Decision) -> bool {
         d.action == Action::Deny
@@ -2132,6 +2210,7 @@ impl Policy {
                 before: Vec::new(),
                 after: Vec::new(),
                 read_by: Vec::new(),
+                on_the_copy: false,
             };
         }
         let mut judged = self.judged_as_read(command, ctx, shells, until);
@@ -2204,6 +2283,7 @@ impl Policy {
                 })
                 .cloned()
                 .collect(),
+            on_the_copy: aside.copied,
         };
         // Nothing outranks a deny every mode holds.
         if self.held_by_floor(&judged.decision) || judged.decision.held_in_every_mode() {
@@ -2243,6 +2323,18 @@ impl Policy {
             // And so is what a rule allows on one of the ways through the
             // line, with nothing said of where it writes there.
             let unplaced = d.source == DecisionSource::Unplaced;
+            // A question that has its answer in what a command runs, or in
+            // where it writes, has it only where every reading gives it:
+            // `X=lint; [ -n "$CI" ] && X=deploy; npm run $X` runs either.
+            judged.on_the_copy |= aside.copied;
+            if aside.answered && d.action == Action::Ask && judged.decision.action == Action::Allow
+            {
+                judged.decision = Decision {
+                    reason: format!("{} ({})", d.reason, reading.as_read()),
+                    ..d
+                };
+                continue;
+            }
             if !uncomputed && !unplaced && !d.counts_in_any_reading() {
                 continue;
             }
@@ -2277,14 +2369,7 @@ impl Policy {
         aside: &mut Aside,
     ) -> Decision {
         let mut segments = ctx.split(command);
-        aside.loose = if crate::shell::current_reading() == crate::shell::Reading::Loose {
-            crate::words::Loose {
-                dots: true,
-                case: true,
-            }
-        } else {
-            crate::words::loosened(command)
-        };
+        aside.loose = crate::words::told(command);
         // A command the reading stopped short of was judged by nothing:
         // not by a rule, not by the floor. The line is refused whatever the
         // rest of it earned, in observe mode too
@@ -2370,13 +2455,6 @@ impl Policy {
                     decides(&self.evaluate_segment(s, &ctx.for_segment(s), aside))
                 }
             });
-        // The policy's default asks about a command nobody described. One
-        // that changes nothing has no question in it (`harmless`).
-        let nothing_to_ask = |d: &Decision, seg: &crate::shell::Segment| {
-            d.action == Action::Ask
-                && d.source == DecisionSource::Default
-                && crate::harmless::changes_nothing(seg)
-        };
         // A reading of one way leaves out what does not run on it, and the
         // line as typed is no part of it.
         let partial = matches!(
@@ -2394,11 +2472,26 @@ impl Policy {
                 return self.evaluate_segment(seg, &ctx.for_segment(seg), aside);
             }
             let d = self.evaluate_segment(command, ctx, aside);
-            let alone = segments.iter().find(|s| !s.inside);
-            if alone.is_some_and(|seg| nothing_to_ask(&d, seg)) {
-                return harmless();
-            }
-            return d;
+            let Some(i) = segments.iter().position(|s| !s.inside) else {
+                return d;
+            };
+            let here = ctx.for_segment(&segments[i]);
+            let at = crate::runs::At {
+                seg: &segments[i],
+                ctx: &here,
+                before: &[],
+                start: ctx,
+            };
+            // `xargs rm < list.txt`, with the names in the list.
+            let unnamed = d.action != Action::Allow && d.matched_rule.is_none();
+            let d = match (unnamed && segments[i].contains("xargs"))
+                .then(|| crate::names::each_value(&segments, ctx))
+                .and_then(|mut each| each.remove(&i))
+            {
+                Some(lines) => self.with_each_value(&lines, &d, i, &segments, &here, ctx, aside),
+                None => d,
+            };
+            return self.without_its_question(d, &at, aside);
         }
         let total = segments.len();
         let mut worst: Option<(usize, Decision)> = None;
@@ -2414,8 +2507,11 @@ impl Policy {
         // Whether a network fetch earlier in the pipeline feeds a segment.
         let mut downloaded = false;
         // Whether a part of the line was passed over because it changes
-        // nothing, which is the line's verdict where nothing else has one.
+        // nothing, which is the line's verdict where nothing else has one,
+        // and the answer to a question about one that does.
         let mut only_harmless = false;
+        let mut answered: Option<Decision> = None;
+        let each = std::cell::OnceCell::new();
         let way = crate::shell::current_reading().is_a_way();
         let once = made.is_empty()
             && (way || crate::shell::current_reading() == crate::shell::Reading::Typed);
@@ -2492,10 +2588,25 @@ impl Policy {
             }
             // Judged where it runs: `cd .termaxa && echo x > policy.yaml`
             // writes `.termaxa/policy.yaml`, and the path rule on the gate's
-            // own files has to see that path, not `./policy.yaml`.
+            // own files has to see that path, not `./policy.yaml`. The `*)`
+            // of a `case` is not opened: until 0.31.0 one alone on its line
+            // was read as every name in the folder, `.termaxa` among them,
+            // and refused.
             aside.left_open = false;
-            let d = self.evaluate_segment(seg, &seg_ctx, aside);
+            let d = match seg.arm {
+                true => self.evaluate_with(seg, &seg_ctx, aside),
+                false => self.evaluate_segment(seg, &seg_ctx, aside),
+            };
             let d = self.made_bare_refusal(&made, i, seg, ctx, d);
+            // In the body of a loop: with each value its variable takes,
+            // where all of them are known, and not with a name nobody knows.
+            let lines = (d.action != Action::Allow && d.matched_rule.is_none())
+                .then(|| each.get_or_init(|| crate::names::each_value(&segments, ctx)))
+                .and_then(|each| each.get(&i));
+            let d = match lines {
+                Some(lines) => self.with_each_value(lines, &d, i, &segments, &seg_ctx, ctx, aside),
+                None => d,
+            };
             let open = std::mem::take(&mut aside.left_open) || d.source == DecisionSource::Unplaced;
             aside.passed.extend(known.filter(|_| !decides(&d) && !open));
             // A shell wrapper whose string was read is transparent unless a
@@ -2518,9 +2629,28 @@ impl Policy {
                 only_harmless |= seg.binds && crate::harmless::changes_nothing(seg);
                 continue;
             }
-            if nothing_to_ask(&d, seg) {
-                only_harmless = true;
-                continue;
+            let at = crate::runs::At {
+                seg,
+                ctx: &seg_ctx,
+                before: &segments[..i],
+                start: ctx,
+            };
+            let d = self.without_its_question(d, &at, aside);
+            if d.action == Action::Allow {
+                match d.source {
+                    DecisionSource::Harmless => {
+                        only_harmless = true;
+                        continue;
+                    }
+                    DecisionSource::Runs | DecisionSource::Copied => {
+                        let more = d.source == DecisionSource::Copied;
+                        if answered.is_none() || more {
+                            answered = Some(d);
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
             }
             let replace = match &worst {
                 None => true,
@@ -2556,6 +2686,9 @@ impl Policy {
             }
         }
         let Some((i, d)) = worst else {
+            if let Some(d) = answered {
+                return d;
+            }
             // Nor is there one where nothing runs on the way that is read.
             if only_harmless || partial {
                 return harmless();
@@ -2586,6 +2719,276 @@ impl Policy {
                 d.reason
             ),
         }
+    }
+
+    /// `d`, the verdict on one part of a line, without the question the
+    /// default asks about it where that has an answer:
+    ///
+    /// - the part changes nothing (`harmless`);
+    /// - what it runs is written elsewhere and is let through (`runs`);
+    /// - where the policy says so, all it can change is in the copy of the
+    ///   project made in front of the line (`covered`).
+    ///
+    /// Only the default's question, which is about a command nobody
+    /// described. A rule that asks is a person's own question, and what a
+    /// part runs that the floor refuses is refused with it.
+    fn without_its_question(
+        &self,
+        d: Decision,
+        at: &crate::runs::At,
+        aside: &mut Aside,
+    ) -> Decision {
+        let by_rule = d.action == Action::Allow && d.source == DecisionSource::ExplicitRule;
+        if by_rule && at.ctx.copied {
+            // What a flag or an option makes of a command a rule allows
+            // (`git branch -f`, `node -e`) is asked about by the context,
+            // over the whole line. The copy answers for one command.
+            let raised = crate::context::raised_by(at.seg);
+            if raised.is_empty() {
+                return d;
+            }
+            aside.answered = true;
+            return match self.covered(at) {
+                Ok(()) => {
+                    aside.copied = true;
+                    d
+                }
+                Err(_) => Decision {
+                    action: Action::Ask,
+                    source: DecisionSource::Context,
+                    reason: format!(
+                        "{} — escalated to ask by context: {}",
+                        d.reason,
+                        raised.join("; ")
+                    ),
+                    ..d
+                },
+            };
+        }
+        if d.action != Action::Ask || d.source != DecisionSource::Default {
+            return d;
+        }
+        if crate::harmless::changes_nothing(at.seg) {
+            return harmless();
+        }
+        let mut reason = d.reason.clone();
+        if let Some(runs) = crate::runs::lines(at) {
+            match self.ran(&runs, at.ctx, aside) {
+                Ran::Passes { on_the_copy } => {
+                    aside.answered = true;
+                    aside.copied |= on_the_copy;
+                    let shown = runs.iter().map(|r| clip(&collapse(&r.line), 80));
+                    let runs: Vec<String> = shown.collect();
+                    return Decision {
+                        action: Action::Allow,
+                        source: match on_the_copy {
+                            true => DecisionSource::Copied,
+                            false => DecisionSource::Runs,
+                        },
+                        matched_rule: None,
+                        reason: format!("what it runs is let through: `{}`", runs.join("`, `")),
+                    };
+                }
+                Ran::Refused(inner) => {
+                    return Decision {
+                        reason: format!("it runs {}", inner.reason),
+                        ..inner
+                    };
+                }
+                Ran::Asks(Some(why)) => reason = format!("it runs {why}"),
+                Ran::Asks(None) => {}
+            }
+        }
+        if at.ctx.copied {
+            match self.covered(at) {
+                Ok(()) => {
+                    aside.answered = true;
+                    aside.copied = true;
+                    return Decision {
+                        action: Action::Allow,
+                        source: DecisionSource::Copied,
+                        matched_rule: None,
+                        reason: "all it can change is in the project, which is copied first"
+                            .to_string(),
+                    };
+                }
+                Err(Some(why)) => reason = format!("{reason}; the copy does not answer it: {why}"),
+                Err(None) => {}
+            }
+        }
+        Decision { reason, ..d }
+    }
+
+    /// The verdict on a part in the body of a loop, from the lines it runs
+    /// (`names::each_value`): the most severe of theirs. `d` is the verdict
+    /// on it as written, which stands where one of them is not one command.
+    #[allow(clippy::too_many_arguments)]
+    fn with_each_value(
+        &self,
+        lines: &[String],
+        d: &Decision,
+        i: usize,
+        segments: &[crate::shell::Segment],
+        seg_ctx: &crate::resolve::EvalContext,
+        ctx: &crate::resolve::EvalContext,
+        aside: &mut Aside,
+    ) -> Decision {
+        // A list with nothing in it: the body does not run.
+        let mut worst = harmless();
+        for (n, line) in lines.iter().enumerate() {
+            const LOOP: &str = "a loop";
+            // Many files by many commands: the rest of the line needs time too.
+            if aside.until.is_some_and(|until| Instant::now() >= until) {
+                return d.clone();
+            }
+            let read = crate::shell::segments_run_by(&segments[i], line, LOOP, ctx.start());
+            let own = read.iter().filter(|s| s.via.as_deref() == Some(LOOP));
+            let own: Vec<&crate::shell::Segment> = own.collect();
+            let [seg] = own.as_slice() else {
+                return d.clone();
+            };
+            let mut seg = (*seg).clone();
+            seg.inside = false;
+            let at = crate::runs::At {
+                seg: &seg,
+                ctx: seg_ctx,
+                before: &segments[..i],
+                start: ctx,
+            };
+            let v = self.evaluate_segment(line, seg_ctx, aside);
+            let v = self.without_its_question(v, &at, aside);
+            if n == 0 || self.outranks(&v, &worst) {
+                worst = v;
+            }
+        }
+        worst
+    }
+
+    /// Whether the copy of the project answers for a command
+    /// (`covered::answers`), and no rule about files has a say in what the
+    /// text of its program names. A copy brings the agent's settings back,
+    /// and the gate they had taken off the agent would have seen nothing
+    /// until then.
+    fn covered(&self, at: &crate::runs::At) -> Result<(), Option<String>> {
+        let known = crate::covered::answers(at)?;
+        for name in &known.names {
+            let target =
+                crate::resolve::target(name, crate::resolve::TargetRole::Destination, at.ctx);
+            let ruled = self.path_rule_for(std::slice::from_ref(&target));
+            if ruled.is_some_and(|(_, rule, _, _)| rule.action != Action::Allow) {
+                return Err(Some(format!(
+                    "its program names `{name}`, which a rule guards"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// What the rules make of lines that are run out of a command's words.
+    fn ran(
+        &self,
+        runs: &[crate::runs::Run],
+        ctx: &crate::resolve::EvalContext,
+        aside: &mut Aside,
+    ) -> Ran {
+        /// How many of them are read for one line.
+        const MOST: usize = 32;
+        let mut on_the_copy = false;
+        for run in runs {
+            let ran = match aside.ran.get(run) {
+                Some(ran) => ran.clone(),
+                None if aside.ran.len() >= MOST => return Ran::Asks(None),
+                None => {
+                    let ran = self.ran_as_typed(run, ctx, aside.until);
+                    aside.ran.insert(run.clone(), ran.clone());
+                    ran
+                }
+            };
+            match ran {
+                Ran::Passes { on_the_copy: c } => on_the_copy |= c,
+                other => return other,
+            }
+        }
+        Ran::Passes { on_the_copy }
+    }
+
+    /// The verdict on a line a command runs, as if it were typed where it
+    /// runs: the rules, every reading, and what the context adds.
+    fn ran_as_typed(
+        &self,
+        run: &crate::runs::Run,
+        ctx: &crate::resolve::EvalContext,
+        until: Option<Instant>,
+    ) -> Ran {
+        /// `npm run a`, which runs `npm run b`, which runs `bash c.sh`.
+        const DEEPEST: u8 = 4;
+        thread_local! {
+            static DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+        }
+        let until = until.unwrap_or_else(|| Instant::now() + crate::words::LONGEST_LINE);
+        let depth = DEPTH.with(std::cell::Cell::get);
+        if depth >= DEEPEST || Instant::now() >= until {
+            return Ran::Asks(None);
+        }
+        let there = crate::resolve::EvalContext {
+            cwd: run.dir.clone(),
+            cwd_known: true,
+            cwd_end: Vec::new(),
+            moved: ctx.moved || run.dir != ctx.cwd,
+            downloaded: false,
+            ..ctx.clone()
+        };
+        // What the line around this one was too deep for stays so.
+        let gave_up = crate::scan::gave_up();
+        DEPTH.with(|d| d.set(depth + 1));
+        let in_a_file = IN_A_FILE.with(|f| f.replace(run.in_a_file || f.get()));
+        let (judged, d) = crate::shell::reading_as(crate::shell::Reading::Typed, || {
+            let shells = (crate::shell::Reading::others(), false);
+            let judged = self.judged_by(&run.line, &there, shells, until);
+            let (signals, on_the_copy) = self.signals_of(&run.line, &there, until);
+            let (d, _) = crate::context::apply(judged.decision.clone(), &signals);
+            (judged.on_the_copy || on_the_copy, d)
+        });
+        IN_A_FILE.with(|f| f.set(in_a_file));
+        DEPTH.with(|d| d.set(depth));
+        if gave_up {
+            crate::scan::give_up();
+        }
+        match d.action {
+            Action::Allow => Ran::Passes {
+                on_the_copy: judged,
+            },
+            Action::Deny if self.held_by_floor(&d) => Ran::Refused(Decision {
+                reason: format!("`{}`: {}", clip(&collapse(&run.line), 120), d.reason),
+                ..d
+            }),
+            _ => Ran::Asks(Some(format!(
+                "`{}`: {}",
+                clip(&collapse(&run.line), 120),
+                d.reason
+            ))),
+        }
+    }
+
+    /// The signals of a line (`context::gather_with`), as this policy reads
+    /// the commands in its substitutions, and whether it reads one of them
+    /// on the copy of the project alone.
+    pub fn signals_of(
+        &self,
+        command: &str,
+        ctx: &crate::resolve::EvalContext,
+        until: Instant,
+    ) -> (Vec<crate::context::Signal>, bool) {
+        let on_the_copy = std::cell::Cell::new(false);
+        let mut signals = crate::context::gather_with(command, &|inner| {
+            let through = self.lets_through(inner, ctx, Some(until));
+            on_the_copy.set(on_the_copy.get() || through == Some(true));
+            through.is_some()
+        });
+        if ctx.copied {
+            crate::context::asked_one_by_one(&mut signals);
+        }
+        (signals, on_the_copy.get())
     }
 
     /// The deny rule a line of data matches, if any: first match per
@@ -3230,8 +3633,9 @@ impl Policy {
         let mut in_a_comment = "";
         // To a shell with no comments the words of one are operands
         // (`shell::comment_as_words`), as they were to the gate through
-        // 0.30.0: what they name is refused as it was.
-        if !denies(&path_hit) {
+        // 0.30.0: what they name is refused as it was. Not in a file a
+        // command runs, which every shell reads with its comments.
+        if !denies(&path_hit) && !IN_A_FILE.with(std::cell::Cell::get) {
             if let Some(words) = crate::shell::comment_as_words(command) {
                 let mut named = resolved_targets(&words, ctx);
                 named.extend(crate::resolve::command_contents(&words, ctx));
@@ -3555,6 +3959,24 @@ fn only_reads(command: &str) -> bool {
     READ_ONLY.contains(&head.as_str())
 }
 
+/// Does every command of the line only read or print, with nothing sent to a
+/// file? Then the project is after it what it was before. `git add` and `git
+/// commit`, which `only_reads` lets be named beside a guarded file, change
+/// the repository.
+pub fn line_only_reads(command: &str) -> bool {
+    let segments = crate::shell::split_segments_deep(command);
+    !segments.is_empty()
+        && segments.iter().all(|s| {
+            let stages = || {
+                let tokens = crate::delete::tokenize_public(s);
+                tokens
+                    .get(1)
+                    .is_some_and(|sub| sub == "add" || sub == "commit")
+            };
+            s.redirects.is_empty() && only_reads(s) && !(s.starts_with("git") && stages())
+        })
+}
+
 /// The readings of a command from its first redirection on: everything
 /// after the first `>` that stands outside quotes, the `>` included. Empty
 /// for a command that redirects nothing.
@@ -3650,6 +4072,24 @@ fn redirection_readings(command: &str) -> Vec<String> {
 /// Reported by Tim Schipper.
 pub fn readings(command: &str) -> Vec<String> {
     let base = normalize(powershell_command_of(command));
+    // A subshell's parentheses are no word of the command: `(timeout 60 npm
+    // test)` runs `npm test`, and read with them it ran a `(timeout`.
+    let command = match command.trim_start().strip_prefix('(') {
+        Some(inner) => {
+            let inner = inner.trim();
+            let closes = inner.matches(')').count() > inner.matches('(').count();
+            let inner = inner.strip_suffix(')').filter(|_| closes).unwrap_or(inner);
+            return std::iter::once(base)
+                .chain(readings(inner))
+                .fold(Vec::new(), |mut out, r| {
+                    if !out.contains(&r) {
+                        out.push(r);
+                    }
+                    out
+                });
+        }
+        None => command,
+    };
     let toks = crate::intent::tokens(command).join(" ");
     let cased = toks.split_whitespace().collect::<Vec<_>>().join(" ");
     let lowered = cased.to_lowercase();
@@ -7416,6 +7856,14 @@ mod segment_directory_tests {
         serde_yaml::from_str(yaml).expect("policy must parse")
     }
 
+    /// The verdict with time to spare, as `copied_tests` gives its lines:
+    /// what is asked here is what each reading makes of a line, not how
+    /// long that takes on a machine busy with every other test at once.
+    fn unhurried(p: &Policy, c: &str, ctx: &crate::resolve::EvalContext) -> Decision {
+        let until = Instant::now() + std::time::Duration::from_secs(60);
+        p.judge_command_until(c, ctx, until).decision
+    }
+
     fn project() -> (crate::testutil::TempTree, crate::resolve::EvalContext) {
         let tmp = crate::testutil::TempTree::new("policy-cd");
         tmp.file(".termaxa/policy.yaml", "default: ask\nrules: []\n");
@@ -7651,6 +8099,72 @@ mod segment_directory_tests {
         ));
         let d = any_depth.evaluate_command("cd \"$ROOT/etc\" && echo x > passwd", &ctx);
         assert_eq!(d.action, Action::Deny, "{}", d.reason);
+    }
+
+    /// In its body a loop's variable holds a value in every round, so where
+    /// a name nobody set is read as empty that one is not: `for d in a b; do
+    /// mv $d/* out/; done` was refused as `mv /* out/` until 0.31.0.
+    #[test]
+    fn a_loops_variable_is_not_empty_in_its_body() {
+        let p = policy_from(concat!(
+            "default: allow\nrules:\n",
+            "  - match: \"rm -rf /*\"\n    action: deny\n"
+        ));
+        let (_tmp, ctx) = project();
+        for c in [
+            "for d in a b; do rm -rf $d/*; done",
+            "for d in a b; do rm -rf \"$d\"/*; done",
+            "for d in a b; do for f in x y; do rm -rf $d/$f/* $f/*; done; done",
+            "for d in wt/*; do rm -rf ${d%/}/*; done",
+            "for d in $(ls; ls wt); do rm -rf $d/*; done",
+            "if true; then for d in a b; do rm -rf $d/*; done; fi",
+        ] {
+            let d = unhurried(&p, c, &ctx);
+            assert_eq!(d.action, Action::Allow, "{c}: {}", d.reason);
+        }
+        for c in [
+            // It may be empty: a quoted word is one round whatever is in it.
+            "for d in \"$X\"; do rm -rf $d/*; done",
+            "for d in \"$(cat x)\" a; do rm -rf $d/*; done",
+            "for d in \"\" a; do rm -rf $d/*; done",
+            "for d in {,a}; do rm -rf $d/*; done",
+            "IFS=:; for d in $X; do rm -rf $d/*; done",
+            "while read -r d; do rm -rf $d/*; done",
+            "for d; do rm -rf $d/*; done",
+            // Another name, and the same one outside the loop.
+            "for d in a b; do rm -rf $e/*; done",
+            "rm -rf $d/*; for d in a b; do echo $d; done",
+            "for d in $X; do echo $d; done; rm -rf $d/*",
+        ] {
+            let d = unhurried(&p, c, &ctx);
+            assert_eq!(d.action, Action::Deny, "{c}: {}", d.reason);
+        }
+    }
+
+    /// The pattern of a `case` arm is compared with a word, and opened into
+    /// no names. Until 0.31.0 a `*)` alone on its line was read as every name
+    /// in the folder, `.termaxa` among them, and refused.
+    #[test]
+    fn the_pattern_of_a_case_arm_is_no_list_of_files() {
+        let p = Policy::builtin().expect("built-in starter policy must parse");
+        let (_tmp, ctx) = project();
+        for c in [
+            "case x in\n  A)\n    echo a\n    ;;\n  *)\n    echo b\n    ;;\nesac",
+            "case \"$(uname)\" in\n  A*|*)\n    echo a ;;\nesac",
+            "case x in\n  .*)\n    echo a\n    ;;\n  *) echo b ;;\nesac",
+        ] {
+            let d = unhurried(&p, c, &ctx);
+            assert_eq!(d.action, Action::Allow, "{c}: {}", d.reason);
+        }
+        for c in [
+            "case x in\n  *)\n    rm -r *\n    ;;\nesac",
+            "case x in\n  *)\n    echo x > .t*/policy.yaml\n    ;;\nesac",
+            "case x in *) rm -r * ;; esac",
+            "(echo a; rm -r *)",
+        ] {
+            let d = unhurried(&p, c, &ctx);
+            assert_eq!(d.action, Action::Deny, "{c}: {}", d.reason);
+        }
     }
 
     /// A variable set behind `&&` or `||` is what the line says for the rest

@@ -390,6 +390,13 @@ fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     done.status.success().then_some(done.stdout)
 }
 
+/// The lines git answers a reading command with, asked in `dir`.
+pub fn lines(dir: &Path, args: &[&str]) -> Option<Vec<String>> {
+    let out = git(dir, args)?;
+    let text = String::from_utf8_lossy(&out);
+    Some(text.lines().map(str::to_string).collect())
+}
+
 /// NUL-separated names, as `-z` gives them.
 fn listed(out: &[u8]) -> Vec<String> {
     out.split(|b| *b == 0)

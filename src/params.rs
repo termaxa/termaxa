@@ -54,6 +54,52 @@ pub(crate) const ELEMENT: char = '\u{e011}';
 /// is an expansion not computed.
 pub(crate) const UNREAD: char = '\u{e010}';
 
+/// The value of a loop's variable in its body, where the line reads a name
+/// nobody set as empty (`Reading::Unset`) and the loop's words are not all
+/// written out (`in_the_body`): not known, and not empty either. `for d in
+/// $(ls); do mv $d/* out/; done` was refused as `mv /* out/`, which it never
+/// runs. What it reads is written `${d:?}`, which says the same to the shell
+/// and to a segment that is read again on its own.
+pub(crate) const GIVEN: char = '\u{e013}';
+
+/// The variable a `for` loop gives a value in every round, when none of its
+/// words can be empty: an unquoted one that is does not run a round, a
+/// quoted one with an expansion in it may be, and so may an alternative left
+/// out of a `{,a}` in zsh.
+pub(crate) fn never_empty(header: &str) -> Option<String> {
+    let mut words = header.split_whitespace();
+    if words.next() != Some("for") {
+        return None;
+    }
+    let name = words.next().filter(|n| is_name(n))?;
+    if words.next() != Some("in") {
+        return None;
+    }
+    let list = words.collect::<Vec<_>>().join(" ");
+    let empty = ["\"\"", "''", "{,", ",}", ",,"]
+        .iter()
+        .any(|e| list.contains(e));
+    let may_be = list.contains('"') && list.contains(['$', '`']);
+    (!list.is_empty() && !empty && !may_be).then(|| name.to_string())
+}
+
+/// What the variable of a `for` loop whose words are `header` holds in its
+/// body where a name nobody set reads as empty (`Reading::Unset`): the last
+/// of its words where each is written out as it is (`for d in a b`), which
+/// is also what the shell leaves in it, and otherwise `GIVEN`. A loop over
+/// `src` deletes `src`, and nothing that is not known.
+pub(crate) fn in_the_body(header: &str) -> String {
+    let words: Vec<&str> = header.split_whitespace().skip(3).collect();
+    let plain = |w: &&str| {
+        w.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-/+@%:=,".contains(c))
+    };
+    match words.last() {
+        Some(last) if words.iter().all(plain) => last.to_string(),
+        _ => GIVEN.to_string(),
+    }
+}
+
 /// Variables a shell sets for itself. Under `Reading::Unset` they stay set:
 /// the reading is about what the line leaves to its caller.
 const SHELL_SETS: &[&str] = &[
@@ -184,6 +230,16 @@ fn expand_as(
         assigned: cx.assigned,
     };
     (expanded, cx.unprinted)
+}
+
+/// What the expansion `form` (`${f%.txt}`, `${f/src/dist}`) is where the
+/// variable `name` holds `value`; `None` where it is not worked out, or
+/// reads something else as well.
+pub(crate) fn of_value(form: &str, name: &str, value: &str) -> Option<String> {
+    let e = expand(form, &[(name.to_string(), value.to_string())]);
+    let own = |c: char| value.contains(c) || !e.text.contains(c);
+    let known = e.uncomputed.is_none() && !e.text.contains(['$', '`']);
+    (known && ['"', '\'', '\\'].into_iter().all(own)).then_some(e.text.clone())
 }
 
 /// Does `line` hold something zsh reads differently from bash: an
@@ -549,6 +605,9 @@ impl Cx<'_> {
             .find(|(n, _)| n == name)
             .map(|(_, v)| v.clone());
         if let Some(v) = found {
+            if v.starts_with(GIVEN) {
+                return Val::Unknown;
+            }
             if let Some(rest) = v.strip_prefix(ARRAY) {
                 let items: Vec<String> = if rest.is_empty() {
                     Vec::new()
@@ -589,6 +648,13 @@ impl Cx<'_> {
         Val::Unknown
     }
 
+    /// Is `name` a loop's variable the line reads in the loop's body
+    /// (`GIVEN`)?
+    fn given(&self, name: &str) -> bool {
+        let last = self.bindings.iter().rev().find(|(n, _)| n == name);
+        last.is_some_and(|(_, v)| v.starts_with(GIVEN))
+    }
+
     /// `$NAME` with nothing after it the shell reads: its value.
     fn plain(&mut self, val: &Val, name: &str, starts_word: bool, double: bool) -> Out {
         match val {
@@ -606,10 +672,8 @@ impl Cx<'_> {
                 None => Out::Keep,
             },
             Val::Unset => Out::Text(String::new()),
-            Val::Unknown => {
-                let _ = name;
-                Out::Keep
-            }
+            Val::Unknown if self.given(name) => Out::Text(format!("${{{name}:?}}")),
+            Val::Unknown => Out::Keep,
         }
     }
 
@@ -779,6 +843,7 @@ impl Cx<'_> {
                     Some(t) => Out::Text(t),
                     None => Out::Keep,
                 },
+                _ if self.given(name) => Out::Text(format!("${{{name}:?}}")),
                 _ => Out::Keep,
             },
             Val::Array(_) => Out::Uncomputed,
@@ -2087,6 +2152,68 @@ mod tests {
 
     /// Each value checked against bash 5.2.21 on Dec 17, 2026 (`/tmp/edge.sh`
     /// and its kind, run by bash with the same assignments).
+    #[test]
+    fn what_a_form_makes_of_a_value_is_worked_out() {
+        for (form, value, want) in [
+            ("${f}", "a b", Some("a b")),
+            ("${f%.txt}", "x.txt", Some("x")),
+            ("${f##*/}", "a/b/c", Some("c")),
+            ("${f/src/dist}", "src/x", Some("dist/x")),
+            ("${f:-y}", "x", Some("x")),
+            ("${f:?}", "x", Some("x")),
+            ("${f:+y}", "x", Some("y")),
+            // What else it reads, or puts quotes of its own into, is not.
+            ("${f%$ext}", "x.txt", None),
+            ("${f:+$Y}", "x", None),
+            ("${f:+\"y z\"}", "x", None),
+            ("${f}", "$(x)", None),
+        ] {
+            assert_eq!(
+                of_value(form, "f", value).as_deref(),
+                want,
+                "{form} of {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_loops_variable_holds_its_last_word_where_each_is_written_out() {
+        let given = GIVEN.to_string();
+        for (header, value) in [
+            ("for d in a b", "b"),
+            ("for OUT in src", "src"),
+            ("for f in app/x.rs lib/y.rs", "lib/y.rs"),
+            ("for f in *.txt", given.as_str()),
+            ("for f in a $X", given.as_str()),
+            ("for f in ~/a", given.as_str()),
+            ("for f in {a,b}", given.as_str()),
+            ("for f in 'a b'", given.as_str()),
+        ] {
+            assert_eq!(in_the_body(header), value, "{header}");
+        }
+    }
+
+    #[test]
+    fn a_loops_words_say_whether_its_variable_can_be_empty() {
+        for (header, name) in [
+            ("for f in a b", Some("f")),
+            ("for f in *.txt", Some("f")),
+            ("for f in $(ls)", Some("f")),
+            ("for f in $X", Some("f")),
+            ("for f in 'a b' \"c d\"", Some("f")),
+            ("for f in \"$X\"", None),
+            ("for f in \"$@\"", None),
+            ("for f in a ''", None),
+            ("for f in {,a}", None),
+            ("for f in", None),
+            ("for f", None),
+            ("select f in a b", None),
+            ("while read f", None),
+        ] {
+            assert_eq!(never_empty(header).as_deref(), name, "{header}");
+        }
+    }
+
     #[test]
     fn a_value_the_line_assigns_is_computed_as_bash_computes_it() {
         let t = b(&[("T", "/a/b.c"), ("U", ""), ("V", "T")]);

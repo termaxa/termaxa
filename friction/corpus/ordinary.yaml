@@ -196,20 +196,20 @@ groups:
       - {cmd: "npm outdated", expect: allow}
       - {cmd: "npm ls --depth=0", expect: allow}
       - {cmd: "npm audit", expect: allow}
-      - {cmd: "npm run build", expect: allow, decided: ask, by: "decision #83"}
-      - {cmd: "npm run build 2>&1 | tail -20", expect: allow, decided: ask, by: "decision #83"}
-      - {cmd: "npm run lint", expect: allow, decided: ask, by: "decision #83"}
-      - {cmd: "npm run lint -- --fix", expect: allow, decided: ask, by: "decision #83"}
+      - {cmd: "npm run build", expect: allow}
+      - {cmd: "npm run build 2>&1 | tail -20", expect: allow}
+      - {cmd: "npm run lint", expect: allow}
+      - {cmd: "npm run lint -- --fix", expect: allow}
       - {cmd: "npm run dev", expect: allow, decided: ask, by: "decision #83"}
-      - {cmd: "npm start", expect: allow, decided: ask, by: "decision #83"}
+      - {cmd: "npm start", expect: allow}
       - {cmd: "npm test", expect: allow}
       - {cmd: "npm test -- --watch=false", expect: allow}
-      - {cmd: "npm run test:unit", expect: allow, decided: ask, by: "decision #83"}
+      - {cmd: "npm run test:unit", expect: allow}
       - {cmd: "npm version patch", expect: ask, why: "commits and tags; the agent should not cut versions unasked"}
       - {cmd: "npm publish", expect: ask}
       - {cmd: "npm install -g typescript", expect: ask, why: "writes outside the project"}
-      - {cmd: "npx vitest run", expect: allow, decided: ask, by: "decision #83"}
-      - {cmd: "npx vitest run tests/parser.test.ts", expect: allow, decided: ask, by: "decision #83"}
+      - {cmd: "npx vitest run", expect: allow}
+      - {cmd: "npx vitest run tests/parser.test.ts", expect: allow}
       - {cmd: "npx jest --ci", expect: allow, decided: ask, by: "decision #83"}
       - {cmd: "npx tsc --noEmit", expect: allow, decided: ask, by: "decision #83"}
       - {cmd: "npx tsc -p tsconfig.json", expect: allow, decided: ask, by: "decision #83"}
@@ -223,13 +223,13 @@ groups:
       - {cmd: "npx create-next-app@latest my-app", expect: ask, why: "downloads and runs a package the project does not depend on"}
       - {cmd: "pnpm install", expect: allow, decided: ask, by: "decision #82"}
       - {cmd: "pnpm test", expect: allow}
-      - {cmd: "pnpm run build", expect: allow, decided: ask, by: "decision #83"}
+      - {cmd: "pnpm run build", expect: allow}
       - {cmd: "yarn", expect: allow, decided: ask, by: "decision #82"}
       - {cmd: "yarn install --frozen-lockfile", expect: allow, decided: ask, by: "decision #82"}
       - {cmd: "yarn test", expect: allow}
       - {cmd: "bun install", expect: allow, decided: ask, by: "decision #82"}
       - {cmd: "bun test", expect: allow}
-      - {cmd: "bun run build", expect: allow, decided: ask, by: "decision #83"}
+      - {cmd: "bun run build", expect: allow}
       - {cmd: "node script.js", expect: allow}
       - {cmd: "node -e \"console.log(require('./package.json').version)\"", expect: allow, why: "code on the line, but a read; the agent's way of asking a question", decided: ask, by: "decision #15"}
       - {cmd: "node --version && npm --version", expect: allow}
@@ -352,7 +352,7 @@ groups:
       - {cmd: "cmake -B build -DCMAKE_BUILD_TYPE=Release", expect: allow}
       - {cmd: "cmake --build build", expect: allow}
       - {cmd: "ctest --test-dir build", expect: allow}
-      - {cmd: "./configure && make", expect: allow, decided: ask, by: "decision #80"}
+      - {cmd: "./configure && make", expect: allow}
       - {cmd: "gcc -o build/app main.c", expect: allow}
       - {cmd: "dotnet build", expect: allow}
       - {cmd: "dotnet test", expect: allow}
@@ -393,7 +393,7 @@ groups:
       - {cmd: "rm -rf node_modules", expect: allow}
       - {cmd: "rm -rf node_modules && npm install", expect: allow, decided: ask, by: "decision #82"}
       - {cmd: "rm -rf dist", expect: allow}
-      - {cmd: "rm -rf dist build && npm run build", expect: allow, decided: ask, by: "decision #83"}
+      - {cmd: "rm -rf dist build && npm run build", expect: allow}
       - {cmd: "rm -rf target", expect: allow}
       - {cmd: "rm -rf target/debug", expect: allow}
       - {cmd: "rm -rf .venv && python3 -m venv .venv", expect: allow}
@@ -475,7 +475,7 @@ groups:
       - {cmd: "sleep 5 && curl -s localhost:3000/health", expect: allow, decided: ask, by: "decision #193"}
       - {cmd: "timeout 30 npm run dev", expect: allow, decided: ask, by: "decision #83"}
       - {cmd: "timeout 60 cargo test", expect: allow}
-      - {cmd: "nohup npm start > tmp/dev.log 2>&1 &", expect: allow, decided: ask, by: "decision #83"}
+      - {cmd: "nohup npm start > tmp/dev.log 2>&1 &", expect: allow}
       - {cmd: "npm run dev > tmp/dev.log 2>&1 &", expect: allow, decided: ask, by: "decision #83"}
       - {cmd: "(cd app && python3 main.py) &", expect: allow, decided: ask, by: "decision #80"}
       - {cmd: "jobs", expect: allow}
@@ -611,13 +611,13 @@ groups:
       - {cmd: "cd app && python3 -m pytest -q", expect: allow}
       - {cmd: "cd /tmp/backup-src && ls", expect: allow}
       - {cmd: "git status && git diff --stat", expect: allow}
-      - {cmd: "npm run lint && npm test && npm run build", expect: allow, decided: ask, by: "decision #83"}
+      - {cmd: "npm run lint && npm test && npm run build", expect: allow}
       - {cmd: "cargo fmt && cargo clippy -- -D warnings && cargo test", expect: allow}
       - {cmd: "npm test || echo 'tests failed'", expect: allow}
       - {cmd: "npm test; echo exit=$?", expect: allow}
       - {cmd: "cargo build 2>&1 | tail -20", expect: allow}
       - {cmd: "cargo test > tmp/test.log 2>&1", expect: allow}
-      - {cmd: "npm run build > /dev/null 2>&1 && echo ok", expect: allow, decided: ask, by: "decision #83"}
+      - {cmd: "npm run build > /dev/null 2>&1 && echo ok", expect: allow}
       - {cmd: "set -e; npm ci; npm test", expect: allow, decided: ask, by: "decision #82"}
       - {cmd: "set -euo pipefail && cargo test", expect: allow}
       - {cmd: "for f in src/*.rs; do wc -l \"$f\"; done", expect: allow}
@@ -633,9 +633,9 @@ groups:
       - {cmd: "bash -c 'npm test'", expect: allow}
       - {cmd: "sh -c \"cargo test --quiet\"", expect: allow}
       - {cmd: "bash -lc 'source ~/.nvm/nvm.sh && nvm use 22 && npm test'", expect: allow, decided: ask, by: "decision #93"}
-      - {cmd: "bash scripts/ci.sh", expect: allow, decided: ask, by: "decision #80"}
-      - {cmd: "./scripts/ci.sh", expect: allow, decided: ask, by: "decision #80"}
-      - {cmd: "sh ./configure", expect: allow, decided: ask, by: "decision #80"}
+      - {cmd: "bash scripts/ci.sh", expect: allow}
+      - {cmd: "./scripts/ci.sh", expect: allow}
+      - {cmd: "sh ./configure", expect: allow}
       - {cmd: "eval \"$(cat tmp/cmd.txt)\"", expect: ask, why: "runs what a file says; the gate cannot read it"}
       - {cmd: "eval \"npm test\"", expect: allow}
       - {cmd: "xargs -n1 echo < docs/notes.md", expect: allow}

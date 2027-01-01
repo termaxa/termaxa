@@ -7,7 +7,10 @@ mod claude;
 mod cmd;
 mod codex;
 mod context;
+#[cfg(test)]
+mod copied_tests;
 mod copilot;
+mod covered;
 mod delete;
 mod demo;
 mod doctor;
@@ -21,6 +24,8 @@ mod hermes;
 mod hook;
 mod init;
 mod intent;
+#[cfg(any(unix, windows))]
+mod keep;
 mod names;
 mod notify;
 mod params;
@@ -31,12 +36,15 @@ mod places;
 mod policy;
 mod powershell;
 mod preview;
+mod project_copy;
 mod propose;
 mod protect;
+mod python;
 mod replay;
 mod report;
 mod resolve;
 mod runner;
+mod runs;
 mod scan;
 mod sed;
 mod setters;
@@ -217,7 +225,17 @@ enum Cmd {
         prune: bool,
     },
     /// Restore a backup by id (see `termaxa backups`)
-    Rollback { id: String },
+    Rollback {
+        id: String,
+        /// Only these files and folders, of a copy of the whole project.
+        paths: Vec<std::path::PathBuf>,
+    },
+    /// Copy the whole project now, as `project_copy: true` does in front of
+    /// every command that does more than read.
+    ProjectCopy {
+        #[arg(long, hide = true)]
+        beside: bool,
+    },
     /// Show where policy and state live for this project
     Paths,
     /// Generate an execution report from the audit trail
@@ -285,6 +303,21 @@ fn log_outcome(e: &audit::AuditEntry) -> String {
         }
         _ if e.enforced == Some(false) => "  → observed, not enforced".to_string(),
         _ => String::new(),
+    }
+}
+
+/// The copy of the whole project made in front of the command, by the id
+/// `termaxa rollback` takes.
+fn log_copy(e: &audit::AuditEntry) -> String {
+    let Some(note) = &e.project_copy else {
+        return String::new();
+    };
+    match (&note.id, note.whole) {
+        (Some(id), true) => ui::dim(&format!("  copy {id}")),
+        (Some(id), false) => ui::dim(&format!("  copy {id}, not whole")),
+        // One that was refused lost nothing.
+        (None, _) if note.lacks.is_none() => String::new(),
+        (None, _) => ui::dim("  no copy of the project"),
     }
 }
 
@@ -405,14 +438,26 @@ fn dispatch(cli: Cli) -> Result<i32> {
             // command would run - the one surface where they legitimately
             // coincide.
             let cwd = std::env::current_dir().unwrap_or_default();
-            let ctx = resolve::EvalContext::at(cwd);
+            let ctx = match &resolved {
+                // The copy is of the project, wherever in it this is.
+                Some(p) if policy.ask_unless_copied => resolve::EvalContext {
+                    copied: true,
+                    ..resolve::EvalContext::from_paths(cwd, p)
+                },
+                _ => resolve::EvalContext::at(cwd),
+            };
             let until = std::time::Instant::now() + crate::words::LONGEST_LINE;
             let read = policy.judge_command_until(&cmd, &ctx, until);
             let base = read.decision.clone();
-            let signals = context::gather_with(&cmd, &|inner| {
-                policy.allows_explicitly_until(inner, &ctx, Some(until))
-            });
-            let (decision, escalated) = context::apply(base, &signals);
+            let (signals, on_the_copy) = policy.signals_of(&cmd, &ctx, until);
+            let (mut decision, escalated) = context::apply(base, &signals);
+            if decision.action == policy::Action::Allow && (read.on_the_copy || on_the_copy) {
+                decision.source = policy::DecisionSource::Copied;
+                decision.matched_rule = None;
+                decision.reason = "not asked about where the copy of the project made in front \
+                                   of it is whole"
+                    .to_string();
+            }
 
             let root = resolved.as_ref().and_then(|p| p.project_dir.parent());
             // The preview is generated BEFORE the decision is printed, because
@@ -481,6 +526,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
                 enforced: None,
                 floor: None,
                 coverage: None,
+                project_copy: None,
                 ts_ms,
                 ts,
                 source: "check".into(),
@@ -581,7 +627,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
                     } else {
                         String::new()
                     },
-                    outcome
+                    outcome + &log_copy(e)
                 );
             };
             let matches = |e: &audit::AuditEntry| {
@@ -656,7 +702,7 @@ fn dispatch(cli: Cli) -> Result<i32> {
                     } else {
                         String::new()
                     },
-                    outcome
+                    outcome + &log_copy(&e)
                 );
             }
             Ok(exit)
@@ -822,7 +868,9 @@ Resume with: termaxa breaker resume --reason \"…\""
             }
             let records = backup::list(&p.state_dir)?;
             if records.is_empty() {
-                println!("{}", ui::dim("(no backups yet)"));
+                if !project_copy::show(&p.state_dir) {
+                    println!("{}", ui::dim("(no backups yet)"));
+                }
                 return Ok(0);
             }
             let gone = backup::pruned_ids(&records);
@@ -854,6 +902,7 @@ Resume with: termaxa breaker resume --reason \"…\""
                     }
                 }
             }
+            project_copy::show(&p.state_dir);
             Ok(0)
         }
         Cmd::Report {
@@ -883,7 +932,18 @@ Resume with: termaxa breaker resume --reason \"…\""
             println!("backups: {}", p.state_dir.join("backups").display());
             Ok(0)
         }
-        Cmd::Rollback { id } => {
+        Cmd::ProjectCopy { beside } => {
+            let p = paths::resolve()?;
+            let policy = Policy::load_accepted(&p.policy_file(), &p.state_dir)?;
+            project_copy::now(&p, policy.retention, beside)
+        }
+        Cmd::Rollback { id, paths } if project_copy::is_id(&id) => {
+            project_copy::rollback(&id, &paths)
+        }
+        Cmd::Rollback { id, paths } => {
+            if !paths.is_empty() {
+                bail!("a backup of files is put back whole; only a copy of the project (`p-…`) can be put back in part");
+            }
             let p = paths::resolve_record()?;
             let records = backup::list(&p.state_dir)?;
             let Some(rec) = records.iter().find(|r| r.id == id) else {

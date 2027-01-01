@@ -89,6 +89,15 @@ const REPRODUCIBLE: &[(&str, &str)] = &[
     ("coverage", "the test run"),
 ];
 
+/// Is this the name of a directory a build or an install rebuilds?
+#[cfg(any(unix, windows))]
+pub fn a_build_fills(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    REPRODUCIBLE
+        .iter()
+        .any(|(n, _)| name.eq_ignore_ascii_case(n))
+}
+
 /// The reproducible directory a target is, or sits inside, and what rebuilds
 /// it: `(name, rebuilt_by)`. Only inside the project root, and only for the
 /// components below it, so a project that lives under `~/build/` is not
@@ -1056,7 +1065,8 @@ fn runner_key(tokens: &[String], i: usize) -> Option<String> {
 /// `time`, `setsid`, `stdbuf` and zsh's `noglob` and `nocorrect`, which run
 /// what follows them as it stands.
 /// The others are seen through by deny rules only.
-const UNPRIVILEGED_WRAPPERS: [&str; 12] = [
+const UNPRIVILEGED_WRAPPERS: [&str; 13] = [
+    "!",
     "env",
     "command",
     "nohup",
@@ -3463,6 +3473,16 @@ fn wsl_drive(s: &str, on_windows: bool) -> Option<PathBuf> {
     )))
 }
 
+/// Whether `raw` names a folder of Git Bash's own on Windows: `/etc`, `/usr`
+/// and `/tmp` stand where it is installed, or where it was told, and not on
+/// the drive. What is in one is not known here.
+pub fn is_git_bashs_own(raw: &str, on_windows: bool) -> bool {
+    let s = raw.trim().trim_matches(['"', '\'']);
+    let drive = |rest: &str| split_drive(rest).is_some() || wsl_drive(s, on_windows).is_some();
+    let below = s.strip_prefix('/');
+    on_windows && below.is_some_and(|rest| !rest.starts_with(['/', '\\']) && !drive(rest))
+}
+
 /// "c/Users/x" -> ("c", "Users/x"); returns None when there's no leading
 /// single-letter segment to treat as a drive.
 fn split_drive(s: &str) -> Option<(&str, &str)> {
@@ -4889,6 +4909,25 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_of_git_bashs_own_is_told_from_one_of_the_drives() {
+        for own in ["/etc", "/usr/bin", "/tmp/x", "'/etc/x'", "/home/me"] {
+            assert!(is_git_bashs_own(own, true), "{own}");
+            assert!(!is_git_bashs_own(own, false), "{own}");
+        }
+        for other in [
+            "/c/Users/x",
+            "/mnt/c/x",
+            "//server/share",
+            "C:/x",
+            "x/etc",
+            "~/x",
+            ".",
+        ] {
+            assert!(!is_git_bashs_own(other, true), "{other}");
+        }
+    }
+
+    #[test]
     fn resolves_git_bash_paths_only_when_the_drive_exists() {
         // The incident: /c/Users/harih is NOT a stray unix directory — it is
         // the real profile. But the conversion is gated on drive C: actually
@@ -6033,7 +6072,8 @@ mod tests {
             assert_eq!(strip(&["time", "-o", file, "ls"]), None);
             assert_eq!(strip(&["env", "/usr/bin/time", "-o", file, "ls"]), None);
         }
-        for runner in ["time", "setsid", "{"] {
+        // `!` turns the answer round and runs the command as it stands.
+        for runner in ["!", "time", "setsid", "{"] {
             assert_eq!(
                 strip(&[runner, "npm", "test"]),
                 Some(vec!["npm".to_string(), "test".to_string()]),
@@ -6044,7 +6084,7 @@ mod tests {
             strip(&["stdbuf", "-oL", "npm", "test"]),
             Some(vec!["npm".to_string(), "test".to_string()])
         );
-        for runner in ["exec", "watch", "!", "sudo"] {
+        for runner in ["exec", "watch", "sudo"] {
             assert_eq!(strip(&[runner, "npm", "test"]), None, "{runner}");
         }
         let all = |words: &[&str]| -> Option<Vec<String>> {
